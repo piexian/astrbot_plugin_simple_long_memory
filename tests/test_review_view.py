@@ -131,12 +131,16 @@ class ReviewViewContractTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_i18n_covers_view_and_object_items(self):
-        for locale in ("zh-CN", "en-US"):
+        for locale in ("zh-CN", "en-US", "ja-JP", "ru-RU"):
             data = json.loads(
                 (
                     PROJECT_ROOT / ".astrbot-plugin" / "i18n" / f"{locale}.json"
                 ).read_text(encoding="utf-8")
             )
+            for key in ("display_name", "short_desc", "desc"):
+                self.assertTrue(
+                    str(data["metadata"].get(key, "")).strip(), f"{locale}:{key}"
+                )
             view_text = data["views"][plugin_main.REVIEW_VIEW_NAME]
             for key in (
                 "title",

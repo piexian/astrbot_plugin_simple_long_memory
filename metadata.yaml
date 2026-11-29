@@ -1,11 +1,18 @@
 name: astrbot_plugin_simple_long_memory
 display_name: 简单长期记忆
 desc: 为 AstrBot 提供长期记忆能力，基于内置知识库实现用户偏好、历史交互和重要事实的记忆存储与召回
+short_desc: 基于知识库的长期记忆、召回和管理工具
 version: v0.6.3
 author: piexian
 repo: https://github.com/piexian/astrbot_plugin_simple_long_memory
 social_link: https://plugins.eloina.cn/author/piexian
 category: ai_context
+tags:
+  - memory
+  - long-term-memory
+  - knowledge-base
+  - rag
+  - context
 astrbot_version: ">=4.29.4"
 views:
   - name: memory_review
