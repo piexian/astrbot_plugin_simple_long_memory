@@ -27,6 +27,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.api.util import SessionController, SessionWaiter
+from astrbot.core.utils.session_waiter import FILTERS
 
 from .config_compat import build_flat_config_view, migrate_maintenance_config
 from .maintenance.inbox import (
@@ -356,6 +357,9 @@ def _confirmation_code(action: str, target: str = "") -> str:
 CONFIRMATION_TIMEOUT_SECONDS = 60
 CONFIRMATION_WORD = "确认"
 CONFIRMATION_CANCEL_WORDS = frozenset({"取消", "退出"})
+AUTO_CREATED_KB_DESCRIPTION = (
+    "由插件 astrbot_plugin_simple_long_memory 自动创建，请勿在知识库管理中删除"
+)
 
 
 @dataclass(frozen=True)
@@ -411,13 +415,114 @@ async def _wait_for_confirmation(
             return
         await incoming.send(incoming.plain_result("请输入“确认”执行，发送“取消”放弃。"))
 
+    # 消息派发只遍历 FILTERS 中登记的过滤器，手工构造的 waiter 需自行登记
+    FILTERS.append(session_filter)
     try:
         await waiter.register_wait(handle, timeout=timeout)
     except TimeoutError:
         return ConfirmationResult("timeout")
     finally:
         waiters.discard(waiter)
+        if session_filter in FILTERS:
+            FILTERS.remove(session_filter)
     return result or ConfirmationResult("cancelled")
+
+
+@dataclass(frozen=True)
+class ChoiceResult:
+    """序号选择结果。"""
+
+    status: str
+    event: AstrMessageEvent | None = None
+    index: int = 0
+
+
+async def _wait_for_choice(
+    event: AstrMessageEvent,
+    waiters: set[SessionWaiter],
+    count: int,
+    *,
+    timeout: int = CONFIRMATION_TIMEOUT_SECONDS,
+) -> ChoiceResult:
+    """等待原发送者回复 1-count 的序号。"""
+    session_filter = _ConfirmationSessionFilter(event)
+    if any(waiter.session_id == session_filter.session_id for waiter in waiters):
+        return ChoiceResult("busy")
+
+    waiter = SessionWaiter(session_filter, session_filter.session_id, False)
+    waiters.add(waiter)
+    result: ChoiceResult | None = None
+
+    async def handle(controller: SessionController, incoming: AstrMessageEvent) -> None:
+        nonlocal result
+        text = (incoming.message_str or "").strip()
+        if text in CONFIRMATION_CANCEL_WORDS:
+            result = ChoiceResult("cancelled", incoming)
+            controller.stop()
+            return
+        if text.isdigit() and 1 <= int(text) <= count:
+            result = ChoiceResult("selected", incoming, int(text))
+            controller.stop()
+            return
+        await incoming.send(
+            incoming.plain_result(f"请输入 1-{count} 的序号，发送“取消”放弃。")
+        )
+
+    FILTERS.append(session_filter)
+    try:
+        await waiter.register_wait(handle, timeout=timeout)
+    except TimeoutError:
+        return ChoiceResult("timeout")
+    finally:
+        waiters.discard(waiter)
+        if session_filter in FILTERS:
+            FILTERS.remove(session_filter)
+    return result or ChoiceResult("cancelled")
+
+
+def _list_embedding_providers(context: Any) -> list[dict[str, Any]]:
+    """列出已加载的嵌入提供商，按提供商 ID 排序。"""
+    from astrbot.api.provider import ProviderType
+
+    manager = getattr(context, "provider_manager", None)
+    if manager is None:
+        return []
+    providers: list[dict[str, Any]] = []
+    for instance in manager.inst_map.values():
+        try:
+            meta = instance.meta()
+        except Exception as e:
+            logger.debug(f"[简单长期记忆] 读取提供商信息失败: {e}")
+            continue
+        if meta.provider_type != ProviderType.EMBEDDING:
+            continue
+        providers.append(
+            {
+                "id": str(meta.id),
+                "model": str(meta.model or meta.id),
+                "dim": int(instance.get_dim()),
+                "instance": instance,
+            }
+        )
+    providers.sort(key=lambda item: item["id"])
+    return providers
+
+
+async def _preflight_embedding(provider: dict[str, Any]) -> tuple[bool, str]:
+    """调用一次嵌入接口，校验可用性与实际维度。"""
+    model = provider["model"]
+    try:
+        vector = await provider["instance"].get_embedding("ping")
+    except Exception as e:
+        return False, f"嵌入模型 {model} 不可用: {type(e).__name__}: {e}"
+    actual = len(vector or [])
+    configured = provider["dim"]
+    if actual != configured:
+        return False, (
+            f"嵌入模型 {model} 返回 {actual} 维，与配置的 {configured} 维不一致，"
+            "请先修正该提供商的嵌入维度或维度发送模式"
+        )
+    return True, ""
 
 
 ADMIN_MANAGED_SCOPES = {
@@ -487,10 +592,11 @@ def _parse_command_args(event: AstrMessageEvent, full_cmd: str) -> str:
 
 
 def _parse_memory_flags(args_text: str) -> dict[str, Any]:
-    """解析 --all / --user <id> / --to <name> / --clear-cache 标志
+    """解析 --all / --user <id> / --to <name> / --clear-cache 等标志
 
     Returns:
         {"all": bool, "user": str, "to": str, "clear_cache": bool,
+         "clean_source": str, "drop_source": str,
          "positional": str, "user_missing_value": bool,
          "to_missing_value": bool, "unknown_flags": list[str]}
     """
@@ -498,10 +604,14 @@ def _parse_memory_flags(args_text: str) -> dict[str, Any]:
         "all": False,
         "user": "",
         "to": "",
+        "clean_source": "",
+        "drop_source": "",
         "clear_cache": False,
         "positional": "",
         "user_missing_value": False,
         "to_missing_value": False,
+        "clean_source_missing_value": False,
+        "drop_source_missing_value": False,
         "parse_error": "",
         "unknown_flags": [],
     }
@@ -530,6 +640,18 @@ def _parse_memory_flags(args_text: str) -> dict[str, Any]:
                 result["to_missing_value"] = True
         elif token == "--clear-cache":
             result["clear_cache"] = True
+        elif token == "--clean-source":
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+                i += 1
+                result["clean_source"] = tokens[i]
+            else:
+                result["clean_source_missing_value"] = True
+        elif token == "--drop-source":
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+                i += 1
+                result["drop_source"] = tokens[i]
+            else:
+                result["drop_source_missing_value"] = True
         elif token.startswith("--"):
             result["unknown_flags"].append(token)
         else:
@@ -837,6 +959,8 @@ def _validate_command(
     allow_all: bool = False,
     allow_user: bool = False,
     allow_to: bool = False,
+    allow_clean_source: bool = False,
+    allow_drop_source: bool = False,
     allow_clear_cache: bool = False,
     allow_positional: bool = True,
 ) -> str | None:
@@ -859,6 +983,18 @@ def _validate_command(
         return f"{cmd_name} 命令不支持 --user 参数"
     if not allow_to and args["to"]:
         return f"{cmd_name} 命令不支持 --to 参数"
+    if args["clean_source_missing_value"]:
+        if not allow_clean_source:
+            return f"{cmd_name} 命令不支持 --clean-source 参数"
+        return "需要指定旧知识库名称，用法: /memory rebuild --clean-source <旧知识库名>"
+    if args["drop_source_missing_value"]:
+        if not allow_drop_source:
+            return f"{cmd_name} 命令不支持 --drop-source 参数"
+        return "需要指定旧知识库名称，用法: /memory rebuild --drop-source <旧知识库名>"
+    if not allow_clean_source and args["clean_source"]:
+        return f"{cmd_name} 命令不支持 --clean-source 参数"
+    if not allow_drop_source and args["drop_source"]:
+        return f"{cmd_name} 命令不支持 --drop-source 参数"
     if not allow_clear_cache and args["clear_cache"]:
         return f"{cmd_name} 命令不支持 --clear-cache 参数"
     if not allow_all and args["all"]:
@@ -975,6 +1111,10 @@ class MemoryPlugin(Star):
         self._last_consolidation = 0.0
         self._background_tasks: set[asyncio.Task] = set()
         self._confirmation_waiters: set[SessionWaiter] = set()
+        # 原始 AstrBotConfig，用于把迁移结果写回插件配置
+        self._config_store = raw_config
+        # 建库流程串行锁，避免双适配器重复投递时建出两个知识库
+        self._kb_create_lock = asyncio.Lock()
         self._agent_managed_events: weakref.WeakSet[Any] = weakref.WeakSet()
         self._agent_managed_events_fallback: list[Any] = []
         self._agent_run_states: weakref.WeakKeyDictionary[Any, dict[str, Any]] = (
@@ -2595,7 +2735,7 @@ class MemoryPlugin(Star):
 
     @memory_group.command("rebuild")
     async def cmd_rebuild(self, event: AstrMessageEvent):
-        """重建或迁移记忆（管理员）/memory rebuild [--to <知识库名>] [--clear-cache]"""
+        """重建、迁移或清理知识库（管理员）"""
         if err := _ensure_initialized(self.memory_mgr):
             yield event.plain_result(err)
             return
@@ -2606,10 +2746,28 @@ class MemoryPlugin(Star):
             cmd_name="rebuild",
             require_admin=True,
             allow_to=True,
+            allow_clean_source=True,
+            allow_drop_source=True,
             allow_clear_cache=True,
             allow_positional=False,
         ):
             yield event.plain_result(err)
+            return
+
+        if args["clean_source"] or args["drop_source"]:
+            if args["clean_source"] and args["drop_source"]:
+                yield event.plain_result("--clean-source 与 --drop-source 不能同时使用")
+                return
+            if args["to"] or args["clear_cache"]:
+                yield event.plain_result(
+                    "清理旧库不能与 --to 或 --clear-cache 同时使用"
+                )
+                return
+            name = args["clean_source"] or args["drop_source"]
+            async for chunk in self._cmd_cleanup_source(
+                event, name, drop=bool(args["drop_source"])
+            ):
+                yield chunk
             return
 
         # --clear-cache: 清理重建缓存
@@ -2667,7 +2825,7 @@ class MemoryPlugin(Star):
             report += "  清理结果:\n"
             for key, ok in result.items():
                 report += f"    {key}: {'成功' if ok else '失败'}\n"
-            yield event.plain_result(report)
+            yield event.plain_result(report.rstrip("\n"))
             return
 
         target_kb_name = args["to"] or None
@@ -2710,15 +2868,17 @@ class MemoryPlugin(Star):
         )
         if target_kb_name:
             if target_missing:
-                report += "  目标知识库不存在，请检查名称\n"
-                yield event.plain_result(report)
+                async for chunk in self._cmd_rebuild_create(
+                    event, target_kb_name, source_count=source_count
+                ):
+                    yield chunk
                 return
             report += f"  目标已有记忆数: {target_count}\n"
             if target_count > 0:
-                report += "  目标已有记忆，执行前需要先清空或更换目标\n"
+                report += "  目标已有记忆，执行前需要先清空或更换目标"
                 yield event.plain_result(report)
                 return
-        report += "  请在本会话发送“确认”执行，发送“取消”放弃\n"
+        report += "  请在本会话发送“确认”执行，发送“取消”放弃"
         yield event.plain_result(report)
         logger.debug(
             "[简单长期记忆] rebuild 确认预览: mode=%s, source_count=%s, "
@@ -2762,6 +2922,8 @@ class MemoryPlugin(Star):
         if target_kb_name and not target_kb_id:
             yield event.plain_result("目标知识库不存在，请重新预览确认")
             return
+
+        source_kb_name = self.memory_mgr.current_kb_name
 
         if target_kb_name:
             yield event.plain_result(
@@ -2849,14 +3011,27 @@ class MemoryPlugin(Star):
                         f"差异: {v['diff']:+d} 条"
                     )
 
+            # 迁移成功后把插件配置切到目标库，避免重启回退
+            config_saved = False
+            if result["is_migration"] and result.get("migration_committed"):
+                config_saved = await self._persist_kb_name(result["target_kb"])
+
             # 迁移提示：仅当实际提交成功时显示切换信息
             if result["is_migration"]:
                 committed = result.get("migration_committed", False)
                 if committed:
                     report += f"\n\n  插件已切换到知识库: {result['target_kb']}"
+                    if config_saved:
+                        report += "\n  插件配置已保存，重启后仍使用该知识库"
+                    else:
+                        report += (
+                            "\n  插件配置写入失败，请把知识库选项改为 "
+                            f"{result['target_kb']}，否则重启会回退"
+                        )
                     report += (
-                        "\n  注意: 请同步更新插件配置中的知识库选项，"
-                        "否则重启后将回退到旧知识库"
+                        "\n  迁移只复制，源库数据仍在，可按需分别清理:"
+                        f"\n  {cmd_prefix}memory rebuild --clean-source {source_kb_name}"
+                        f"\n  {cmd_prefix}memory rebuild --drop-source {source_kb_name}"
                     )
                 else:
                     report += "\n\n  迁移未完成（存在失败），插件仍使用原知识库"
@@ -2883,6 +3058,308 @@ class MemoryPlugin(Star):
         except Exception as e:
             logger.exception("[简单长期记忆] rebuild 命令异常")
             yield event.plain_result(f"重建失败: {e}")
+
+    async def _persist_kb_name(self, target_kb_name: str) -> bool:
+        """把插件配置的知识库选项写为目标库。"""
+        try:
+            self._config_store["kb_name"] = [target_kb_name]
+            self.config["kb_name"] = [target_kb_name]
+            await self._config_store.save_config_async()
+            return True
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 写入知识库配置失败: {e}")
+            return False
+
+    async def _drop_created_kb(self, kb_id: str) -> bool:
+        """删除本次流程新建的知识库，失败返回 False。"""
+        try:
+            return bool(await self.context.kb_manager.delete_kb(kb_id))
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 删除新建知识库失败: {e}")
+            return False
+
+    async def _cmd_rebuild_create(
+        self,
+        event: AstrMessageEvent,
+        target_kb_name: str,
+        *,
+        source_count: int,
+    ) -> AsyncGenerator[Any, None]:
+        """目标库不存在时：确认创建、选模型、预检、建库、迁移、写配置。"""
+        if self._kb_create_lock.locked():
+            yield event.plain_result("已有建库或迁移流程在进行中，请稍后重试")
+            return
+
+        async with self._kb_create_lock:
+            yield event.plain_result(
+                f"[创建确认]\n"
+                f"  知识库 '{target_kb_name}' 不存在\n"
+                f"  当前知识库: {self.memory_mgr.current_kb_name}"
+                f"（{source_count} 条记忆）\n"
+                f"  回复“确认”创建并选择嵌入模型，发送“取消”放弃"
+            )
+            create_confirm = await _wait_for_confirmation(
+                event, _get_confirmation_waiters(self)
+            )
+            if create_confirm.status == "timeout":
+                yield event.plain_result("确认超时，未创建知识库")
+                return
+            if create_confirm.status == "busy":
+                yield event.plain_result("已有待确认操作，请先发送“确认”或“取消”")
+                return
+            if create_confirm.status != "confirmed":
+                yield event.plain_result("操作已取消，未创建知识库")
+                return
+            event = create_confirm.event or event
+            if not event.is_admin():
+                yield event.plain_result("该操作需要管理员权限")
+                return
+
+            providers = _list_embedding_providers(self.context)
+            if not providers:
+                yield event.plain_result(
+                    "没有可用的嵌入模型，请先在模型提供商中添加 embedding 提供商"
+                )
+                return
+            if await self.memory_mgr.kb_exists(target_kb_name):
+                yield event.plain_result(
+                    f"知识库 '{target_kb_name}' 已存在，"
+                    f"请直接使用 --to {target_kb_name}"
+                )
+                return
+
+            lines = ["[选择嵌入模型]"]
+            for index, provider in enumerate(providers, start=1):
+                lines.append(
+                    f"  {index}. {provider['id']}（{provider['model']}，"
+                    f"{provider['dim']} 维）"
+                )
+            lines.append(f"  回复 1-{len(providers)} 选择，发送“取消”放弃")
+            yield event.plain_result("\n".join(lines))
+
+            choice = await _wait_for_choice(
+                event, _get_confirmation_waiters(self), len(providers)
+            )
+            if choice.status == "timeout":
+                yield event.plain_result("选择超时，未创建知识库")
+                return
+            if choice.status == "busy":
+                yield event.plain_result("已有待确认操作，请先发送“确认”或“取消”")
+                return
+            if choice.status != "selected":
+                yield event.plain_result("操作已取消，未创建知识库")
+                return
+
+            event = choice.event or event
+            if not event.is_admin():
+                yield event.plain_result("该操作需要管理员权限")
+                return
+            provider = providers[choice.index - 1]
+            ready, detail = await _preflight_embedding(provider)
+            if not ready:
+                yield event.plain_result(detail)
+                return
+
+            cmd_prefix = _render_cmd_prefix(
+                self._get_cmd_prefix(event.unified_msg_origin)
+            )
+            source_kb_name = self.memory_mgr.current_kb_name
+            source_kb_id = await self.memory_mgr.get_kb_id_by_name(source_kb_name)
+            yield event.plain_result(
+                f"[迁移确认]\n"
+                f"  源知识库: {source_kb_name}\n"
+                f"  新知识库: {target_kb_name}\n"
+                f"  嵌入模型: {provider['model']}（{provider['dim']} 维）\n"
+                f"  待复制记忆: {source_count} 条\n"
+                f"  迁移只复制，源库保持原样\n"
+                f"  请在本会话发送“确认”执行，发送“取消”放弃"
+            )
+            confirmation = await _wait_for_confirmation(
+                event, _get_confirmation_waiters(self)
+            )
+            if confirmation.status == "timeout":
+                yield event.plain_result("确认超时，未创建知识库")
+                return
+            if confirmation.status == "busy":
+                yield event.plain_result("已有待确认操作，请先发送“确认”或“取消”")
+                return
+            if confirmation.status != "confirmed":
+                yield event.plain_result("操作已取消，未创建知识库")
+                return
+            event = confirmation.event or event
+            if not event.is_admin():
+                yield event.plain_result("该操作需要管理员权限")
+                return
+            current_source_id = await self.memory_mgr.get_kb_id_by_name(
+                self.memory_mgr.current_kb_name
+            )
+            if current_source_id != source_kb_id:
+                yield event.plain_result("知识库状态已变化，请重新预览确认")
+                return
+
+            try:
+                kb_helper = await self.context.kb_manager.create_kb(
+                    kb_name=target_kb_name,
+                    description=AUTO_CREATED_KB_DESCRIPTION,
+                    embedding_provider_id=provider["id"],
+                )
+            except Exception as e:
+                yield event.plain_result(f"创建知识库失败: {e}")
+                return
+            target_kb_id = kb_helper.kb.kb_id
+            yield event.plain_result(
+                f"正在迁移记忆到知识库 '{target_kb_name}'，请稍候..."
+            )
+            try:
+                result = await self.memory_mgr.rebuild_memories(
+                    target_kb_name=target_kb_name
+                )
+            except Exception as e:
+                logger.exception("[简单长期记忆] 新建知识库迁移异常")
+                removed = await self._drop_created_kb(target_kb_id)
+                report = f"迁移失败: {e}\n  源知识库未改动"
+                if removed:
+                    report += f"\n  已删除新建的知识库: {target_kb_name}"
+                yield event.plain_result(report)
+                return
+
+            committed = bool(result.get("migration_committed"))
+            if committed and not result.get("failed"):
+                config_saved = await self._persist_kb_name(target_kb_name)
+                report = (
+                    f"[迁移完成]\n"
+                    f"  源知识库: {source_kb_name}\n"
+                    f"  新知识库: {target_kb_name}\n"
+                    f"  总计: {result['total']}\n"
+                    f"  成功: {result['success']}\n"
+                    f"  失败: {result['failed']}"
+                )
+                if result.get("pending_flushed"):
+                    report += f"\n  缓冲写入: {result['pending_flushed']} 条"
+                verification = result.get("verification", {})
+                if verification:
+                    report += "\n\n[完整性校验]"
+                    status = "通过" if verification.get("passed") else "不一致"
+                    report += (
+                        f"\n  状态: {status}"
+                        f"\n  预期: {verification.get('expected')} 条, "
+                        f"实际: {verification.get('actual')} 条"
+                    )
+                report += "\n  插件已切换到新知识库"
+                if config_saved:
+                    report += "\n  插件配置已保存，重启后仍使用该知识库"
+                else:
+                    report += (
+                        "\n  插件配置写入失败，请把知识库选项改为 "
+                        f"{target_kb_name}，否则重启会回退"
+                    )
+                report += (
+                    "\n  迁移只复制，源库数据仍在，可按需分别清理:"
+                    f"\n  {cmd_prefix}memory rebuild --clean-source {source_kb_name}"
+                    f"\n  {cmd_prefix}memory rebuild --drop-source {source_kb_name}"
+                )
+                yield event.plain_result(report)
+                return
+
+            remaining = await self.memory_mgr.count_kb_memory_records_by_name(
+                target_kb_name
+            )
+            removed = False
+            if remaining == 0:
+                removed = await self._drop_created_kb(target_kb_id)
+            report = (
+                f"[迁移未完成]\n"
+                f"  原因: {result.get('error') or '迁移未提交'}\n"
+                f"  总计: {result['total']}\n"
+                f"  成功: {result['success']}\n"
+                f"  失败: {result['failed']}\n"
+                f"  源知识库未改动"
+            )
+            if removed:
+                report += f"\n  已删除新建的知识库: {target_kb_name}"
+            elif remaining:
+                report += (
+                    f"\n  新知识库保留 {remaining} 条已写入记录，请人工核对: "
+                    f"{target_kb_name}"
+                )
+            else:
+                report += f"\n  新知识库保留在知识库管理中: {target_kb_name}"
+            yield event.plain_result(report)
+
+    async def _cmd_cleanup_source(
+        self,
+        event: AstrMessageEvent,
+        source_kb_name: str,
+        *,
+        drop: bool,
+    ) -> AsyncGenerator[Any, None]:
+        """清理或删除迁移后的源知识库，两种操作各自单独确认。"""
+        check = await self.memory_mgr.verify_migration_source(source_kb_name)
+        if not check["ok"]:
+            yield event.plain_result(f"不能清理: {check['reason']}")
+            return
+
+        if drop:
+            title = "[删除旧知识库确认]"
+            action = "删除整个知识库（含 doc.db 与 index.faiss 文件）"
+        else:
+            title = "[清理旧库记忆确认]"
+            action = "删除旧库中的插件记忆、关联、接触与缓冲数据，保留知识库本体"
+        yield event.plain_result(
+            f"{title}\n"
+            f"  源知识库: {source_kb_name}（{check['source_count']} 条记忆）\n"
+            f"  当前知识库: {self.memory_mgr.current_kb_name}"
+            f"（{check['target_count']} 条记忆）\n"
+            f"  操作: {action}\n"
+            f"  请在本会话发送“确认”执行，发送“取消”放弃"
+        )
+
+        confirmation = await _wait_for_confirmation(
+            event, _get_confirmation_waiters(self)
+        )
+        if confirmation.status == "timeout":
+            yield event.plain_result("确认超时，操作未执行")
+            return
+        if confirmation.status == "busy":
+            yield event.plain_result("已有待确认操作，请先发送“确认”或“取消”")
+            return
+        if confirmation.status != "confirmed":
+            yield event.plain_result("操作已取消，未执行清理")
+            return
+        event = confirmation.event or event
+        if not event.is_admin():
+            yield event.plain_result("该操作需要管理员权限")
+            return
+
+        recheck = await self.memory_mgr.verify_migration_source(source_kb_name)
+        if not recheck["ok"]:
+            yield event.plain_result(f"核对未通过，操作未执行: {recheck['reason']}")
+            return
+
+        if drop:
+            result = await self.memory_mgr.drop_migration_source_kb(source_kb_name)
+            if not result["ok"]:
+                yield event.plain_result(f"删除失败: {result['reason']}")
+                return
+            yield event.plain_result(
+                f"[已删除旧知识库]\n"
+                f"  知识库: {result['kb_name']}\n"
+                f"  记忆: {result['memory_count']} 条"
+            )
+            return
+
+        result = await self.memory_mgr.clean_migration_source(source_kb_name)
+        if not result["ok"]:
+            yield event.plain_result(f"清理失败: {result['reason']}")
+            return
+        yield event.plain_result(
+            f"[已清理旧库记忆]\n"
+            f"  知识库: {result['kb_name']}\n"
+            f"  记忆: {result['memory_count']} 条\n"
+            f"  关联: {result['links']} 条\n"
+            f"  接触记录: {result['contacts']} 条\n"
+            f"  缓冲行: {result['inbox']} 条"
+        )
 
     @memory_group.command("review")
     async def cmd_review(self, event: AstrMessageEvent):

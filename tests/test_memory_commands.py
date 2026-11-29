@@ -12,7 +12,8 @@ import json
 import unittest
 import uuid
 
-from astrbot.core.utils.session_waiter import USER_SESSIONS, SessionWaiter
+from astrbot.core.pipeline.process_stage.stage import ProcessStage
+from astrbot.core.utils.session_waiter import FILTERS, USER_SESSIONS
 from real_stack import (
     CHAT_PROVIDER_ID,
     EMBEDDING_PROVIDER_ID,
@@ -24,6 +25,10 @@ from real_stack import (
     plugin_main,
     real_message_event,
 )
+
+from contact_index import ContactIndex, ContactObservation
+from maintenance.inbox import InboxRecord, MaintenanceInbox
+from maintenance.links import MemoryLinkManager
 
 PRIVATE_UMO = "qq:private:u1"
 OTHER_PRIVATE_UMO = "qq:private:u2"
@@ -111,12 +116,31 @@ async def _active_uris(mgr):
 
 
 async def _await_session(session_id, timeout=5.0):
-    """等待命令真正注册确认会话，避免与命令生成器抢跑。"""
+    """等待命令注册确认会话与派发过滤器，避免与命令生成器抢跑。"""
     for _ in range(int(timeout / 0.01)):
-        if session_id in USER_SESSIONS:
+        registered = any(
+            getattr(item, "session_id", None) == session_id for item in FILTERS
+        )
+        if session_id in USER_SESSIONS and registered:
             return
         await asyncio.sleep(0.01)
     raise AssertionError(f"confirmation session not registered: {session_id}")
+
+
+async def _await_next_waiter(session_id, previous, timeout=5.0):
+    """等待同一会话注册下一个等待者，返回新的 SessionWaiter。"""
+    for _ in range(int(timeout / 0.01)):
+        current = USER_SESSIONS.get(session_id)
+        if current is not None and current is not previous:
+            return current
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"next confirmation waiter not registered: {session_id}")
+
+
+async def _dispatch_reply(event, reply):
+    """经真实 ProcessStage 派发回复，覆盖 FILTERS 派发边界。"""
+    async for _ in ProcessStage().process(_reply_event(event, reply)):
+        pass
 
 
 class _PluginCase(RealStackTestCase):
@@ -138,7 +162,7 @@ class _PluginCase(RealStackTestCase):
         )
         for reply in replies:
             await _await_session(session_id)
-            await SessionWaiter.trigger(session_id, _reply_event(event, reply))
+            await _dispatch_reply(event, reply)
         return await asyncio.wait_for(collector, timeout=60)
 
     async def assert_memory_uri(self, uri):
@@ -174,10 +198,10 @@ class ConfirmationSessionTests(RealStackTestCase):
             plugin_main._wait_for_confirmation(event, waiters, timeout=5)
         )
         await _await_session(session_id)
-        await SessionWaiter.trigger(session_id, _reply_event(event, "其他消息"))
+        await _dispatch_reply(event, "其他消息")
         await asyncio.sleep(0.05)
         self.assertFalse(waiter_task.done())
-        await SessionWaiter.trigger(session_id, _reply_event(event, "确认"))
+        await _dispatch_reply(event, "确认")
         result = await asyncio.wait_for(waiter_task, timeout=5)
         self.assertEqual(result.status, "confirmed")
         self.assertEqual(result.event.message_str, "确认")
@@ -196,7 +220,7 @@ class ConfirmationSessionTests(RealStackTestCase):
             plugin_main._wait_for_confirmation(event, cancel_waiters, timeout=5)
         )
         await _await_session(session_id)
-        await SessionWaiter.trigger(session_id, _reply_event(event, "取消"))
+        await _dispatch_reply(event, "取消")
         cancelled = await asyncio.wait_for(cancel_task, timeout=5)
         self.assertEqual(cancelled.status, "cancelled")
         self.assertEqual(cancel_waiters, set())
@@ -609,6 +633,252 @@ class MemoryManagerTests(RealStackTestCase):
         self.assertTrue(result["verification"]["passed"])
         self.assertEqual(self.mgr.current_kb_name, target_name)
         self.assertEqual(self.mgr._kb_helper.kb.kb_name, target_name)
+
+
+class _RecordingConfig(dict):
+    """AstrBotConfig 的最小替身：记录写盘次数。"""
+
+    def __init__(self, initial):
+        super().__init__(initial)
+        self.saved = 0
+
+    async def save_config_async(self, replace_config=None) -> bool:
+        self.saved += 1
+        return True
+
+
+class RebuildMigrationTests(_PluginCase):
+    """--to 建库迁移与两个清理入口的真实栈行为。"""
+
+    async def asyncSetUp(self):
+        await self.start_stack(
+            with_decision=False,
+            with_plugin=True,
+            config={
+                "use_reranker": False,
+                "extraction_provider_id": CHAT_PROVIDER_ID,
+                "maintenance_model_id": CHAT_PROVIDER_ID,
+            },
+        )
+        self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
+        self.plugin._config_store = _RecordingConfig(dict(self.plugin.config))
+        self.mgr._kv_put = self.plugin.put_kv_data
+        self.mgr._kv_get = self.plugin.get_kv_data
+        self.mgr._kv_delete = self.plugin.delete_kv_data
+
+    async def seed(self, uri, content, *, sender="u1"):
+        """通过真实管理器写入一条记忆。"""
+        event = _event(sender=sender, umo=f"qq:private:{sender}")
+        return await self.mgr.store_memory(event, content, "facts", uri=uri)
+
+    async def uris(self, kb_helper):
+        """读取某个知识库中的记忆 URI 集合。"""
+        docs = await kb_helper.vec_db.document_storage.get_documents(
+            metadata_filters={"is_memory_record": True}, limit=100
+        )
+        return {
+            (
+                json.loads(doc["metadata"])
+                if isinstance(doc["metadata"], str)
+                else doc["metadata"]
+            )["uri"]
+            for doc in docs
+        }
+
+    async def answers(self, name, event, *replies):
+        """依次投递多轮回复：先等上一轮退场，再等新会话注册。"""
+        handler = getattr(MemoryPlugin, name)
+        session_id = plugin_main._ConfirmationSessionFilter(event).session_id
+        collector = asyncio.ensure_future(
+            collect_command_text(handler(self.plugin, event))
+        )
+        await _await_session(session_id)
+        waiter = USER_SESSIONS.get(session_id)
+        await _dispatch_reply(event, replies[0])
+        for reply in replies[1:]:
+            waiter = await _await_next_waiter(session_id, waiter)
+            await _dispatch_reply(event, reply)
+        return await asyncio.wait_for(collector, timeout=60)
+
+    async def test_missing_target_asks_then_creates_and_migrates(self):
+        await self.seed("facts://a", "用户喜欢手冲咖啡")
+        await self.seed("facts://b", "用户常驻杭州")
+        source_name = self.kb_name
+        target_name = f"{self.kb_name}-new"
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --to {target_name}",
+        )
+        result = await self.answers("cmd_rebuild", event, "确认", "1", "确认")
+
+        # 三步问答：创建确认 → 选嵌入模型 → 迁移确认
+        self.assertIn("[创建确认]", result[0])
+        self.assertIn(f"知识库 '{target_name}' 不存在", result[0])
+        self.assertIn("[选择嵌入模型]", result[1])
+        self.assertIn(f"1. {EMBEDDING_PROVIDER_ID}", result[1])
+        self.assertIn("[迁移确认]", result[2])
+        self.assertIn(f"新知识库: {target_name}", result[2])
+        self.assertIn("迁移只复制", result[2])
+        self.assertIn("[迁移完成]", result[-1])
+
+        # 配置写回：运行时视图与持久化配置都切到新库
+        self.assertEqual(self.plugin.config["kb_name"], [target_name])
+        self.assertEqual(self.plugin._config_store["kb_name"], [target_name])
+        self.assertEqual(self.plugin._config_store.saved, 1)
+        self.assertIn("插件配置已保存", result[-1])
+
+        # 复制语义：新库拿到全部记忆，源库一条不少
+        target_kb = await self.context.kb_manager.get_kb_by_name(target_name)
+        source_kb = await self.context.kb_manager.get_kb_by_name(source_name)
+        self.assertEqual(await self.uris(target_kb), {"facts://a", "facts://b"})
+        self.assertEqual(await self.uris(source_kb), {"facts://a", "facts://b"})
+        self.assertIn("astrbot_plugin_simple_long_memory", target_kb.kb.description)
+        record = await self.mgr.get_migration_record()
+        self.assertEqual(record["source_kb_name"], source_name)
+        self.assertEqual(record["target_kb_name"], target_name)
+        self.assertEqual(self.mgr.current_kb_name, target_name)
+
+    async def test_create_cancelled_leaves_no_kb(self):
+        target_name = f"{self.kb_name}-cancel"
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --to {target_name}",
+        )
+        result = await self.cmd("cmd_rebuild", event, "取消")
+        self.assertIn("[创建确认]", result[0])
+        self.assertEqual(result[-1], "操作已取消，未创建知识库")
+        self.assertIsNone(await self.context.kb_manager.get_kb_by_name(target_name))
+
+    async def test_existing_target_migration_persists_config(self):
+        await self.seed("facts://x", "用户喜欢手冲咖啡")
+        source_name = self.kb_name
+        target_name = f"{self.kb_name}-existing"
+        await self.context.kb_manager.create_kb(
+            target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+        )
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --to {target_name}",
+        )
+        result = await self.cmd("cmd_rebuild", event, "确认")
+        self.assertIn("[迁移确认]", result[0])
+        self.assertIn("[迁移完成]", result[-1])
+        self.assertIn("插件配置已保存", result[-1])
+        self.assertIn(f"--clean-source {source_name}", result[-1])
+        self.assertEqual(self.plugin.config["kb_name"], [target_name])
+        self.assertEqual(await self.uris(self.mgr._kb_helper), {"facts://x"})
+
+    async def test_copy_tables_then_clean_source_and_drop_kb(self):
+        await self.seed("facts://a", "用户喜欢手冲咖啡")
+        await self.seed("facts://b", "用户常驻杭州")
+        await self.mgr.link_manager.add_link(
+            "facts://a", "facts://b", "related", reason="同一用户"
+        )
+        await self.mgr._contact_index.ensure_table()
+        await self.mgr._contact_index.observe(
+            ContactObservation(
+                platform_id="qq",
+                bot_id="bot",
+                user_id="u1",
+                umo="qq:private:u1",
+                session_type="private",
+            )
+        )
+        await self.mgr.inbox.ensure_table()
+        await self.mgr.inbox.append(
+            InboxRecord(
+                umo="qq:private:u1",
+                platform_id="qq",
+                session_type="private",
+                session_id="s1",
+                conversation_id="c1",
+                sender_id="u1",
+                sender_name="小明",
+                user_text="你好",
+                assistant_brief="回复",
+            )
+        )
+
+        source_name = self.kb_name
+        target_name = f"{self.kb_name}-copy"
+        await self.context.kb_manager.create_kb(
+            target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+        )
+        result = await self.mgr.rebuild_memories(target_kb_name=target_name)
+        self.assertTrue(result["migration_committed"])
+
+        # 关联、接触、缓冲三张表随记忆一起复制到新库
+        self.assertEqual(len(await self.mgr.link_manager.export_all()), 1)
+        self.assertEqual(len(await self.mgr._contact_index.export_all()), 1)
+        self.assertEqual(len(await self.mgr.inbox.export_all()), 1)
+
+        # 第一个清理入口：清空源库记忆数据，知识库本体保留
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --clean-source {source_name}",
+        )
+        result = await self.cmd("cmd_rebuild", event, "确认")
+        self.assertIn("[清理旧库记忆确认]", result[0])
+        self.assertIn("保留知识库本体", result[0])
+        self.assertIn("[已清理旧库记忆]", result[-1])
+        source_kb = await self.context.kb_manager.get_kb_by_name(source_name)
+        self.assertIsNotNone(source_kb)
+        self.assertEqual(await self.uris(source_kb), set())
+        self.assertEqual(len(await MemoryLinkManager(source_kb.vec_db).export_all()), 0)
+        self.assertEqual(len(await ContactIndex(source_kb.vec_db).export_all()), 0)
+        self.assertEqual(len(await MaintenanceInbox(source_kb.vec_db).export_all()), 0)
+        # 新库数据不受影响
+        self.assertEqual(
+            await self.uris(self.mgr._kb_helper), {"facts://a", "facts://b"}
+        )
+        self.assertEqual(len(await self.mgr.link_manager.export_all()), 1)
+
+        # 第二个清理入口：删除源知识库本体，单独确认
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --drop-source {source_name}",
+        )
+        result = await self.cmd("cmd_rebuild", event, "确认")
+        self.assertIn("[删除旧知识库确认]", result[0])
+        self.assertIn("[已删除旧知识库]", result[-1])
+        self.assertIsNone(await self.context.kb_manager.get_kb_by_name(source_name))
+
+    async def test_cleanup_rejected_without_record_or_when_target_lost_records(self):
+        source_name = self.kb_name
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --clean-source {source_name}",
+        )
+        result = await self.cmd("cmd_rebuild", event)
+        self.assertTrue(result[0].startswith("不能清理: 没有迁移来源记录"), result[0])
+
+        await self.seed("facts://a", "用户喜欢手冲咖啡")
+        target_name = f"{self.kb_name}-drift"
+        await self.context.kb_manager.create_kb(
+            target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+        )
+        await self.mgr.rebuild_memories(target_kb_name=target_name)
+        # 目标库丢掉一条后，清理必须被核对拦住
+        await self.mgr.vec_db.delete_documents(
+            metadata_filters={"uri": "facts://a", "is_memory_record": True}
+        )
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --clean-source {source_name}",
+        )
+        result = await self.cmd("cmd_rebuild", event)
+        self.assertTrue(
+            result[0].startswith("不能清理: 目标库缺少 1 条源库记忆"), result[0]
+        )
+        source_kb = await self.context.kb_manager.get_kb_by_name(source_name)
+        self.assertEqual(await self.uris(source_kb), {"facts://a"})
 
 
 class UserMemoryToolTests(_PluginCase):

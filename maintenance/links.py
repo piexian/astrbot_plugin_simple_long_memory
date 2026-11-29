@@ -226,6 +226,19 @@ class MemoryLinkManager:
             logger.debug(f"[简单长期记忆] 查询入边关联失败: {e}")
             return []
 
+    async def clear_all(self) -> int:
+        """删除全部关联边，返回删除行数。"""
+        try:
+            doc_storage = self._vec_db.document_storage
+            async with doc_storage.get_session() as session, session.begin():
+                from sqlalchemy import text as sa_text
+
+                result = await session.execute(sa_text("DELETE FROM memory_links"))
+                return max(0, result.rowcount or 0)
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 清空关联表失败: {e}")
+            return 0
+
     async def delete_links_for_uris(self, uris: list[str]) -> int:
         """级联删除涉及指定 URI 的所有关联边。"""
         uris = [u for u in uris if u]
