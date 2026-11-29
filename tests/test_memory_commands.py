@@ -11,6 +11,7 @@ import asyncio
 import json
 import unittest
 import uuid
+from unittest.mock import AsyncMock, patch
 
 from astrbot.core.pipeline.process_stage.stage import ProcessStage
 from astrbot.core.utils.session_waiter import FILTERS, USER_SESSIONS
@@ -22,6 +23,7 @@ from real_stack import (
     collect_command_text,
     decisions_by_request_probability,
     make_memory_meta,
+    memory_manager_module,
     plugin_main,
     real_message_event,
 )
@@ -847,6 +849,134 @@ class RebuildMigrationTests(_PluginCase):
         self.assertIn("[删除旧知识库确认]", result[0])
         self.assertIn("[已删除旧知识库]", result[-1])
         self.assertIsNone(await self.context.kb_manager.get_kb_by_name(source_name))
+
+    async def test_cleanup_rejected_when_source_recreated_with_same_name(self):
+        await self.seed("facts://a", "用户喜欢手冲咖啡")
+        source_name = self.kb_name
+        target_name = f"{self.kb_name}-replace"
+        await self.context.kb_manager.create_kb(
+            target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+        )
+        await self.mgr.rebuild_memories(target_kb_name=target_name)
+
+        # 迁移后删掉源库再用同名重建：名称相同但 ID 变了
+        source_kb = await self.context.kb_manager.get_kb_by_name(source_name)
+        old_kb_id = source_kb.kb.kb_id
+        await self.context.kb_manager.delete_kb(old_kb_id)
+        recreated = await self.context.kb_manager.create_kb(
+            source_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+        )
+        self.assertNotEqual(recreated.kb.kb_id, old_kb_id)
+
+        for flag in ("--clean-source", "--drop-source"):
+            with self.subTest(flag=flag):
+                event = _event(
+                    sender="admin",
+                    admin=True,
+                    message_str=f"memory rebuild {flag} {source_name}",
+                )
+                result = await self.cmd("cmd_rebuild", event)
+                self.assertTrue(result[0].startswith("不能清理: 源知识库"), result[0])
+                self.assertIn("同名重建", result[0])
+        # 同名重建的库及其数据都没有被触碰
+        self.assertEqual(await self.uris(recreated), set())
+        self.assertIsNotNone(await self.context.kb_manager.get_kb_by_name(source_name))
+
+    async def test_legacy_records_are_copied_and_cleaned(self):
+        await self.seed("facts://a", "用户喜欢手冲咖啡")
+        source_name = self.kb_name
+        source_kb = await self.context.kb_manager.get_kb_by_name(source_name)
+        # 没有 is_memory_record 标记的历史记忆也要算进迁移与清理
+        await source_kb.vec_db.insert(
+            "用户常驻杭州",
+            {
+                "uri": "facts://legacy",
+                "kb_id": source_kb.kb.kb_id,
+                "deprecated": False,
+            },
+            "doc-legacy",
+        )
+        target_name = f"{self.kb_name}-legacy"
+        await self.context.kb_manager.create_kb(
+            target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+        )
+        result = await self.mgr.rebuild_memories(target_kb_name=target_name)
+        self.assertEqual(result["total"], 2)
+
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --clean-source {source_name}",
+        )
+        result = await self.cmd("cmd_rebuild", event, "确认")
+        self.assertIn("2 条记忆", result[0])
+        self.assertIn("记忆: 2 条", result[-1])
+        self.assertEqual(await self.uris(source_kb), set())
+
+    async def _reset_to_source_kb(self, source_name):
+        """迁移失败后把管理器恢复到源库，便于同一用例继续验证。"""
+        kb_helper = await self.context.kb_manager.get_kb_by_name(source_name)
+        self.mgr._kb_name = source_name
+        self.mgr._kb_helper = kb_helper
+        self.mgr._link_manager = MemoryLinkManager(kb_helper.vec_db)
+        self.mgr._contact_index = ContactIndex(kb_helper.vec_db)
+        self.mgr.inbox = MaintenanceInbox(kb_helper.vec_db)
+
+    async def test_auxiliary_table_failures_abort_commit(self):
+        source_name = self.kb_name
+        await self.seed("facts://a", "用户喜欢手冲咖啡")
+        source_kb = await self.context.kb_manager.get_kb_by_name(source_name)
+        # 导出失败与导入失败都不能提交迁移
+        for case, patcher in (
+            (
+                "export",
+                patch.object(
+                    memory_manager_module.ContactIndex,
+                    "export_all",
+                    new=AsyncMock(return_value=None),
+                ),
+            ),
+            (
+                "import",
+                patch.object(
+                    memory_manager_module.MemoryLinkManager,
+                    "import_all",
+                    new=AsyncMock(return_value=None),
+                ),
+            ),
+        ):
+            with self.subTest(case=case):
+                target_name = f"{self.kb_name}-{case}"
+                await self.context.kb_manager.create_kb(
+                    target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+                )
+                with patcher:
+                    result = await self.mgr.rebuild_memories(target_kb_name=target_name)
+                self.assertFalse(result["migration_committed"])
+                self.assertEqual(self.mgr.current_kb_name, source_name)
+                self.assertEqual(await self.uris(source_kb), {"facts://a"})
+                await self._reset_to_source_kb(source_name)
+
+    async def test_cleanup_reports_clear_failure(self):
+        await self.seed("facts://a", "用户喜欢手冲咖啡")
+        source_name = self.kb_name
+        target_name = f"{self.kb_name}-clearfail"
+        await self.context.kb_manager.create_kb(
+            target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
+        )
+        await self.mgr.rebuild_memories(target_kb_name=target_name)
+        event = _event(
+            sender="admin",
+            admin=True,
+            message_str=f"memory rebuild --clean-source {source_name}",
+        )
+        with patch.object(
+            memory_manager_module.ContactIndex,
+            "clear_all",
+            new=AsyncMock(return_value=None),
+        ):
+            result = await self.cmd("cmd_rebuild", event, "确认")
+        self.assertTrue(result[-1].startswith("清理失败"), result[-1])
 
     async def test_cleanup_rejected_without_record_or_when_target_lost_records(self):
         source_name = self.kb_name

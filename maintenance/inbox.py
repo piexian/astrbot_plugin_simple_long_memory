@@ -384,8 +384,8 @@ class MaintenanceInbox:
         )
         return result
 
-    async def clear_all(self) -> int:
-        """清空缓冲表，返回删除行数。"""
+    async def clear_all(self) -> int | None:
+        """清空缓冲表，返回删除行数；失败返回 None。"""
         if not self._initialized:
             return 0
         try:
@@ -401,7 +401,7 @@ class MaintenanceInbox:
                 return max(0, result.rowcount or 0)
         except Exception as e:
             logger.warning(f"[简单长期记忆] 清空缓冲表失败: {type(e).__name__}")
-            return 0
+            return None
 
     async def purge_terminal(
         self,
@@ -629,8 +629,8 @@ class MaintenanceInbox:
             realtime_extracted=any(row.realtime_extracted for row in rows),
         )
 
-    async def export_all(self) -> list[dict[str, Any]]:
-        """导出全部缓冲行（用于 KB 迁移）。"""
+    async def export_all(self) -> list[dict[str, Any]] | None:
+        """导出全部缓冲行（用于 KB 迁移）；失败返回 None。"""
         try:
             doc_storage = self._vec_db.document_storage
             async with doc_storage.get_session() as session:
@@ -649,10 +649,10 @@ class MaintenanceInbox:
                 return [dict(row) for row in rows]
         except Exception as e:
             logger.warning(f"[简单长期记忆] 导出缓冲表失败: {type(e).__name__}")
-            return []
+            return None
 
-    async def import_all(self, records: list[dict[str, Any]]) -> int:
-        """把缓冲行写入当前 KB，返回写入行数。"""
+    async def import_all(self, records: list[dict[str, Any]]) -> int | None:
+        """把缓冲行写入当前 KB，返回写入行数；失败返回 None。"""
         if not records:
             return 0
         try:
@@ -682,7 +682,7 @@ class MaintenanceInbox:
             return len(records)
         except Exception as e:
             logger.warning(f"[简单长期记忆] 导入缓冲表失败: {type(e).__name__}")
-            return 0
+            return None
 
     async def _execute_write(self, statement: str, params: dict[str, Any]) -> bool:
         if not self._initialized:
