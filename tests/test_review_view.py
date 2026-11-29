@@ -68,22 +68,68 @@ class ReviewViewContractTests(unittest.TestCase):
         )
         self.assertTrue(schema["maintenance_config_migrated"].get("invisible"))
         # 对象内 _special 提示保留
-        # 对象内 _special 提示保留
         items = schema["maintenance"]["items"]
         self.assertEqual(items["model_id"]["_special"], "select_provider")
         self.assertEqual(items["review_notify_umo"]["_special"], "umo")
         # 巡检与 merge 采样是两个独立键，保留各自默认行为
         self.assertEqual(items["organizer_batch_size"]["default"], 30)
         self.assertEqual(items["organizer_merge_batch_size"]["default"], 200)
-        # 已确认无代码读取的预留键在折叠组内也保持不可见
-        for reserved in (
+        # 无代码读取的预留键已整键移除，schema 与迁移映射都不再保留
+        for removed in (
             "context_max_rounds",
             "context_max_chars",
             "context_max_age_days",
             "review_notify_schedule",
             "review_notify_time",
+            "analyst_detect_contradiction",
         ):
-            self.assertTrue(items[reserved].get("invisible"), reserved)
+            self.assertNotIn(removed, items)
+            self.assertNotIn(f"maintenance_{removed}", schema)
+
+    def test_default_view_only_shows_basic_settings(self):
+        """默认配置下面板只暴露基础项，折叠组内只剩总开关。"""
+        schema = json.loads(
+            (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+        )
+
+        def defaults(scope):
+            return {
+                key: item.get("default")
+                for key, item in scope.items()
+                if isinstance(item, dict)
+            }
+
+        def shown(scope, values):
+            return [
+                key
+                for key, item in scope.items()
+                if isinstance(item, dict)
+                and not item.get("invisible")
+                and all(
+                    values.get(path) == expected
+                    for path, expected in (item.get("condition") or {}).items()
+                )
+            ]
+
+        self.assertEqual(
+            shown(schema, defaults(schema)),
+            [
+                "kb_name",
+                "auto_memorize",
+                "extraction_interval",
+                "extraction_provider_id",
+                "summarization_provider_id",
+                "global_memory",
+                "share_contacts_across_bots",
+                "share_group_across_groups",
+                "enable_admin_global_memory_tool",
+                "max_memories_per_inject",
+                "show_advanced",
+                "maintenance",
+            ],
+        )
+        group = schema["maintenance"]["items"]
+        self.assertEqual(shown(group, defaults(group)), ["enabled"])
 
     def test_metadata_view_spec_matches_registered_actions(self):
         meta = yaml.safe_load(

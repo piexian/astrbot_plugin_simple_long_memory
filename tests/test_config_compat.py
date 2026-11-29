@@ -29,12 +29,10 @@ OLD_FLAT_CONFIG = {
     "maintenance_enabled": True,
     "maintenance_window": "03:00-07:00",
     "maintenance_max_llm_calls": 30,
-    "maintenance_analyst_detect_contradiction": False,
     "maintenance_curator_model_id": "provider-x",
     "auto_purge_after_days": 14,
     "review_notify_enabled": False,
     "review_notify_umo": "webchat:FriendMessage:admin",
-    "context_max_rounds": 20,
     "persona_mode": "manual",
     "persona_summary": "简洁中文回复",
 }
@@ -67,12 +65,10 @@ class MigrationRealConfigTests(unittest.TestCase):
             self.assertTrue(obj["enabled"])
             self.assertEqual(obj["window"], "03:00-07:00")
             self.assertEqual(obj["max_llm_calls"], 30)
-            self.assertFalse(obj["analyst_detect_contradiction"])
             self.assertEqual(obj["curator_model_id"], "provider-x")
             self.assertEqual(obj["auto_purge_after_days"], 14)
             self.assertFalse(obj["review_notify_enabled"])
             self.assertEqual(obj["review_notify_umo"], "webchat:FriendMessage:admin")
-            self.assertEqual(obj["context_max_rounds"], 20)
             self.assertEqual(obj["persona_mode"], "manual")
             self.assertEqual(obj["persona_summary"], "简洁中文回复")
             self.assertTrue(cfg[MIGRATION_MARKER_KEY])

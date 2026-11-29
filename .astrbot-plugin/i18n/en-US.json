@@ -9,14 +9,6 @@
       "description": "Memory Knowledge Base",
       "hint": "Select the knowledge base used to store long-term memories. Required. Create one first in Knowledge Base Management and configure an embedding model."
     },
-    "extraction_provider_id": {
-      "description": "Memory Extraction Model",
-      "hint": "LLM used to extract memories from conversations. Leave empty to use the current chat model."
-    },
-    "summarization_provider_id": {
-      "description": "Memory Summarization Model",
-      "hint": "LLM used for future memory merging and compression. Leave empty to use the current chat model."
-    },
     "auto_memorize": {
       "description": "Automatic Memory Mode",
       "hint": "When enabled, memories are automatically extracted and stored after conversations."
@@ -25,9 +17,13 @@
       "description": "Extraction Interval (turns)",
       "hint": "Run memory extraction every N conversation turns and summarize those turns."
     },
-    "extraction_min_content_length": {
-      "description": "Minimum Extraction Length",
-      "hint": "Skip memory extraction when the accumulated conversation is shorter than this many characters."
+    "extraction_provider_id": {
+      "description": "Memory Extraction Model",
+      "hint": "LLM used to extract memories from conversations. Leave empty to use the current chat model."
+    },
+    "summarization_provider_id": {
+      "description": "Memory Summarization Model",
+      "hint": "LLM used for future memory merging and compression. Leave empty to use the current chat model."
     },
     "global_memory": {
       "description": "Per-Person Cross-Session Sharing",
@@ -41,17 +37,21 @@
       "description": "Cross-Group Sharing",
       "hint": "Share group-scoped memories with other groups of the same platform instance, never DMs. Does not expand personal or conversation visibility."
     },
-    "recall_query_max_chars": {
-      "description": "Recall Query Character Limit",
-      "hint": "Bound automatic and tool recall queries to 128–2048 characters, preserving the current question first. Explicit length errors allow at most one shortened retry per recall."
-    },
-    "recall_timeout_seconds": {
-      "description": "Recall Time Budget (seconds)",
-      "hint": "All recall channels share a 2–30 second deadline; automatic query optimization uses at most 40%. Keep successful channels without retrying the whole operation."
+    "enable_admin_global_memory_tool": {
+      "description": "Enable Admin Global Memory Tool",
+      "hint": "When enabled, provides administrator-only global-memory storage plus exact search and confirmed removal across global, personal, group, and conversation scopes."
     },
     "max_memories_per_inject": {
       "description": "Memories Per Injection",
       "hint": "Maximum number of memories injected into each LLM request."
+    },
+    "show_advanced": {
+      "description": "Show Advanced Settings",
+      "hint": "Reveals recall parameters, thresholds, model overrides, and cleanup policies. Turning it off only hides them; saved values stay unchanged."
+    },
+    "extraction_min_content_length": {
+      "description": "Minimum Extraction Length",
+      "hint": "Skip memory extraction when the accumulated conversation is shorter than this many characters."
     },
     "max_memory_list_scan": {
       "description": "Memory List Scan Limit",
@@ -61,13 +61,21 @@
       "description": "Delete Scan Page Size",
       "hint": "Number of matched records scanned per page before deleting or clearing memories. Larger values are faster but use more memory per operation."
     },
-    "memory_ttl_days": {
-      "description": "Memory TTL (days)",
-      "hint": "Low-frequency memories older than this many days may be compressed into impressions."
+    "recall_query_max_chars": {
+      "description": "Recall Query Character Limit",
+      "hint": "Bound automatic and tool recall queries to 128–2048 characters, preserving the current question first. Explicit length errors allow at most one shortened retry per recall."
+    },
+    "recall_timeout_seconds": {
+      "description": "Recall Time Budget (seconds)",
+      "hint": "All recall channels share a 2–30 second deadline; automatic query optimization uses at most 40%. Keep successful channels without retrying the whole operation."
     },
     "use_reranker": {
       "description": "Enable Reranker",
       "hint": "Use the knowledge base reranker to improve memory recall ordering. Requires a reranker model configured on the knowledge base."
+    },
+    "recall_sparse_fusion": {
+      "description": "Enable Sparse Retrieval Fusion",
+      "hint": "Adds FTS5 keyword sparse retrieval atop dense vector search and fuses both via RRF, improving recall for keywords/proper nouns. Falls back to dense-only when FTS5 is unavailable."
     },
     "optimize_recall_query": {
       "description": "Optimize Recall Query",
@@ -76,14 +84,6 @@
     "optimize_recall_query_timeout": {
       "description": "Recall Optimization Timeout (seconds)",
       "hint": "Maximum wait time for recall query optimization. On timeout, the original query is used so conversation responses are not blocked."
-    },
-    "enable_admin_global_memory_tool": {
-      "description": "Enable Admin Global Memory Tool",
-      "hint": "When enabled, provides administrator-only global-memory storage plus exact search and confirmed removal across global, personal, group, and conversation scopes."
-    },
-    "recall_sparse_fusion": {
-      "description": "Enable Sparse Retrieval Fusion",
-      "hint": "Adds FTS5 keyword sparse retrieval atop dense vector search and fuses both via RRF, improving recall for keywords/proper nouns. Falls back to dense-only when FTS5 is unavailable."
     },
     "recall_weight_importance": {
       "description": "Recall Weight - Importance",
@@ -100,6 +100,10 @@
     "recall_recency_halflife_days": {
       "description": "Recall Recency Halflife (days)",
       "hint": "Recency decay halflife: a memory N days old scores about 0.5"
+    },
+    "memory_ttl_days": {
+      "description": "Memory TTL (days)",
+      "hint": "Low-frequency memories older than this many days may be compressed into impressions."
     },
     "memory_consolidation_enabled": {
       "description": "Enable Memory Consolidation",
@@ -140,17 +144,13 @@
         "description": "Max LLM Calls per Cycle",
         "hint": "Hard cap on total LLM calls across all agents within a single maintenance cycle"
       },
-      "max_ops_per_cycle": {
-        "description": "Max Operations per Cycle",
-        "hint": "Hard cap on total operations proposed by the organizer and analyst per cycle; excess items are deferred to the next cycle"
-      },
       "llm_timeout": {
         "description": "LLM Call Timeout (seconds)",
         "hint": "Maximum wait time for a single background LLM request"
       },
-      "pending_queue_max": {
-        "description": "Pending Review Queue Limit",
-        "hint": "Maximum pending items kept in the manual review queue; excess items are dropped and logged"
+      "max_ops_per_cycle": {
+        "description": "Max Operations per Cycle",
+        "hint": "Hard cap on total operations proposed by the organizer and analyst per cycle; excess items are deferred to the next cycle"
       },
       "extract_enabled": {
         "description": "Enable Conversation Extraction",
@@ -200,17 +200,13 @@
         "description": "Max New Links per Analyst Run",
         "hint": "Maximum number of new memory links the analyst may propose in one maintenance cycle"
       },
-      "analyst_detect_contradiction": {
-        "description": "Detect Contradictions in Analyst",
-        "hint": "Enable contradiction detection for pairs of conflicting memories during analyst runs"
+      "analyst_max_merges": {
+        "description": "Max Merges per Analyst Run",
+        "hint": "Maximum number of merge operations the analyst may propose in one maintenance cycle"
       },
       "analyst_max_contradictions": {
         "description": "Max Contradictions Reported",
         "hint": "Maximum number of contradictory memory pairs reported by the analyst per cycle"
-      },
-      "analyst_max_merges": {
-        "description": "Max Merges per Analyst Run",
-        "hint": "Maximum number of merge operations the analyst may propose in one maintenance cycle"
       },
       "analyst_batch_size": {
         "description": "Analyst Sampling Limit",
@@ -236,6 +232,10 @@
         "description": "Verification Confidence Threshold",
         "hint": "Operations whose cleaning/classification confidence falls below this go to controlled verification before review"
       },
+      "pending_queue_max": {
+        "description": "Pending Review Queue Limit",
+        "hint": "Maximum pending items kept in the manual review queue; excess items are dropped and logged"
+      },
       "auto_purge_enabled": {
         "description": "Auto Purge Deprecated Memories",
         "hint": "Periodically hard-delete memories marked deprecated past the retention window"
@@ -255,31 +255,6 @@
       "review_notify_umo": {
         "description": "Notification Target UMO",
         "hint": "Select or enter the group or private chat unified_msg_origin for review notifications; leave empty to disable proactive notifications"
-      },
-      "review_notify_schedule": {
-        "description": "Notification Schedule (Reserved)",
-        "hint": "Reserved for compatibility: notifications are currently sent when new controversial operations are queued rather than on a schedule",
-        "labels": [
-          "Daily",
-          "Weekly",
-          "Monthly"
-        ]
-      },
-      "review_notify_time": {
-        "description": "Notification Time (Reserved)",
-        "hint": "Reserved for compatibility: notifications are currently sent when new controversial operations are queued rather than at a fixed time"
-      },
-      "context_max_rounds": {
-        "description": "Max Conversation Rounds (Reserved)",
-        "hint": "Reserved for compatibility: the pipeline now extracts incrementally from the inbox buffer instead of pulling platform history by rounds"
-      },
-      "context_max_chars": {
-        "description": "Max Characters (Reserved)",
-        "hint": "Reserved for compatibility: the pipeline now extracts incrementally from the inbox buffer instead of pulling platform history by characters"
-      },
-      "context_max_age_days": {
-        "description": "Max Conversation Lookback Days (Reserved)",
-        "hint": "Reserved for compatibility: expired inbox rows are cleaned by the lifecycle instead of looking back through platform history"
       },
       "persona_mode": {
         "description": "Persona Loading Mode",

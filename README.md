@@ -26,57 +26,81 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 ## 配置说明
 
+配置面板默认只显示标为基础设置的项；打开「显示高级配置」后展开调优项。「后台记忆整理」是独立折叠组，展开后才显示组内设置，配置文件中以 `maintenance` 对象保存。
+
+| 配置项 | 说明 | 默认值 | 显示 |
+|--------|------|--------|------|
+| kb_name | 记忆知识库（必填） | — | 基础 |
+| auto_memorize | 自动记忆模式开关 | `true` | 基础 |
+| extraction_interval | 每 N 轮对话触发一次记忆提取 | `20` | 基础 |
+| extraction_provider_id | 记忆提取 LLM 模型，检索优化与 `memory_store` 准入闸门共用 | 留空使用会话主 LLM | 基础 |
+| summarization_provider_id | 记忆巩固使用的 LLM 模型 | 留空使用会话主 LLM | 基础 |
+| global_memory | 按人跨会话共享 personal 记忆与当前用户接触摘要 | `true` | 基础 |
+| share_contacts_across_bots | 同一平台实例内跨 Bot 共享接触记录 | `false` | 基础 |
+| share_group_across_groups | 同一平台实例内跨群共用 group 记忆，不进入私聊 | `false` | 基础 |
+| enable_admin_global_memory_tool | 管理员全 scope 精确搜索与确认删除工具 | `false` | 基础 |
+| max_memories_per_inject | 每次 LLM 请求注入的最大记忆条数 | `5` | 基础 |
+| show_advanced | 显示高级配置，只影响面板显示，不改动已保存的值 | `false` | 基础 |
+| extraction_min_content_length | 对话总长度低于此值时跳过提取 | `150` | 高级 |
+| max_memory_list_scan | 记忆列表扫描上限 | `200` | 高级 |
+| memory_delete_scan_page_size | 记忆删除扫描分页大小 | `1000` | 高级 |
+| recall_query_max_chars | 召回查询字符上限（128–2048，当前提问优先） | `1200` | 高级 |
+| recall_timeout_seconds | 召回总预算，含自动注入的查询优化（2–30 秒） | `12` | 高级 |
+| use_reranker | 记忆召回时启用重排序（需知识库已配置重排序模型） | `true` | 高级 |
+| recall_sparse_fusion | 稀疏检索与稠密结果融合 | `true` | 高级 |
+| optimize_recall_query | 启用检索优化（LLM 提炼关键词） | `false` | 高级 |
+| optimize_recall_query_timeout | 检索优化超时（秒），仅开启检索优化时显示 | `10` | 高级 |
+| recall_weight_importance | 重要性权重 | `0.4` | 高级 |
+| recall_weight_frequency | 召回频率权重 | `0.3` | 高级 |
+| recall_weight_recency | 时间新近度权重 | `0.3` | 高级 |
+| recall_recency_halflife_days | 时间衰减半衰期（天） | `14` | 高级 |
+| memory_ttl_days | 记忆生命周期（天） | `30` | 高级 |
+| memory_consolidation_enabled | 记忆巩固总开关 | `true` | 高级 |
+| consolidation_min_age_days | 超过多少天未召回才进入巩固 | `14` | 高级 |
+| consolidation_max_recall | 召回次数低于此值才进入巩固 | `1` | 高级 |
+| consolidation_batch_size | 单次巩固处理的记忆条数 | `30` | 高级 |
+
+### 后台记忆整理
+
+组内只有总开关常驻，开启后其余设置才显示；关闭总开关时自动清理同样不会运行。
+
 | 配置项 | 说明 | 默认值 |
 |--------|------|--------|
-| kb_name | 记忆知识库（必填） | — |
-| extraction_provider_id | 记忆提取 LLM 模型 | 留空使用会话主 LLM |
-| summarization_provider_id | 记忆总结 LLM 模型（预留） | 留空使用会话主 LLM |
-| auto_memorize | 自动记忆模式开关 | `true` |
-| extraction_interval | 每 N 轮对话触发一次记忆提取 | `20` |
-| extraction_min_content_length | 对话总长度低于此值时跳过提取 | `150` |
-| global_memory | 按人跨会话共享 personal 记忆与当前用户接触摘要（沿用旧键） | `true` |
-| share_contacts_across_bots | 同一平台实例内跨 Bot 共享接触记录，仅影响接触索引 | `false` |
-| share_group_across_groups | 同一平台实例内跨群共用 group 记忆，不进入私聊 | `false` |
-| recall_query_max_chars | 召回查询字符上限（128–2048，当前提问优先） | `1200` |
-| recall_timeout_seconds | 召回总预算，含自动注入的查询优化（2–30 秒） | `12` |
-| max_memories_per_inject | 每次 LLM 请求注入的最大记忆条数 | `5` |
-| max_memory_list_scan | 记忆列表扫描上限 | `200` |
-| memory_delete_scan_page_size | 记忆删除扫描分页大小 | `1000` |
-| memory_ttl_days | 记忆生命周期（天） | `30` |
-| use_reranker | 记忆召回时启用重排序（需知识库已配置重排序模型） | `true` |
-| optimize_recall_query | 启用检索优化（LLM 提炼关键词） | `false` |
-| optimize_recall_query_timeout | 检索优化超时（秒） | `10` |
-| enable_admin_global_memory_tool | 启用管理员全局记忆写入及全 scope 精确搜索、确认删除工具 | `false` |
-| maintenance_enabled | 后台记忆整理总开关 | `false` |
-| maintenance_model_id | 整理模型（建议廉价模型） | 留空 |
-| maintenance_cron | 整理周期 cron 表达式 | `0 3 * * *` |
-| maintenance_max_llm_calls | 每周期 LLM 调用上限 | `50` |
+| enabled | 后台记忆整理总开关，仅 AstrBot 4.30+ 可用 | `false` |
+| model_id | 整理模型，建议使用廉价模型 | 留空 |
+| window | 整理执行时间窗口，cron 命中窗口外时跳过并记 DEBUG | `02:00-06:00` |
+| cron | 整理周期 cron 表达式 | `0 3 * * *` |
+| max_llm_calls | 每周期 LLM 调用上限 | `50` |
+| llm_timeout | 单次 LLM 调用超时（秒） | `120` |
+| max_ops_per_cycle | 每周期操作数硬上限 | `100` |
+| extract_enabled | 启用对话提取 | `true` |
+| curator_model_id | 提取模型 | 留空 |
+| segment_time_gap_minutes | 对话块时间间隙（分钟） | `30` |
+| segment_max_chars | 对话块最大字符数 | `8000` |
+| extract_max_blocks_per_cycle | 每周期最大对话块数 | `20` |
+| extract_llm_budget_ratio | 提取预算占每周期 LLM 上限的比例 | `0.6` |
+| organizer_enabled | 启用整理师（单条巡检与去重合并） | `true` |
+| organizer_model_id | 整理师模型 | 留空 |
+| organizer_batch_size | 单次巡检条数 | `30` |
+| organizer_merge_batch_size | 合并候选采样上限 | `200` |
+| analyst_enabled | 启用分析师（关联与矛盾检测） | `true` |
+| analyst_max_new_links | 每周期最多新建关联数 | `20` |
+| analyst_max_merges | 每周期最多合并数 | `5` |
+| analyst_max_contradictions | 每周期最多报告矛盾数 | `20` |
+| analyst_batch_size | 分析师单次处理条数 | `200` |
+| reviewer_enabled | 启用审核员 | `true` |
+| reviewer_model_id | 审核模型 | 留空 |
+| reviewer_prompt_extra | 审核提示词附加要求 | 留空 |
+| verification_max_per_cycle | 每周期最多核验次数 | `2` |
+| verification_confidence_threshold | 需要人工核验的置信度阈值 | `0.6` |
+| pending_queue_max | 待审队列容量上限 | `500` |
 | auto_purge_enabled | 自动清理废弃记忆 | `true` |
 | auto_purge_after_days | 清理超期天数 | `7` |
-| maintenance_organizer_enabled | 启用整理师（去重合并） | `true` |
-| maintenance_analyst_enabled | 启用分析师（关联发现） | `true` |
-| maintenance_reviewer_enabled | 启用审核员（复核操作） | `true` |
-| maintenance_reviewer_model_id | 审核模型（留空用全局模型） | 留空 |
-| maintenance_analyst_max_contradictions | 分析师每次最多报告矛盾数 | `20` |
-| maintenance_window | 整理执行时间窗口；cron 命中窗口外时跳过并记 DEBUG | `02:00-06:00` |
-| maintenance_max_ops_per_cycle | 每周期操作数硬上限 | `100` |
-| maintenance_pending_queue_max | 待审队列容量上限 | `500` |
-| maintenance_extract_enabled | 启用夜间对话提取（对话块→记忆） | `true` |
-| maintenance_segmenter_model_id | 分段模型（留空用整理模型） | 留空 |
-| maintenance_curator_model_id | 提取整理模型（留空用整理模型） | 留空 |
-| maintenance_segment_time_gap_minutes | 分段时间间隙（分钟） | `30` |
-| maintenance_segment_max_chars | 对话块最大字符数 | `8000` |
-| maintenance_segment_max_extensions | 分段最大滚动扩展次数 | `3` |
-| maintenance_extract_max_blocks_per_cycle | 每周期最大对话块数 | `20` |
-| maintenance_extract_llm_budget_ratio | 提取 LLM 预算占每周期上限比例 | `0.6` |
-| maintenance_extract_conv2_enabled | 无平台消息历史的会话（私聊等）改用 LLM 对话记录兜底提取 | `true` |
-| maintenance_extract_conv2_chunk_messages | ConversationV2 兜底分段消息数 | `40` |
-| context_max_rounds | 最大拉取对话轮数 | `50` |
-| context_max_chars | 最大拉取字符数 | `30000` |
-| context_max_age_days | 对话最大回溯天数 | `7` |
-| persona_mode | 人格加载模式 | `auto` |
+| auto_purge_cron | 清理 cron 表达式 | `0 5 * * *` |
 | review_notify_enabled | 待审通知开关 | `true` |
-
+| review_notify_umo | 待审通知目标会话 | 留空 |
+| persona_mode | 人格加载模式 | `auto` |
+| persona_summary | 自定义人格摘要，manual 模式下填写 | 留空 |
 ## 接触记录
 
 自动记忆开启时，插件记录 Bot 在哪些会话见过用户，每个用户每个 Bot 最多保留 20 个会话，不保存消息正文。`global_memory` 开启时注入当前发送者的简短接触摘要；`share_contacts_across_bots` 控制同一平台实例内是否跨 Bot 读取。
