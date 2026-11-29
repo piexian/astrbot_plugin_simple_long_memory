@@ -248,6 +248,58 @@ class ContactIndex:
             return None
         return await self._delete("DELETE FROM contact_observations", {})
 
+    async def export_all(self) -> list[dict[str, Any]] | None:
+        """导出全部接触记录（用于 KB 迁移）；失败返回 None。"""
+        try:
+            doc_storage = self._vec_db.document_storage
+            async with doc_storage.get_session() as session:
+                from sqlalchemy import text as sa_text
+
+                rows = (
+                    await session.execute(
+                        sa_text(
+                            "SELECT platform_id, bot_id, user_id, umo, session_type, "
+                            "group_id, group_name, sender_name, first_seen_at, "
+                            "last_seen_at, seen_count FROM contact_observations"
+                        )
+                    )
+                ).mappings()
+                return [dict(row) for row in rows]
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 导出接触记录失败: {e}")
+            return None
+
+    async def import_all(self, records: list[dict[str, Any]]) -> int | None:
+        """把接触记录写入当前 KB，返回写入行数；失败返回 None。"""
+        if not records:
+            return 0
+        try:
+            doc_storage = self._vec_db.document_storage
+            async with (
+                self._write_lock,
+                doc_storage.get_session() as session,
+                session.begin(),
+            ):
+                from sqlalchemy import text as sa_text
+
+                for rec in records:
+                    await session.execute(
+                        sa_text(
+                            "INSERT OR IGNORE INTO contact_observations "
+                            "(platform_id, bot_id, user_id, umo, session_type, "
+                            " group_id, group_name, sender_name, first_seen_at, "
+                            " last_seen_at, seen_count) "
+                            "VALUES (:platform_id, :bot_id, :user_id, :umo, "
+                            ":session_type, :group_id, :group_name, :sender_name, "
+                            ":first_seen_at, :last_seen_at, :seen_count)"
+                        ),
+                        rec,
+                    )
+            return len(records)
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 导入接触记录失败: {e}")
+            return None
+
     async def _delete(self, statement: str, params: dict[str, Any]) -> int | None:
         try:
             doc_storage = self._vec_db.document_storage

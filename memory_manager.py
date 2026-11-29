@@ -64,6 +64,10 @@ SCOPED_DEDUP_SIMILARITY_THRESHOLD = (
 )
 
 
+MIGRATION_SOURCE_KEY = "migration_source"
+"""迁移来源记录：两个清理命令据此核对，避免误删其它知识库。"""
+
+
 # TTL 过期标记的 SQL 片段（单一来源，测试直接复用验证边界）
 TTL_EXPIRE_SET_CLAUSE = (
     "json_set(metadata, '$.deprecated', 1, '$.deprecated_at', :now_iso)"
@@ -3979,7 +3983,7 @@ class MemoryManager:
         """重建或迁移所有记忆
 
         原地重建：拉取所有记忆到本地 → 持久化到 KV → 清空当前 KB → 从本地重新嵌入写入
-        迁移模式：拉取所有记忆到本地 → 持久化到 KV → 写入目标 KB → 仅当全部成功时清空源 KB
+        迁移模式：拉取所有记忆到本地 → 持久化到 KV → 写入目标 KB → 全部成功时切到目标库
 
         重建期间新的写入请求会被缓冲并持久化到 KV，完成后批量语义去重再写入。
         所有中间数据通过 KV 持久化，进程重启后可恢复。
@@ -4209,7 +4213,7 @@ class MemoryManager:
                     bool(self._kv_put),
                 )
 
-            # ── 阶段 2: 清空源 KB（原地重建时）或 留待后续清理（迁移时） ──
+            # ── 阶段 2: 原地重建时清空源 KB；迁移模式不动源库 ──
             if not is_migration:
                 logger.debug(
                     "[简单长期记忆] 重建阶段 2 开始: source_kb=%s, records=%s, "
@@ -4328,60 +4332,66 @@ class MemoryManager:
                 )
                 if failed == 0:
                     try:
-                        # 先导出源关联表（在删除源记录之前）
-                        exported_links: list[dict] = []
-                        if self._link_manager:
-                            exported_links = await self._link_manager.export_all()
-
+                        # 迁移只复制：源库的记录、文件与统计都不动
+                        exported_links = (
+                            await self._link_manager.export_all()
+                            if self._link_manager
+                            else []
+                        )
+                        exported_contacts = (
+                            await self._contact_index.export_all()
+                            if self._contact_index
+                            else []
+                        )
+                        exported_inbox = (
+                            await self.inbox.export_all() if self.inbox else []
+                        )
+                        # 导出失败与“确实没有数据”必须区分，否则会带着缺失的表提交
+                        if (
+                            exported_links is None
+                            or exported_contacts is None
+                            or exported_inbox is None
+                        ):
+                            raise RuntimeError("导出关联/接触/缓冲表失败，已停止迁移")
                         logger.debug(
-                            "[简单长期记忆] 迁移提交准备: exported_links=%s, "
-                            "source_doc_ids=%s",
+                            "[简单长期记忆] 迁移复制准备: links=%s, contacts=%s, "
+                            "inbox=%s",
                             len(exported_links),
-                            len(source_doc_ids),
+                            len(exported_contacts),
+                            len(exported_inbox),
                         )
-                        await self._delete_rebuild_source_records(
-                            source_kb, memory_records
+                        imported = await self._activate_migrated_kb(
+                            target_kb,
+                            target_kb_name,
+                            exported_links,
+                            exported_contacts,
+                            exported_inbox,
                         )
-                        if source_doc_ids:
-                            await self._unregister_kb_documents(
-                                source_doc_ids, kb_helper=source_kb
-                            )
-                        self._kb_helper = target_kb
-                        self._kb_name = target_kb_name
-                        # 目标建表 + 导入关联
-                        self._link_manager = MemoryLinkManager(self.vec_db)
-                        await self._link_manager.ensure_table()
-                        if exported_links:
-                            imported = await self._link_manager.import_all(
-                                exported_links
-                            )
-                            if imported != len(exported_links):
-                                logger.warning(
-                                    f"[简单长期记忆] 关联迁移数量不一致: "
-                                    f"导出 {len(exported_links)}, 导入 {imported}"
-                                )
-                            else:
-                                logger.info(f"[简单长期记忆] 迁移关联表: {imported} 条")
+                        await self._record_migration_source(
+                            source_kb_name=source_kb_name,
+                            source_kb_id=source_kb.kb.kb_id,
+                            target_kb_name=target_kb_name,
+                            target_kb_id=target_kb.kb.kb_id,
+                            memory_count=success,
+                            imported=imported,
+                        )
                         migration_committed = True
-                        logger.info(f"[简单长期记忆] 已迁移到知识库: {target_kb_name}")
+                        logger.info(
+                            f"[简单长期记忆] 已迁移到知识库: {target_kb_name}，"
+                            "源知识库保持原样"
+                        )
                         logger.debug(
-                            "[简单长期记忆] 重建阶段 4 完成: committed=%s, "
-                            "imported_links=%s",
+                            "[简单长期记忆] 重建阶段 4 完成: committed=%s, imported=%s",
                             migration_committed,
-                            len(exported_links),
+                            imported,
                         )
                     except Exception as e:
-                        migration_commit_error = f"清理源知识库失败: {e}"
+                        migration_commit_error = f"迁移目标切换失败: {e}"
                         logger.error(f"[简单长期记忆] {migration_commit_error}")
                 elif failed > 0:
                     logger.warning(
                         f"[简单长期记忆] 存在 {failed} 条写入失败，"
-                        "跳过源知识库清理以防止数据丢失"
-                    )
-                    logger.debug(
-                        "[简单长期记忆] 重建阶段 4 跳过源清理: failed=%s, "
-                        "reason=target_write_failures",
-                        failed,
+                        "不切换知识库，源库保持原样"
                     )
 
             # ── 阶段 5: 同步统计 ──
@@ -4533,6 +4543,275 @@ class MemoryManager:
             "expected": expected_count,
             "actual": actual,
             "diff": actual - expected_count,
+        }
+
+    async def _activate_migrated_kb(
+        self,
+        target_kb: KBHelper,
+        target_kb_name: str,
+        exported_links: list[dict[str, Any]],
+        exported_contacts: list[dict[str, Any]],
+        exported_inbox: list[dict[str, Any]],
+    ) -> dict[str, int]:
+        """切换活跃 KB，并把关联、接触与缓冲表复制到目标库。"""
+        link_manager = MemoryLinkManager(target_kb.vec_db)
+        await link_manager.ensure_table()
+        contact_index = ContactIndex(target_kb.vec_db)
+        await contact_index.ensure_table()
+        inbox = MaintenanceInbox(target_kb.vec_db)
+        await inbox.ensure_table()
+
+        imported = {
+            "关联": await link_manager.import_all(exported_links),
+            "接触记录": await contact_index.import_all(exported_contacts),
+            "缓冲行": await inbox.import_all(exported_inbox),
+        }
+        expected = {
+            "关联": len(exported_links),
+            "接触记录": len(exported_contacts),
+            "缓冲行": len(exported_inbox),
+        }
+        for name, count in imported.items():
+            if count != expected[name]:
+                raise RuntimeError(
+                    f"复制{name}失败: 需要 {expected[name]} 条, 实际 {count}"
+                )
+
+        self._kb_helper = target_kb
+        self._kb_name = target_kb_name
+        self._link_manager = link_manager
+        self._contact_index = contact_index
+        self.inbox = inbox
+        logger.info(
+            f"[简单长期记忆] 插件表已复制: 关联 {imported['关联']} 条, "
+            f"接触 {imported['接触记录']} 条, 缓冲 {imported['缓冲行']} 条"
+        )
+        return {
+            "links": imported["关联"],
+            "contacts": imported["接触记录"],
+            "inbox": imported["缓冲行"],
+        }
+
+    async def _record_migration_source(self, **fields: Any) -> bool:
+        """记录迁移来源，供两个清理命令核对。"""
+        if not self._kv_put:
+            return False
+        record = {
+            **fields,
+            "migrated_at": datetime.now(timezone.utc).isoformat(),
+            "cleaned_at": "",
+        }
+        try:
+            await self._kv_put(MIGRATION_SOURCE_KEY, record)
+            return True
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 记录迁移来源失败: {e}")
+            return False
+
+    async def get_migration_record(self) -> dict[str, Any] | None:
+        """读取最近一次迁移的来源记录。"""
+        if not self._kv_get:
+            return None
+        record = await self._kv_get(MIGRATION_SOURCE_KEY, None)
+        return record if isinstance(record, dict) else None
+
+    async def _collect_kb_memory_docs(
+        self, kb_helper: KBHelper
+    ) -> list[dict[str, Any]]:
+        """读取知识库中插件记忆文档，含未标记 is_memory_record 的历史记录。"""
+        kb_id = kb_helper.kb.kb_id
+        filters = (
+            {"is_memory_record": True, "kb_id": kb_id},
+            {"deprecated": False, "kb_id": kb_id},
+        )
+        docs: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for metadata_filters in filters:
+            page = await kb_helper.vec_db.document_storage.get_documents(
+                metadata_filters=metadata_filters,
+                limit=None,
+                offset=None,
+            )
+            for doc in page:
+                metadata = _safe_parse_metadata(doc.get("metadata", {}))
+                key = metadata.get("kb_doc_id") or metadata.get("uri")
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                docs.append(doc)
+        return docs
+
+    async def _collect_memory_uris(self, kb_helper: KBHelper) -> set[str]:
+        """收集知识库中插件记忆的 URI 集合。"""
+        uris: set[str] = set()
+        for doc in await self._collect_kb_memory_docs(kb_helper):
+            uri = _safe_parse_metadata(doc.get("metadata", {})).get("uri")
+            if uri:
+                uris.add(str(uri))
+        return uris
+
+    async def verify_migration_source(self, source_kb_name: str) -> dict[str, Any]:
+        """核对目标库是否完整包含源库记忆，供清理前把关。"""
+        record = await self.get_migration_record()
+        if not record:
+            return {"ok": False, "reason": "没有迁移来源记录，请先完成一次迁移"}
+        recorded_source = str(record.get("source_kb_name", ""))
+        if recorded_source != source_kb_name:
+            return {
+                "ok": False,
+                "reason": (
+                    f"最近一次迁移的来源是 {recorded_source or '未知'}，"
+                    f"不是 {source_kb_name}"
+                ),
+            }
+        recorded_target = str(record.get("target_kb_name", ""))
+        if recorded_target != self._kb_name:
+            return {
+                "ok": False,
+                "reason": (
+                    f"插件当前使用 {self._kb_name}，与迁移目标 {recorded_target} 不一致"
+                ),
+            }
+        source_kb = await self.kb_mgr.get_kb_by_name(source_kb_name)
+        if not source_kb:
+            return {"ok": False, "reason": f"源知识库 {source_kb_name} 不存在"}
+        if source_kb.kb.kb_id == self._kb_helper.kb.kb_id:
+            return {"ok": False, "reason": "源知识库与当前知识库相同"}
+        # 名称唯一只在创建时成立，删库后用同名重建会换 ID，按记录核对
+        if str(record.get("source_kb_id", "")) != source_kb.kb.kb_id:
+            return {
+                "ok": False,
+                "reason": (
+                    f"源知识库 {source_kb_name} 与迁移记录中的 ID 不一致，"
+                    "可能已删除后用同名重建，请重新迁移"
+                ),
+            }
+        if str(record.get("target_kb_id", "")) != self._kb_helper.kb.kb_id:
+            return {
+                "ok": False,
+                "reason": (
+                    f"当前知识库 {self._kb_name} 与迁移记录中的目标 ID 不一致，"
+                    "请重新迁移"
+                ),
+            }
+        source_uris = await self._collect_memory_uris(source_kb)
+        target_uris = await self._collect_memory_uris(self._kb_helper)
+        missing = source_uris - target_uris
+        if missing:
+            return {
+                "ok": False,
+                "reason": (f"目标库缺少 {len(missing)} 条源库记忆，请重新迁移后再清理"),
+                "source_count": len(source_uris),
+                "target_count": len(target_uris),
+            }
+        return {
+            "ok": True,
+            "reason": "",
+            "source_count": len(source_uris),
+            "target_count": len(target_uris),
+            "source_kb": source_kb,
+            "record": record,
+        }
+
+    async def clean_migration_source(self, source_kb_name: str) -> dict[str, Any]:
+        """清理源库中的插件记忆数据，知识库本体与文件保留。"""
+        check = await self.verify_migration_source(source_kb_name)
+        if not check["ok"]:
+            return {"ok": False, "reason": check["reason"]}
+        source_kb = check["source_kb"]
+        try:
+            docs = await self._collect_kb_memory_docs(source_kb)
+            records = [
+                {
+                    "text": doc.get("text", ""),
+                    "metadata": _safe_parse_metadata(doc.get("metadata", {})),
+                }
+                for doc in docs
+            ]
+            doc_ids = [
+                str(record["metadata"].get("kb_doc_id", ""))
+                for record in records
+                if record["metadata"].get("kb_doc_id")
+            ]
+            # 复用重建的删除逻辑，连带清掉没有 is_memory_record 标记的历史记录
+            await self._delete_rebuild_source_records(source_kb, records)
+            if doc_ids:
+                await self._unregister_kb_documents(doc_ids, kb_helper=source_kb)
+
+            link_manager = MemoryLinkManager(source_kb.vec_db)
+            await link_manager.ensure_table()
+            contact_index = ContactIndex(source_kb.vec_db)
+            await contact_index.ensure_table()
+            inbox = MaintenanceInbox(source_kb.vec_db)
+            await inbox.ensure_table()
+
+            cleared = {
+                "关联": await link_manager.clear_all(),
+                "接触记录": await contact_index.clear_all(),
+                "缓冲行": await inbox.clear_all(),
+            }
+            failed = [name for name, rows in cleared.items() if rows is None]
+            if failed:
+                return {
+                    "ok": False,
+                    "reason": f"清理{'、'.join(failed)}失败，请查看日志后重试",
+                }
+            remaining = {
+                "关联": len(await link_manager.export_all() or []),
+                "接触记录": len(await contact_index.export_all() or []),
+                "缓冲行": len(await inbox.export_all() or []),
+            }
+            leftovers = [
+                f"{name} {count} 条" for name, count in remaining.items() if count
+            ]
+            if leftovers:
+                return {
+                    "ok": False,
+                    "reason": f"源库仍有残留: {'、'.join(leftovers)}",
+                }
+
+            await self._sync_kb_stats(kb_helper=source_kb)
+        except Exception as e:
+            logger.error(f"[简单长期记忆] 清理源知识库失败: {e}")
+            return {"ok": False, "reason": f"清理源知识库失败: {e}"}
+
+        record = check["record"]
+        record["cleaned_at"] = datetime.now(timezone.utc).isoformat()
+        if self._kv_put:
+            try:
+                await self._kv_put(MIGRATION_SOURCE_KEY, record)
+            except Exception as e:
+                logger.warning(f"[简单长期记忆] 记录清理时间失败: {e}")
+        return {
+            "ok": True,
+            "reason": "",
+            "kb_name": source_kb_name,
+            "memory_count": len(docs),
+            "links": cleared["关联"] or 0,
+            "contacts": cleared["接触记录"] or 0,
+            "inbox": cleared["缓冲行"] or 0,
+        }
+
+    async def drop_migration_source_kb(self, source_kb_name: str) -> dict[str, Any]:
+        """删除源知识库本身，包含 doc.db 与 index.faiss。"""
+        check = await self.verify_migration_source(source_kb_name)
+        if not check["ok"]:
+            return {"ok": False, "reason": check["reason"]}
+        source_kb = check["source_kb"]
+        kb_id = source_kb.kb.kb_id
+        try:
+            deleted = await self.kb_mgr.delete_kb(kb_id)
+        except Exception as e:
+            logger.error(f"[简单长期记忆] 删除源知识库失败: {e}")
+            return {"ok": False, "reason": f"删除源知识库失败: {e}"}
+        if not deleted:
+            return {"ok": False, "reason": f"删除知识库 {source_kb_name} 失败"}
+        return {
+            "ok": True,
+            "reason": "",
+            "kb_name": source_kb_name,
+            "kb_id": kb_id,
+            "memory_count": check["source_count"],
         }
 
     async def _finalize_rebuild(

@@ -384,6 +384,25 @@ class MaintenanceInbox:
         )
         return result
 
+    async def clear_all(self) -> int | None:
+        """清空缓冲表，返回删除行数；失败返回 None。"""
+        if not self._initialized:
+            return 0
+        try:
+            doc_storage = self._vec_db.document_storage
+            async with (
+                self._write_lock,
+                doc_storage.get_session() as session,
+                session.begin(),
+            ):
+                from sqlalchemy import text as sa_text
+
+                result = await session.execute(sa_text("DELETE FROM maintenance_inbox"))
+                return max(0, result.rowcount or 0)
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 清空缓冲表失败: {type(e).__name__}")
+            return None
+
     async def purge_terminal(
         self,
         retention_days: int = INBOX_RETENTION_DAYS,
@@ -609,6 +628,61 @@ class MaintenanceInbox:
             truncated=False,
             realtime_extracted=any(row.realtime_extracted for row in rows),
         )
+
+    async def export_all(self) -> list[dict[str, Any]] | None:
+        """导出全部缓冲行（用于 KB 迁移）；失败返回 None。"""
+        try:
+            doc_storage = self._vec_db.document_storage
+            async with doc_storage.get_session() as session:
+                from sqlalchemy import text as sa_text
+
+                rows = (
+                    await session.execute(
+                        sa_text(
+                            "SELECT umo, platform_id, session_type, session_id, "
+                            "conversation_id, sender_id, sender_name, user_text, "
+                            "assistant_brief, created_at, status, "
+                            "realtime_extracted, retry_count FROM maintenance_inbox"
+                        )
+                    )
+                ).mappings()
+                return [dict(row) for row in rows]
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 导出缓冲表失败: {type(e).__name__}")
+            return None
+
+    async def import_all(self, records: list[dict[str, Any]]) -> int | None:
+        """把缓冲行写入当前 KB，返回写入行数；失败返回 None。"""
+        if not records:
+            return 0
+        try:
+            doc_storage = self._vec_db.document_storage
+            async with (
+                self._write_lock,
+                doc_storage.get_session() as session,
+                session.begin(),
+            ):
+                from sqlalchemy import text as sa_text
+
+                for rec in records:
+                    await session.execute(
+                        sa_text(
+                            "INSERT INTO maintenance_inbox "
+                            "(umo, platform_id, session_type, session_id, "
+                            " conversation_id, sender_id, sender_name, user_text, "
+                            " assistant_brief, created_at, status, "
+                            " realtime_extracted, retry_count) "
+                            "VALUES (:umo, :platform_id, :session_type, :session_id, "
+                            ":conversation_id, :sender_id, :sender_name, :user_text, "
+                            ":assistant_brief, :created_at, :status, "
+                            ":realtime_extracted, :retry_count)"
+                        ),
+                        rec,
+                    )
+            return len(records)
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 导入缓冲表失败: {type(e).__name__}")
+            return None
 
     async def _execute_write(self, statement: str, params: dict[str, Any]) -> bool:
         if not self._initialized:

@@ -226,6 +226,19 @@ class MemoryLinkManager:
             logger.debug(f"[简单长期记忆] 查询入边关联失败: {e}")
             return []
 
+    async def clear_all(self) -> int | None:
+        """删除全部关联边，返回删除行数；失败返回 None。"""
+        try:
+            doc_storage = self._vec_db.document_storage
+            async with doc_storage.get_session() as session, session.begin():
+                from sqlalchemy import text as sa_text
+
+                result = await session.execute(sa_text("DELETE FROM memory_links"))
+                return max(0, result.rowcount or 0)
+        except Exception as e:
+            logger.warning(f"[简单长期记忆] 清空关联表失败: {e}")
+            return None
+
     async def delete_links_for_uris(self, uris: list[str]) -> int:
         """级联删除涉及指定 URI 的所有关联边。"""
         uris = [u for u in uris if u]
@@ -294,8 +307,8 @@ class MemoryLinkManager:
         except Exception:
             return 0
 
-    async def export_all(self) -> list[dict[str, Any]]:
-        """导出所有关联记录（用于 KB 迁移）。"""
+    async def export_all(self) -> list[dict[str, Any]] | None:
+        """导出所有关联记录（用于 KB 迁移）；失败返回 None。"""
         try:
             doc_storage = self._vec_db.document_storage
             async with doc_storage.get_session() as session:
@@ -324,10 +337,10 @@ class MemoryLinkManager:
                 ]
         except Exception as e:
             logger.warning(f"[简单长期记忆] 导出关联失败: {e}")
-            return []
+            return None
 
-    async def import_all(self, records: list[dict[str, Any]]) -> int:
-        """导入关联记录（用于 KB 迁移）。"""
+    async def import_all(self, records: list[dict[str, Any]]) -> int | None:
+        """导入关联记录（用于 KB 迁移），返回写入行数；失败返回 None。"""
         if not records:
             return 0
         imported = 0
@@ -357,4 +370,5 @@ class MemoryLinkManager:
                     imported += 1
         except Exception as e:
             logger.warning(f"[简单长期记忆] 导入关联失败: {e}")
+            return None
         return imported
