@@ -142,12 +142,29 @@ jobs:
           ZIP_NAME="${STAGE}-${TAG}.zip"
           rm -rf "$STAGE" "$ZIP_NAME"
           mkdir -p "$STAGE"
-          cp -r .astrbot-plugin maintenance skills "$STAGE"/
+          cp -r .astrbot-plugin maintenance skills views "$STAGE"/
           find "$STAGE" -type d -name '__pycache__' -exec rm -rf {} +
           find "$STAGE" -type f -name '*.pyc' -delete
           cp CHANGELOG.md LICENSE README.md _conf_schema.json logo.png metadata.yaml ./*.py "$STAGE"/
           zip -qr "$ZIP_NAME" "$STAGE"
           test -s "$ZIP_NAME"
+          # metadata.yaml 声明的视图入口必须真的进了包，缺一个就中止发布
+          VIEW_NAMES=$(awk '
+            /^views:/ { inside = 1; next }
+            inside && /^[^[:space:]]/ { inside = 0 }
+            inside && /^[[:space:]]*-[[:space:]]*name:/ {
+              sub(/^[[:space:]]*-[[:space:]]*name:[[:space:]]*/, "")
+              sub(/[[:space:]]+$/, "")
+              print
+            }
+          ' metadata.yaml)
+          for view_name in $VIEW_NAMES; do
+            ENTRY="${STAGE}/views/${view_name}/index.html"
+            if ! unzip -Z1 "$ZIP_NAME" | grep -qx "$ENTRY"; then
+              echo "::error::metadata.yaml 声明了视图 ${view_name}，但发布包缺少 ${ENTRY}"
+              exit 1
+            fi
+          done
 
       - name: 创建并推送版本标签
         env:
