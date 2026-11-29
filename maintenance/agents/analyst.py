@@ -36,7 +36,7 @@ from ..relations import (
 from ..verifier import VerificationTask
 
 try:  # 正常插件加载（包内相对导入）
-    from ..prompts import sanitize_memory_content
+    from ...prompts import sanitize_memory_content
 except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
     from prompts import sanitize_memory_content
 
