@@ -22,8 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.workflow == 'Tests' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-429:
@@ -51,7 +51,6 @@ jobs:
 
   test-430:
     name: Pytest (Python 3.12, AstrBot 4.30.0-beta.2)
-    needs: test-429
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
