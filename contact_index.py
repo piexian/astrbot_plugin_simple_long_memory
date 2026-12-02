@@ -58,9 +58,14 @@ class ContactIndex:
     """接触记录 CRUD，使用 KB 的 SQLite 数据库。"""
 
     def __init__(self, vec_db: Any) -> None:
-        self._vec_db = vec_db
+        self._vec_db_source = vec_db
         self._initialized = False
         self._write_lock = asyncio.Lock()
+
+    @property
+    def _vec_db(self) -> Any:
+        source = self._vec_db_source
+        return source() if callable(source) else source
 
     async def ensure_table(self) -> bool:
         """幂等创建接触表与索引。"""

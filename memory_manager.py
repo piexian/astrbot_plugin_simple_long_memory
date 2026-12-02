@@ -18,7 +18,7 @@ import json
 import math
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -487,15 +487,19 @@ class MemoryManager:
         logger.info(f"[简单长期记忆] 已连接知识库: {self._kb_name}")
         await self._migrate_patch_chunk_index()
         await self._migrate_patch_deprecated_at()
-        # 初始化关联表
-        self._link_manager = MemoryLinkManager(self.vec_db)
+
+        # 通过闭包动态读取当前 vec_db，避免 AstrBot 4.30 重载 provider 重建 FaissVecDB 后持有已关闭连接
+        def _current_vec_db():
+            return self.vec_db
+
+        self._link_manager = MemoryLinkManager(_current_vec_db)
         await self._link_manager.ensure_table()
 
-        self._contact_index = ContactIndex(self.vec_db)
+        self._contact_index = ContactIndex(_current_vec_db)
         await self._contact_index.ensure_table()
 
         # 后台提取缓冲表：插件采集与 Scheduler/Runner 共用同一实例
-        self.inbox = MaintenanceInbox(self.vec_db)
+        self.inbox = MaintenanceInbox(_current_vec_db)
         await self.inbox.ensure_table()
 
     async def cleanup_orphan_links(self) -> int:
@@ -2337,7 +2341,7 @@ class MemoryManager:
             and memories
             and (final_top_k is None or len(memories) > final_top_k)
         ):
-            rerank_provider = getattr(self.vec_db, "rerank_provider", None)
+            rerank_provider = await self._resolve_rerank_provider()
             if rerank_provider:
                 try:
                     docs = [m.get("text", "") for m in memories]
@@ -2369,6 +2373,20 @@ class MemoryManager:
             round((time.monotonic() - started_at) * 1000),
         )
         return memories
+
+    async def _resolve_rerank_provider(self) -> Any:
+        """每次检索实时解析 Rerank Provider，避免重载后继续调用已关闭的旧实例。"""
+        kb_helper = self._kb_helper
+        get_rp = getattr(kb_helper, "get_rp", None)
+        if callable(get_rp):
+            try:
+                return await get_rp()
+            except Exception as e:
+                logger.debug(
+                    "[简单长期记忆] 解析 rerank provider 失败，跳过重排序: %s", e
+                )
+                return None
+        return getattr(self.vec_db, "rerank_provider", None)
 
     async def _sparse_retrieve(
         self,
@@ -3110,6 +3128,84 @@ class MemoryManager:
             "text": doc.get("text", ""),
             "metadata": metadata,
         }
+
+    async def get_memories_by_uris(
+        self,
+        uris: Sequence[str],
+        *,
+        include_deprecated: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """按 URI 批量读取记忆记录（供审核详情与关联预览展示完整内容）。"""
+        if not self._kb_helper:
+            return {}
+        ordered_uris: list[str] = []
+        seen: set[str] = set()
+        for raw_uri in uris:
+            uri = str(raw_uri or "").strip()
+            if uri and uri not in seen:
+                seen.add(uri)
+                ordered_uris.append(uri)
+        if not ordered_uris:
+            return {}
+
+        rows: list[tuple[str, Any]] = []
+        doc_storage = self.vec_db.document_storage
+        if (
+            hasattr(doc_storage, "get_session")
+            and getattr(doc_storage, "engine", None) is not None
+        ):
+            from sqlalchemy import text as sa_text
+
+            chunk_size = 100
+            async with doc_storage.get_session() as session:
+                for start in range(0, len(ordered_uris), chunk_size):
+                    batch = ordered_uris[start : start + chunk_size]
+                    placeholders = ", ".join(f":u{i}" for i in range(len(batch)))
+                    params = {f"u{i}": value for i, value in enumerate(batch)}
+                    sql = sa_text(
+                        "SELECT text, metadata FROM documents "
+                        "WHERE json_extract(metadata, '$.is_memory_record') = 1 "
+                        f"AND json_extract(metadata, '$.uri') IN ({placeholders})"
+                    )
+                    result = await session.execute(sql, params)
+                    rows.extend((row[0], row[1]) for row in result.fetchall())
+        else:
+            for uri in ordered_uris:
+                docs = await doc_storage.get_documents(
+                    metadata_filters={"uri": uri, "is_memory_record": True},
+                    limit=5,
+                )
+                rows.extend(
+                    (doc.get("text", ""), doc.get("metadata", {})) for doc in docs
+                )
+
+        resolved: dict[str, dict[str, Any]] = {}
+        for text, raw_metadata in rows:
+            metadata = _safe_parse_metadata(raw_metadata)
+            uri = str(metadata.get("uri") or "").strip()
+            if not uri:
+                continue
+            is_deprecated = bool(metadata.get("deprecated", False))
+            if not include_deprecated and is_deprecated:
+                continue
+            existing = resolved.get(uri)
+            if existing is not None:
+                # 同 URI 同时存在新旧记录时，优先展示活跃记忆
+                existing_deprecated = bool(
+                    existing["metadata"].get("deprecated", False)
+                )
+                if not existing_deprecated or is_deprecated:
+                    continue
+            content = str(metadata.get("memory_content") or "").strip()
+            if not content:
+                content = self._memory_content_from_text(str(text or ""))
+            resolved[uri] = {
+                "uri": uri,
+                "content": content,
+                "text": str(text or ""),
+                "metadata": metadata,
+            }
+        return resolved
 
     async def smart_update_memory(
         self,

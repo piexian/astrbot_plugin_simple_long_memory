@@ -271,7 +271,7 @@
         "description": "后台整理总开关",
         "type": "bool",
         "default": false,
-        "hint": "开启后按 cron 定时执行记忆整理任务（仅 AstrBot 4.30+ 可用，需配置整理模型）"
+        "hint": "开启后按 cron 定时执行记忆整理任务（需配置整理模型）"
       },
       "model_id": {
         "description": "整理模型",

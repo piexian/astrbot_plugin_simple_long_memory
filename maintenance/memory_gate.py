@@ -19,24 +19,15 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from astrbot.api import logger
+from astrbot.api.provider import (
+    DecisionBooleanAnswer,
+    DecisionBooleanQuestion,
+    ProviderType,
+)
 
 from .prompts import MEMORY_GATE_PROMPT, build_prompt
 
-try:  # AstrBot 4.30+ 提供 Decision 服务；4.29 无这些导出，仅走 Chat 降级
-    from astrbot.api.provider import (
-        DecisionBooleanAnswer,
-        DecisionBooleanQuestion,
-        ProviderType,
-    )
-
-    try:
-        _DECISION_PROVIDER_TYPE = ProviderType.DECISION
-    except AttributeError:  # pragma: no cover - 理论上与 ImportError 同源
-        _DECISION_PROVIDER_TYPE = None
-except ImportError:  # pragma: no cover - AstrBot < 4.30
-    DecisionBooleanAnswer = None  # type: ignore[assignment]
-    DecisionBooleanQuestion = None  # type: ignore[assignment]
-    _DECISION_PROVIDER_TYPE = None
+_DECISION_PROVIDER_TYPE = ProviderType.DECISION
 
 
 def build_maintenance_gate(
@@ -89,7 +80,9 @@ _DECISION_INSTRUCTIONS = {
     ),
     "ephemeral_or_system_noise": (
         "候选 {cid}（内容与证据见输入中的候选列表）属于一次性指令、"
-        "系统或定时任务回执、报错日志、bot 查知识库得出的泛百科"
+        "系统或定时任务回执、例行自动化日报/周报/巡检指标汇总、"
+        "单次脚本或工具执行流水（耗时/超时/通道切换/文件哈希）、"
+        "报错日志或 bot 查知识库得出的泛百科"
     ),
 }
 
@@ -253,7 +246,6 @@ class MemoryGate:
         if (
             self._decision_service is None
             or self._provider_manager is None
-            or _DECISION_PROVIDER_TYPE is None
             or self._decision_unavailable
         ):
             return False

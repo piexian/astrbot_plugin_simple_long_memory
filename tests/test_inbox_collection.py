@@ -10,10 +10,7 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from unittest.mock import patch
 
-import yaml
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
@@ -21,14 +18,10 @@ from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
 from real_stack import (
     CHAT_PROVIDER_ID,
     RealStackTestCase,
-    plugin_main,
     real_message_event,
 )
 
 from maintenance.inbox import INBOX_MAX_RETRIES, InboxRecord
-from maintenance.version_gate import maintenance_supported, parse_release_tuple
-
-main_module = plugin_main
 
 
 def _now() -> datetime:
@@ -526,49 +519,6 @@ class InboxPurgeTests(_RealChainCase):
         counts = await self.inbox.status_counts()
         self.assertEqual(counts.get("pending"), 2)
         self.assertEqual(counts.get("processed"), 1)
-
-
-class MaintenanceVersionGateTests(RealStackTestCase):
-    async def asyncSetUp(self):
-        await self.start_stack(
-            with_decision=False,
-            config={"maintenance_enabled": True},
-            with_plugin=True,
-        )
-
-    def test_release_parsing_and_supported_versions(self):
-        import astrbot
-
-        # 本地 AstrBot 为真实 4.30.0-beta.2：预发布后缀不参与比较
-        self.assertEqual(parse_release_tuple("4.30.0-beta.2"), (4, 30, 0))
-        self.assertTrue(maintenance_supported("4.30.0-beta.2"))
-        self.assertTrue(maintenance_supported(astrbot.__version__))
-        self.assertTrue(maintenance_supported())
-
-        self.assertFalse(maintenance_supported("4.29.4"))
-        reason = main_module.unsupported_maintenance_reason("4.29.4")
-        self.assertIn("4.30.0", reason)
-        self.assertIn("4.29.4", reason)
-
-        metadata = yaml.safe_load(
-            (Path(__file__).resolve().parent.parent / "metadata.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        self.assertEqual(metadata["astrbot_version"], ">=4.29.4")
-
-    async def test_maintenance_entries_are_blocked_below_430(self):
-        self.assertTrue(self.mgr.is_kb_connected)
-        with (
-            patch.object(main_module, "maintenance_supported", return_value=False),
-            patch.object(main_module, "MaintenanceScheduler") as scheduler_cls,
-        ):
-            report = await self.plugin._run_maintenance_test("extract")
-            await self.plugin._start_scheduler()
-        self.assertIn("失败", report)
-        self.assertIn("4.30.0", report)
-        scheduler_cls.assert_not_called()
-        self.assertIsNone(self.plugin._scheduler)
 
 
 if __name__ == "__main__":

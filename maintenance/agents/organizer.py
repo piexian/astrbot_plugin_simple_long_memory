@@ -34,11 +34,14 @@ try:  # 正常插件加载（包内相对导入）
 except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
     from prompts import sanitize_memory_content
 
-# 巡检优先的风险词：相对时间、指令腔、情绪记账
+# 巡检优先的风险词：相对时间、指令腔、情绪记账、例行任务回执与脚本执行流水噪音
 _INSPECTION_RISK_RE = re.compile(
     r"今天|明天|昨天|前天|后天|上周|下周|这周|大前天|大后天|刚刚|刚才|"
     r"以后|每次|只要|必须|别再|别用|不要|不准|禁止|帮我|"
-    r"讨厌|生气|吵架|骂|拉黑|绝交|记仇|烦死|垃圾"
+    r"讨厌|生气|吵架|骂|拉黑|绝交|记仇|烦死|垃圾|"
+    r"日报|周报|月报|巡检|回执|定时任务|cron|耗时|超时|成功率|"
+    r"文件哈希|sha256|md5|报错|异常|日志|stdout|stderr|traceback|runpy",
+    re.IGNORECASE,
 )
 
 _CLEANING_SYSTEM_PROMPT = "你是记忆库的存量清洗员，只输出结构化 JSON。"

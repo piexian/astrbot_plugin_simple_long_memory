@@ -52,8 +52,13 @@ class MemoryLinkManager:
     """记忆关联表 CRUD，使用 KB 的 SQLite 数据库。"""
 
     def __init__(self, vec_db: Any) -> None:
-        self._vec_db = vec_db
+        self._vec_db_source = vec_db
         self._initialized = False
+
+    @property
+    def _vec_db(self) -> Any:
+        source = self._vec_db_source
+        return source() if callable(source) else source
 
     async def ensure_table(self) -> None:
         """确保关联表和索引存在（幂等）。"""

@@ -1,4 +1,4 @@
-"""AstrBot 4.29.4 → 4.30.0-beta.2 兼容性回归：真实 Context、真实事件与真实消息结构。"""
+"""AstrBot 4.30.0 兼容性回归：真实 Context、真实事件与真实消息结构。"""
 
 from __future__ import annotations
 
@@ -147,6 +147,58 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
         self.assertEqual(self._chat_prompts(), [])
         self.assertEqual(self.plugin._request_snapshots, {})
         self.assertEqual(self.plugin._session_counters, {})
+
+    async def test_430_real_agent_wakeup_without_source_skips_injection(self):
+        """AstrBot 4.30 (#10965) 无 source_event 的真实唤醒事件不应把 session_id 当作用户。"""
+        from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+        from astrbot.core.platform.message_session import MessageSession
+        from astrbot.core.platform.message_type import MessageType
+        from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+        await self._restart(memories=[COFFEE_MEMORY])
+        meta = PlatformMetadata(name="webchat", description="webchat", id="webchat")
+        group_wakeup = AgentWakeupEvent(
+            context=self.context,
+            session=MessageSession("webchat", MessageType.GROUP_MESSAGE, "g100"),
+            platform_meta=meta,
+            prompt="定时巡检",
+            source="cron",
+        )
+        private_wakeup = AgentWakeupEvent(
+            context=self.context,
+            session=MessageSession("webchat", MessageType.FRIEND_MESSAGE, "tester"),
+            platform_meta=meta,
+            prompt="定时巡检",
+            source="cron",
+        )
+        self.assertEqual(group_wakeup.get_self_id(), "astrbot")
+        self.assertEqual(group_wakeup.get_sender_id(), "g100")
+        self.assertEqual(group_wakeup.get_sender_name(), "System")
+        self.assertFalse(plugin_main._has_real_wakeup_sender(group_wakeup))
+        self.assertFalse(plugin_main._has_real_wakeup_sender(private_wakeup))
+
+        req_group = ProviderRequest(prompt="定时巡检")
+        req_private = ProviderRequest(prompt="定时巡检")
+        await self.plugin.inject_memories(group_wakeup, req_group)
+        await self.plugin.inject_memories(private_wakeup, req_private)
+        self.assertEqual(req_group.extra_user_content_parts, [])
+        self.assertEqual(req_private.extra_user_content_parts, [])
+
+        # 带 source_event 的唤醒事件保留真实用户身份，应继续只读注入
+        source = real_message_event(sender_id="tester", message_str="查咖啡")
+        sourced_wakeup = AgentWakeupEvent(
+            context=self.context,
+            session=MessageSession("webchat", MessageType.FRIEND_MESSAGE, "tester"),
+            platform_meta=meta,
+            prompt="子代理完成",
+            source="background_task",
+            source_event=source,
+        )
+        self.assertTrue(plugin_main._has_real_wakeup_sender(sourced_wakeup))
+        req_sourced = ProviderRequest(prompt="子代理完成")
+        await self.plugin.inject_memories(sourced_wakeup, req_sourced)
+        injected = "\n".join(part.text for part in req_sourced.extra_user_content_parts)
+        self.assertIn("喜欢手冲咖啡", injected)
 
     async def test_wakeup_with_real_sender_injects_readonly(self):
         await self._restart(memories=[COFFEE_MEMORY])
@@ -369,8 +421,7 @@ class DefaultProviderResolutionTests(RealStackTestCase):
         provider_config["id"] = provider_id
         await self.context.provider_manager.load_provider(provider_config)
 
-    def _set_provider_config(self, *, agent="", agent_runner="", legacy=""):
-        """只保留一种默认模型配置来源，模拟对应的 AstrBot 版本。"""
+    def _set_provider_config(self, *, agent=""):
         for key in ("agent", "agent_runner", "provider_settings"):
             self.config.pop(key, None)
         if agent:
@@ -378,13 +429,6 @@ class DefaultProviderResolutionTests(RealStackTestCase):
                 "runtime": "astrbot",
                 "config": {"model": {"provider_id": agent}},
             }
-        if agent_runner:
-            self.config["agent_runner"] = {
-                "runner_type": "local",
-                "config": {"model": {"provider_id": agent_runner}},
-            }
-        if legacy:
-            self.config["provider_settings"] = {"default_provider_id": legacy}
 
     async def test_resolves_430_agent_model_provider_id(self):
         self._set_provider_config(agent=CHAT_PROVIDER_ID)
@@ -394,15 +438,6 @@ class DefaultProviderResolutionTests(RealStackTestCase):
             self.context.get_config()["agent"]["config"]["model"]["provider_id"],
             CHAT_PROVIDER_ID,
         )
-
-    async def test_resolves_429_agent_runner_and_legacy_provider_settings(self):
-        await self._load_chat_provider(SECOND_CHAT_PROVIDER_ID)
-
-        self._set_provider_config(agent_runner=SECOND_CHAT_PROVIDER_ID)
-        self.assertEqual(self.llm._resolve_default_provider(), SECOND_CHAT_PROVIDER_ID)
-
-        self._set_provider_config(legacy=CHAT_PROVIDER_ID)
-        self.assertEqual(self.llm._resolve_default_provider(), CHAT_PROVIDER_ID)
 
     async def test_falls_back_to_provider_meta_when_default_is_stale(self):
         manager = self.context.provider_manager
@@ -479,6 +514,64 @@ class ConfigAndNotificationFixTests(RealStackTestCase):
         self.assertFalse(getattr(message, "use_markdown_", False))
         self.assertIn("3 条争议操作", message.chain[0].text)
 
+    async def test_430_kb_vec_db_rebuild_keeps_helper_tables_and_rerank_live(self):
+        """AstrBot 4.30 (#11544/#10263) 重建 vec_db 或重载 rerank 后，关联/接触/缓冲与重排保持可用。"""
+        from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
+
+        from contact_index import ContactObservation
+        from maintenance.inbox import InboxRecord
+
+        kb_helper = self.mgr._kb_helper
+        old_vec_db = kb_helper.vec_db
+        fresh_vec_db = FaissVecDB(
+            doc_store_path=str(kb_helper.kb_dir / "doc.db"),
+            index_store_path=str(kb_helper.kb_dir / "index.faiss"),
+            embedding_provider=old_vec_db.embedding_provider,
+            rerank_provider=old_vec_db.rerank_provider,
+        )
+        await fresh_vec_db.initialize()
+        kb_helper.vec_db = fresh_vec_db
+        await old_vec_db.close()
+
+        self.assertIsNone(old_vec_db.document_storage.engine)
+        self.assertTrue(
+            await self.mgr._link_manager.add_link("facts://a", "facts://b", "related")
+        )
+        self.assertTrue(
+            await self.mgr._contact_index.observe(
+                ContactObservation(
+                    platform_id="webchat",
+                    bot_id="bot",
+                    user_id="u1",
+                    umo="webchat:FriendMessage:u1",
+                    session_type="private",
+                )
+            )
+        )
+        row_id = await self.mgr.inbox.append(
+            InboxRecord(
+                umo="webchat:FriendMessage:u1",
+                platform_id="webchat",
+                session_type="private",
+                session_id="u1",
+                conversation_id="c1",
+                sender_id="u1",
+                sender_name="u1",
+                user_text="hello",
+                assistant_brief="hi",
+            )
+        )
+        self.assertIsNotNone(row_id)
+
+        # rerank 应走 kb_helper.get_rp() 实时解析，不复用已终止的 vec_db.rerank_provider
+        sentinel_rerank = object()
+        fresh_vec_db.rerank_provider = object()
+        with patch.object(
+            kb_helper, "get_rp", new=AsyncMock(return_value=sentinel_rerank)
+        ):
+            resolved = await self.mgr._resolve_rerank_provider()
+        self.assertIs(resolved, sentinel_rerank)
+
     def test_plugin_registers_real_astrbot_handlers_and_commands(self):
         from astrbot.core.star.filter.command import CommandFilter
         from astrbot.core.star.filter.command_group import CommandGroupFilter
@@ -553,7 +646,7 @@ class MetadataAndI18nSchemaTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         meta = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
         self.assertEqual(meta["category"], "ai_context")
-        self.assertEqual(meta["astrbot_version"], ">=4.29.4")
+        self.assertEqual(meta["astrbot_version"], ">=4.30.0")
 
         schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
         maintenance = schema["maintenance"]
