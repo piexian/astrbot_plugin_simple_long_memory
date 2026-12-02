@@ -63,7 +63,7 @@ class MaintenanceLLM:
         # 缓存目录：默认用 AstrBot 数据目录
         if cache_dir is None:
             try:
-                from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+                from astrbot.api.util import get_astrbot_data_path
 
                 cache_dir = (
                     Path(get_astrbot_data_path())
@@ -230,7 +230,6 @@ class MaintenanceLLM:
                 else getattr(self._context, "astrbot_config", None)
             )
             if isinstance(config, dict):
-                # 4.30+: agent.config.model.provider_id
                 agent = config.get("agent")
                 if isinstance(agent, dict) and agent.get("runtime") in (
                     None,
@@ -245,34 +244,6 @@ class MaintenanceLLM:
                         model_cfg.get("provider_id", "")
                         if isinstance(model_cfg, dict)
                         else ""
-                    )
-                    if default_id:
-                        return default_id
-
-                # 4.29: agent_runner.config.model.provider_id
-                agent_runner = config.get("agent_runner")
-                if isinstance(agent_runner, dict) and agent_runner.get(
-                    "runner_type"
-                ) in (None, "", "local"):
-                    runner_cfg = agent_runner.get("config")
-                    model_cfg = (
-                        runner_cfg.get("model")
-                        if isinstance(runner_cfg, dict)
-                        else None
-                    )
-                    default_id = _usable(
-                        model_cfg.get("provider_id", "")
-                        if isinstance(model_cfg, dict)
-                        else ""
-                    )
-                    if default_id:
-                        return default_id
-
-                # 旧版配置兼容：provider_settings.default_provider_id
-                provider_settings = config.get("provider_settings")
-                if isinstance(provider_settings, dict):
-                    default_id = _usable(
-                        provider_settings.get("default_provider_id", "")
                     )
                     if default_id:
                         return default_id

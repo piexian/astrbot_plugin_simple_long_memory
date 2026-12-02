@@ -514,7 +514,17 @@ class ExtractionReliabilityTests(_ExtractionCase):
         )
         await self.plugin.put_kv_data(
             "maintenance_pending_review",
-            [{"id": 1, "status": "pending", "op": {"type": "archive", "uri": "old"}}],
+            [
+                {
+                    "id": 1,
+                    "status": "pending",
+                    "op": {
+                        "type": "create",
+                        "content": "占位待审记忆",
+                        "umo": "qq:private:u1",
+                    },
+                }
+            ],
         )
         self.server.queue_chat_error(400, {"error": {"message": "bad request"}})
 

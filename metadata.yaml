@@ -13,7 +13,7 @@ tags:
   - knowledge-base
   - rag
   - context
-astrbot_version: ">=4.29.4"
+astrbot_version: ">=4.30.0"
 views:
   - name: memory_review
     target: chat_message
@@ -21,5 +21,18 @@ views:
     description: 审核后台记忆整理产生的争议操作
     version: 1
     actions:
+      - inspect
       - approve
       - reject
+      - refresh
+  - name: memory_review_detail
+    target: chat_workbench
+    title: 记忆审核详情
+    description: 在工作台查看待审操作的完整上下文与关联记忆内容
+    version: 1
+    actions:
+      - select
+      - approve
+      - reject
+      - deprecate_memory
+      - refresh

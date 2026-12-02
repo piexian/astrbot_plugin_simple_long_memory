@@ -15,6 +15,8 @@
 
 ## 安装
 
+> 要求 AstrBot `>=4.30.0`。
+
 **方式一**：AstrBot 插件市场搜索「简单长期记忆」安装。
 
 **方式二**：插件界面右下角加号 → 从链接安装，输入：
@@ -66,7 +68,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 | 配置项 | 说明 | 默认值 |
 |--------|------|--------|
-| enabled | 后台记忆整理总开关，仅 AstrBot 4.30+ 可用 | `false` |
+| enabled | 后台记忆整理总开关，开启后按定时周期整理记忆 | `false` |
 | model_id | 整理模型，建议使用廉价模型 | 留空 |
 | window | 整理执行时间窗口，cron 命中窗口外时跳过并记 DEBUG | `02:00-06:00` |
 | cron | 整理周期 cron 表达式 | `0 3 * * *` |
@@ -120,7 +122,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 /memory clear [--all|--user <用户ID>]                     - 清空记忆（默认本人；管理员可指定用户或全部）
 /memory rebuild [--to <知识库名>]                          - 重建或迁移记忆（管理员）
 /memory rebuild --clear-cache                           - 清理重建缓存（管理员）
-/memory review [list|approve <ID>|reject <ID>|clear]       - 处理后台待审队列（管理员）
+/memory review [list|detail [ID]|approve <ID>|reject <ID>|clear] - 处理后台待审队列（管理员）
 ```
 
 - 所有命令前缀跟随 AstrBot 的 `wake_prefix` 配置，下面以 `/` 为例。参数中的 `<...>` 表示必填值，`[...]` 表示可选值。
@@ -141,7 +143,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | `clear` | `[--all\|--user <用户ID>]` | 默认清空当前用户；普通用户仅能清空自己的记忆（`--user` 只能填本人 ID）；`--all` 清空全部用户、`--user` 指定他人仅管理员可用；两者互斥。执行后先预览影响数量，在本会话回复“确认”执行、“取消”放弃，60 秒内有效；确认时复核数量，变化则需重新预览。全量清空会同步删除对应接触记录。 |
 | `rebuild` | `[--to <知识库名>]` | 不带 `--to` 原地重建当前知识库；带 `--to` 迁移到目标知识库；目标已有记忆时直接拒绝。执行前预览，在本会话回复“确认”执行；确认时复核知识库状态，变化则需重新预览。 |
 | `rebuild --clear-cache` | 无 | 清理中断重建的 KV 缓存；不能与 `--to` 同时使用；重建进行中禁止清理。 |
-| `review` | `[list\|approve <ID>\|reject <ID>\|clear]` | 不带参数等同 `list`；`approve` 执行对应操作后标记已批准；`reject` 标记废案；`clear` 清空待审队列；管理员专用。 |
+| `review` | `[list\|detail [ID]\|approve <ID>\|reject <ID>\|clear]` | 不带参数等同 `list`；ChatUI 下列表卡片支持点「查看详情」或「右侧工作台」在右侧工作台视图查看完整内容与关联记忆正文（含 `new_link`、`contradiction`、`update`、`merge`、`archive` 涉及的记忆），并可直接对涉及的活跃记忆执行「废弃此记忆」；`detail` 可直接打开或输出指定条目详情；`approve` 执行对应操作后标记已批准；`reject` 标记废案；`clear` 清空待审队列；管理员专用。 |
 
 #### 命令示例
 ```text
@@ -156,6 +158,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 /memory clear --user user_123
 /memory rebuild --to 新知识库
 /memory review
+/memory review detail 12
 /memory review approve 12
 /memory review reject 12
 /memory review clear

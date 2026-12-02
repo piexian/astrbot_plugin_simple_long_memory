@@ -265,6 +265,47 @@ class OrganizerInspectionTests(_CurationCase):
         self.assertEqual(manifest["inspection_unavailable"], 0)
         self.assertEqual(len(_chat_prompts(self.server)), 2)
 
+    async def test_inspection_prioritizes_automated_report_and_telemetry_noise(self):
+        memories = [
+            self.memory(
+                "facts://durable",
+                "用户在杭州做后端开发，主要写 Python 和 Go",
+                recall=50,
+                created_by="memory_store",
+            ),
+            self.memory(
+                "events://daily-noise",
+                "2026-10-20 newapi_daily_consumption_report 日报完成，"
+                "日志成功率 94.7%，耗时 40.6s，sha256 c4d03766",
+                recall=2,
+                created_by="memory_store",
+            ),
+        ]
+        await self.start_stack(with_decision=False, memories=memories)
+        # 批量上限 1：即使常规记忆召回更高，例行日报/执行流水噪音仍应优先进入巡检并产出 archive
+        self.server.queue_chat(
+            _gate_results(
+                [_gate_result("events://daily-noise", durable=0.1, risk=0.95)]
+            )
+        )
+        self.server.queue_chat(
+            _results(
+                _action(
+                    "events://daily-noise",
+                    "archive",
+                    "例行自动化日报与脚本执行流水噪音",
+                )
+            )
+        )
+        config = {
+            "maintenance_organizer_batch_size": 1,
+            "maintenance_organizer_merge_batch_size": 1,
+        }
+        manifest = await _agent(OrganizerAgent, self, self.make_llm(), config).run()
+        self.assertEqual(manifest["inspected"], 1)
+        self.assertEqual(len(manifest["archive"]), 1)
+        self.assertEqual(manifest["archive"][0]["uri"], "events://daily-noise")
+
 
 class AnalystChineseClassificationTests(_CurationCase):
     """中文四分类：Decision 优先、真实 relation_type 与跨 owner 隔离。"""
@@ -688,6 +729,7 @@ class PendingFlushAndBudgetTests(_SeededMemoryCase):
         await self.seed_memory("facts://q3", "用户喜欢喝手冲咖啡")
 
     async def test_dedupes_by_signature_across_cycles_and_requeues_after_approval(self):
+        await self.seed_memory("facts://r1", "测试重复归档的记忆")
         runner = self.runner(kv=True)
         op = {"type": "archive", "uri": "facts://r1", "reason": "重复提案"}
         await runner._flush_pending_review([(op, {"reason": "x"})], "s1")
@@ -705,6 +747,10 @@ class PendingFlushAndBudgetTests(_SeededMemoryCase):
         self.assertEqual(queue[0]["id"], 2)
 
     async def test_capacity_persists_overflow_and_counts_pending_only(self):
+        for index in range(5):
+            await self.seed_memory(f"facts://o{index}", f"溢出队列测试记忆 {index}")
+        for index in range(3):
+            await self.seed_memory(f"facts://new{index}", f"新提案测试记忆 {index}")
         runner = self.runner(kv=True, maintenance_pending_queue_max=2)
         items = [
             ({"type": "archive", "uri": f"facts://o{index}"}, {"reason": "x"})
@@ -751,6 +797,62 @@ class PendingFlushAndBudgetTests(_SeededMemoryCase):
         )
         self.assertTrue(all(item["status"] == "pending" for item in queue))
         self.assertEqual(await self.kv_uris(OVERFLOW_KEY), ["facts://new2"])
+
+    async def test_flush_prunes_stale_items_and_new_link_rejects_missing_uri(self):
+        runner = self.runner(kv=True, maintenance_pending_queue_max=2)
+        await self.mgr.deprecate_memory("facts://q1", reason="测试废弃")
+        await self.plugin.put_kv_data(
+            QUEUE_KEY,
+            [
+                {
+                    "id": 1,
+                    "status": "pending",
+                    "op": {"type": "archive", "uri": "facts://q1"},
+                },
+                {
+                    "id": 2,
+                    "status": "pending",
+                    "op": {
+                        "type": "contradiction",
+                        "old_uri": "facts://missing",
+                        "new_uri": "facts://q2",
+                    },
+                },
+            ],
+        )
+        await self.plugin.put_kv_data(
+            OVERFLOW_KEY,
+            [
+                {"op": {"type": "archive", "uri": "facts://gone-overflow"}},
+                {"op": {"type": "archive", "uri": "facts://q3"}},
+            ],
+        )
+
+        await runner._flush_pending_review([], "prune-cycle")
+        self.assertEqual(await self.kv_uris(QUEUE_KEY), ["facts://q3"])
+        self.assertEqual(await self.kv_uris(OVERFLOW_KEY), [])
+
+        # _execute_new_link 对缺失或已废弃 URI 返回 False，不写入孤儿关联边
+        self.assertFalse(
+            await runner._execute_new_link(
+                {
+                    "type": "new_link",
+                    "source": "facts://q1",
+                    "target": "facts://q2",
+                    "relation": "related",
+                }
+            )
+        )
+        self.assertFalse(
+            await runner._execute_new_link(
+                {
+                    "type": "new_link",
+                    "source": "facts://missing",
+                    "target": "facts://q2",
+                    "relation": "related",
+                }
+            )
+        )
 
     async def test_budget_tail_operations_go_to_human_review(self):
         runner = self.runner(kv=True)

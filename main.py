@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
+from astrbot.api.agents import TextPart
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
@@ -42,10 +43,6 @@ from .maintenance.memory_gate import (
     MemoryGate,
 )
 from .maintenance.scheduler import MaintenanceScheduler
-from .maintenance.version_gate import (
-    maintenance_supported,
-    unsupported_maintenance_reason,
-)
 from .memory_manager import (
     MemoryManager,
     _debug_content_summary,
@@ -63,6 +60,18 @@ from .memory_protocol import (
     validate_owner_ids,
 )
 from .recall_utils import bound_query, query_max_chars, recall_timeout
+from .review_views import (
+    REVIEW_DETAIL_VIEW_NAME,
+    REVIEW_VIEW_NAME,
+    build_review_card_data,
+    build_review_workbench_data,
+    collect_op_uris,
+    collect_review_uris,
+    format_review_detail_text,
+    review_item_summary,
+    review_op_has_active_memory,
+    review_op_stale_reason,
+)
 
 if TYPE_CHECKING:
     from .memory_manager import MemoryManager
@@ -149,29 +158,8 @@ def _flatten_content(content: Any) -> str:
     return str(content)
 
 
-def _noop_decorator(*args: Any, **kwargs: Any):
-    def decorator(func: Any) -> Any:
-        return func
-
-    return decorator
-
-
-def _on_agent_begin_decorator(*args: Any, **kwargs: Any):
-    factory = getattr(filter, "on_agent_begin", None)
-    if callable(factory):
-        return factory(*args, **kwargs)
-    return _noop_decorator(*args, **kwargs)
-
-
-def _on_agent_done_decorator(*args: Any, **kwargs: Any):
-    factory = getattr(filter, "on_agent_done", None)
-    if callable(factory):
-        return factory(*args, **kwargs)
-    return _noop_decorator(*args, **kwargs)
-
-
 def _is_wakeup_event(event: Any) -> bool:
-    """判断是否为 AstrBot 4.30+ 程序唤醒事件（定时任务、后台任务、run_turn）。"""
+    """判断是否为程序唤醒事件（定时任务、后台任务、run_turn）。"""
     return getattr(event, "event_kind", "message") == "agent_wakeup"
 
 
@@ -189,6 +177,10 @@ def _has_real_wakeup_sender(event: Any) -> bool:
         return False
     get_self_id = getattr(event, "get_self_id", None)
     self_id = str((get_self_id() if callable(get_self_id) else "") or "").strip()
+    # AstrBot 4.30 (#10965) 无 source_event 的唤醒事件会把 self_id 设为 astrbot、
+    # sender 设为 MessageMember(user_id=session_id, nickname="System")，不能当作真实发送者。
+    if self_id == "astrbot" and sender_name == "System":
+        return False
     if self_id and sender_id == self_id:
         return False
     return True
@@ -279,55 +271,14 @@ def _build_recall_query(
     return query.strip()
 
 
-def _make_memory_text_part(content: str) -> Any | None:
-    """构造 AstrBot 用户内容块；新版支持标记为本轮临时内容。"""
-    try:
-        from astrbot.api.agents import TextPart
-    except Exception:
-        try:
-            from astrbot.core.agent.message import TextPart
-        except Exception:
-            return None
-
-    part = TextPart(text=content)
-    mark_as_temp = getattr(part, "mark_as_temp", None)
-    if callable(mark_as_temp):
-        marked_part = mark_as_temp()
-        if marked_part is not None:
-            part = marked_part
-    return part
-
-
-def _append_extra_user_content(request: ProviderRequest, content: str) -> bool:
-    """优先使用 AstrBot 动态用户内容块注入记忆。"""
-    if not hasattr(request, "extra_user_content_parts"):
-        return False
-
+def _inject_memory_context(request: ProviderRequest, content: str) -> str:
+    """以本轮临时用户内容块注入记忆上下文，避免落入持久化对话历史。"""
     parts = getattr(request, "extra_user_content_parts", None)
     if parts is None:
         parts = []
         request.extra_user_content_parts = parts
-    if not hasattr(parts, "append"):
-        return False
-
-    part = _make_memory_text_part(content)
-    if part is None:
-        return False
-
-    parts.append(part)
-    return True
-
-
-def _inject_memory_context(request: ProviderRequest, content: str) -> str:
-    """注入记忆上下文，返回实际使用的注入位置。"""
-    if _append_extra_user_content(request, content):
-        return "extra_user_content_parts"
-
-    contexts = _normalize_contexts(getattr(request, "contexts", None))
-    memory_msg = {"role": "user", "content": content}
-    # 旧版回退：放在 contexts 最前面，使当前 prompt 仍保持最后、优先级更高。
-    request.contexts = [memory_msg] + contexts
-    return "contexts 顶部"
+    parts.append(TextPart(text=content).mark_as_temp())
+    return "extra_user_content_parts"
 
 
 def _clamp_timeout(
@@ -1008,71 +959,29 @@ def _validate_command(
     return None
 
 
-REVIEW_VIEW_NAME = "memory_review"
-"""ChatUI 审核卡片视图名，入口为 views/memory_review/index.html。"""
-
-REVIEW_CARD_SUMMARY_MAX_CHARS = 120
-"""卡片与文本回退中单条待审摘要的截断长度。"""
-
-_UI_ACTION_FILTER = getattr(filter, "ui_action", None)
-"""4.30 的 ui_action 装饰器；4.29 无此 API 时回退为不注册。"""
-
-
-def _ui_action(action_id: str):
-    """按宿主能力注册视图动作回调，低版本直接保留原函数。"""
-    if _UI_ACTION_FILTER is not None:
-        return _UI_ACTION_FILTER(action_id)
-    return lambda awaitable: awaitable
-
-
 def _chatui_view_supported(event: AstrMessageEvent) -> bool:
-    """当前平台是否支持 ChatUI 卡片，且事件带 4.30 的 view_result 方法。"""
-    return callable(getattr(event, "view_result", None)) and bool(
-        getattr(event.platform_meta, "support_ui_interaction", False)
-    )
+    """当前平台是否支持 ChatUI 交互视图。"""
+    return bool(getattr(event.platform_meta, "support_ui_interaction", False))
 
 
-def _review_item_summary(op: dict[str, Any]) -> str:
-    """从待审操作提取一句安全摘要，覆盖 create/update/merge/link 等操作字段。"""
-    for key in ("content", "new_content", "merged_content"):
-        value = str(op.get(key) or "").strip()
-        if value:
-            return value[:REVIEW_CARD_SUMMARY_MAX_CHARS]
-    parts = [
-        str(op.get(key) or "").strip()
-        for key in ("uri", "old_uri", "new_uri", "source", "target")
-    ]
-    uris = op.get("uris")
-    if isinstance(uris, list):
-        parts.extend(str(uri).strip() for uri in uris if str(uri).strip())
-    parts.append(str(op.get("reason") or "").strip()[:60])
-    return " ".join(part for part in parts if part)[:REVIEW_CARD_SUMMARY_MAX_CHARS]
-
-
-def _review_card_data(
-    pending: list[dict[str, Any]],
+def _next_review_selection(
+    pending_before: list[dict[str, Any]],
+    target_id: int,
+    pending_after: list[dict[str, Any]],
     *,
-    notice: str = "",
-    error: str = "",
-) -> dict[str, Any]:
-    """构造审核卡片数据：待审条目列表加可选反馈信息。"""
-    data: dict[str, Any] = {
-        "items": [
-            {
-                "id": item.get("id", 0),
-                "op_type": str(item.get("op_type", "")),
-                "reason": str(item.get("verdict_reason", "")),
-                "summary": _review_item_summary(item.get("op") or {}),
-                "created_at": str(item.get("created_at", "")),
-            }
-            for item in pending
-        ]
-    }
-    if notice:
-        data["notice"] = notice
-    if error:
-        data["error"] = error
-    return data
+    keep_target: bool = False,
+) -> int | None:
+    """计算裁决后工作台应自动定位的下一条待审 ID。"""
+    if keep_target and any(q.get("id") == target_id for q in pending_after):
+        return target_id
+    if not pending_after:
+        return None
+    before_index = next(
+        (idx for idx, item in enumerate(pending_before) if item.get("id") == target_id),
+        0,
+    )
+    next_index = min(before_index, len(pending_after) - 1)
+    return pending_after[next_index].get("id")
 
 
 class MemoryPlugin(Star):
@@ -1144,14 +1053,6 @@ class MemoryPlugin(Star):
             self.memory_mgr = None
             return
 
-        if (
-            self.config.get("maintenance_enabled", False)
-            and not maintenance_supported()
-        ):
-            logger.warning(
-                "[简单长期记忆] %s，已跳过后台整理调度；基础记忆读写与召回不受影响",
-                unsupported_maintenance_reason(),
-            )
         # 尝试立即连接 KB（热重载时 KB 已就绪）
         try:
             await self.memory_mgr.connect_kb()
@@ -1290,16 +1191,6 @@ class MemoryPlugin(Star):
             return
         if self._scheduler:
             return  # 已启动
-        if (
-            self.config.get("maintenance_enabled", False)
-            and not maintenance_supported()
-        ):
-            # maintenance_enabled 仅允许 AstrBot 4.30+；版本不足时不创建调度
-            logger.warning(
-                "[简单长期记忆] %s，本次不创建后台整理调度器",
-                unsupported_maintenance_reason(),
-            )
-            return
         self._scheduler = MaintenanceScheduler(
             context=self.context,
             memory_mgr=self.memory_mgr,
@@ -1568,8 +1459,8 @@ class MemoryPlugin(Star):
             return
         if not self.config.get("memory_consolidation_enabled", True):
             return
-        # 仅在新后台整理实际可用时禁用旧巩固，旧版保留旧路径。
-        if self.config.get("maintenance_enabled", False) and maintenance_supported():
+        # 开启新版后台整理时禁用旧巩固路径。
+        if self.config.get("maintenance_enabled", False):
             return
         min_age_days = _read_positive_int(
             self.config.get("consolidation_min_age_days", 14), 14
@@ -1895,7 +1786,7 @@ class MemoryPlugin(Star):
         except Exception as e:
             logger.warning(f"[简单长期记忆] 注入记忆失败: {e}")
 
-    @_on_agent_begin_decorator()
+    @filter.on_agent_begin()
     async def on_agent_begin(self, event: AstrMessageEvent, run_context: Any):
         """标记由 Agent 生命周期收口的事件，避免子代理与 Steering 重复触发提取。"""
         if not self.memory_mgr:
@@ -1924,7 +1815,7 @@ class MemoryPlugin(Star):
             },
         )
 
-    @_on_agent_done_decorator()
+    @filter.on_agent_done()
     async def on_agent_done(
         self,
         event: AstrMessageEvent,
@@ -2024,10 +1915,8 @@ class MemoryPlugin(Star):
             entry["pending_event_ref"] = None
 
     def _inbox_collection_active(self) -> bool:
-        """后台提取缓冲采集是否开启：maintenance_enabled 且 AstrBot 4.30+。"""
+        """后台提取缓冲采集是否开启。"""
         if not self.config.get("maintenance_enabled", False):
-            return False
-        if not maintenance_supported():
             return False
         inbox = getattr(self.memory_mgr, "inbox", None) if self.memory_mgr else None
         return inbox is not None and inbox.ready
@@ -3361,9 +3250,181 @@ class MemoryPlugin(Star):
             f"  缓冲行: {result['inbox']} 条"
         )
 
+    async def _fetch_review_memories(
+        self, items: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]] | None:
+        """批量查询待审条目引用的知识库记忆；KB 未就绪、重建中或查询失败返回 None。"""
+        mgr = self.memory_mgr
+        if not mgr or not mgr.is_kb_connected or getattr(mgr, "is_rebuilding", False):
+            return None
+        uris = collect_review_uris(items)
+        if not uris:
+            return {}
+        try:
+            return await mgr.get_memories_by_uris(uris, include_deprecated=True)
+        except Exception as e:
+            logger.debug(
+                "[简单长期记忆] 解析待审关联记忆失败，降级跳过自动清理: error_type=%s",
+                type(e).__name__,
+            )
+            return None
+
+    async def _resolve_review_memories(
+        self, items: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """批量解析待审条目引用的知识库记忆，失败时降级为空映射。"""
+        return await self._fetch_review_memories(items) or {}
+
+    async def _prune_stale_review_locked(
+        self,
+        queue: list[Any],
+        overflow: list[Any],
+        *,
+        keep_ids: set[int] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], int, int]:
+        """在持有 _review_lock 时检测并标记已失效的待审项（调用方负责写回 KV）。"""
+        pending_items = [
+            q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+        ]
+        valid_overflow = [
+            entry
+            for entry in overflow
+            if isinstance(entry, dict) and isinstance(entry.get("op"), dict)
+        ]
+        resolved = await self._fetch_review_memories(pending_items + valid_overflow)
+        if resolved is None:
+            return valid_overflow, {}, 0, 0
+
+        keep = keep_ids or set()
+        pruned_queue = 0
+        for item in pending_items:
+            if item.get("id") in keep:
+                continue
+            if review_op_stale_reason(item.get("op"), resolved):
+                item["status"] = "expired"
+                pruned_queue += 1
+
+        kept_overflow: list[dict[str, Any]] = []
+        pruned_overflow = 0
+        for entry in valid_overflow:
+            if review_op_stale_reason(entry.get("op"), resolved):
+                pruned_overflow += 1
+                continue
+            kept_overflow.append(entry)
+
+        if pruned_queue or pruned_overflow:
+            logger.info(
+                "[简单长期记忆] 自动清理失效待审项: 队列 %s 条, 溢出 %s 条",
+                pruned_queue,
+                pruned_overflow,
+            )
+        return kept_overflow, resolved, pruned_queue, pruned_overflow
+
+    async def _load_pending_review(
+        self,
+        *,
+        prune_stale: bool = True,
+        keep_ids: set[int] | None = None,
+    ) -> tuple[list[dict[str, Any]], int, dict[str, dict[str, Any]], int]:
+        """读取当前待审列表、溢出数量与已解析记忆，并自动清理引用已失效记忆的条目。"""
+        async with self._review_lock:
+            queue = await self.get_kv_data("maintenance_pending_review", None) or []
+            overflow = (
+                await self.get_kv_data("maintenance_pending_review_overflow", None)
+                or []
+            )
+            if not isinstance(queue, list):
+                queue = []
+            if not isinstance(overflow, list):
+                overflow = []
+            if prune_stale:
+                (
+                    kept_overflow,
+                    resolved,
+                    pruned_queue,
+                    pruned_overflow,
+                ) = await self._prune_stale_review_locked(
+                    queue, overflow, keep_ids=keep_ids
+                )
+                if pruned_queue:
+                    await self.put_kv_data("maintenance_pending_review", queue)
+                if pruned_overflow:
+                    await self.put_kv_data(
+                        "maintenance_pending_review_overflow", kept_overflow
+                    )
+                pending = [
+                    q
+                    for q in queue
+                    if isinstance(q, dict) and q.get("status") == "pending"
+                ]
+                return (
+                    pending,
+                    len(kept_overflow),
+                    resolved,
+                    pruned_queue + pruned_overflow,
+                )
+
+            pending = [
+                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+            ]
+            resolved = await self._resolve_review_memories(pending)
+            return pending, len(overflow), resolved, 0
+
+    async def _build_review_card_payload(
+        self,
+        pending: list[dict[str, Any]],
+        *,
+        overflow_count: int = 0,
+        notice: str = "",
+        error: str = "",
+        resolved: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        resolved_map = (
+            resolved
+            if resolved is not None
+            else await self._resolve_review_memories(pending)
+        )
+        return build_review_card_data(
+            pending,
+            resolved=resolved_map,
+            overflow_count=overflow_count,
+            notice=notice,
+            error=error,
+        )
+
+    async def _build_review_workbench_payload(
+        self,
+        pending: list[dict[str, Any]],
+        selected_id: int | None,
+        *,
+        overflow_count: int = 0,
+        notice: str = "",
+        error: str = "",
+        resolved: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        resolved_map = (
+            resolved
+            if resolved is not None
+            else await self._resolve_review_memories(pending)
+        )
+        return build_review_workbench_data(
+            pending,
+            selected_id,
+            resolved=resolved_map,
+            overflow_count=overflow_count,
+            notice=notice,
+            error=error,
+        )
+
+    @staticmethod
+    def _format_pruned_notice(pruned_count: int) -> str:
+        if pruned_count <= 0:
+            return ""
+        return f"已自动清理 {pruned_count} 条关联记忆已失效的待审项"
+
     @memory_group.command("review")
     async def cmd_review(self, event: AstrMessageEvent):
-        """争议审查 /memory review [list|approve|reject|clear] [id]"""
+        """争议审查 /memory review [list|detail|approve|reject|clear] [id]"""
         if not event.is_admin():
             yield event.plain_result("仅管理员可用")
             return
@@ -3371,45 +3432,104 @@ class MemoryPlugin(Star):
         action = args[0] if args else "list"
 
         if action == "list":
-            queue = await self.get_kv_data("maintenance_pending_review", None) or []
-            overflow = (
-                await self.get_kv_data("maintenance_pending_review_overflow", None)
-                or []
-            )
-            pending = [q for q in queue if q.get("status") == "pending"]
+            (
+                pending,
+                overflow_count,
+                resolved,
+                pruned_count,
+            ) = await self._load_pending_review()
+            prune_notice = self._format_pruned_notice(pruned_count)
             if not pending:
-                if overflow:
+                suffix = f"（{prune_notice}）" if prune_notice else ""
+                if overflow_count:
                     yield event.plain_result(
-                        f"✅ 当前无待审争议项，另有 {len(overflow)} 条操作等待队列容量释放"
+                        f"✅ 当前无待审争议项，另有 {overflow_count} 条操作等待队列容量释放{suffix}"
                     )
                 else:
-                    yield event.plain_result("✅ 无待审争议项")
+                    yield event.plain_result(f"✅ 无待审争议项{suffix}")
                 return
             lines = [f"📝 待审争议 ({len(pending)} 条)："]
+            if prune_notice:
+                lines.append(prune_notice)
             for item in pending:
+                op = item.get("op") if isinstance(item.get("op"), dict) else {}
+                summary = review_item_summary(op, resolved)
+                reason = str(item.get("verdict_reason") or "").strip()
+                detail_hint = (
+                    f"{summary} | {reason}"
+                    if summary and reason
+                    else (summary or reason)
+                )
                 lines.append(
                     f"#{item['id']} [{item.get('op_type', '?')}] "
-                    f"{item.get('verdict_reason', '')} "
-                    f"({item.get('created_at', '')})"
+                    f"{detail_hint} ({item.get('created_at', '')})"
                 )
-            if overflow:
+            if overflow_count:
                 lines.append(
-                    f"\n另有 {len(overflow)} 条操作等待队列容量释放后自动进入待审"
+                    f"\n另有 {overflow_count} 条操作等待队列容量释放后自动进入待审"
                 )
-            lines.append("\n/memory review approve <id> 批准")
+            lines.append("\n/memory review detail <id> 查看详情")
+            lines.append("/memory review approve <id> 批准")
             lines.append("/memory review reject <id> 废案")
             lines.append("/memory review clear 清空")
             text = "\n".join(lines)
             if _chatui_view_supported(event):
-                # ChatUI 平台发交互卡片，text 同时作为非 ChatUI 平台的文字回退
+                # ChatUI 平台发精简交互卡片，text 同时作为非 ChatUI 平台的文字回退
                 yield event.view_result(
                     name=REVIEW_VIEW_NAME,
-                    data=_review_card_data(pending),
+                    data=await self._build_review_card_payload(
+                        pending,
+                        overflow_count=overflow_count,
+                        notice=prune_notice,
+                        resolved=resolved,
+                    ),
                     text=text,
                     title="记忆待审列表",
                 )
             else:
                 yield event.plain_result(text)
+
+        elif action == "detail":
+            (
+                pending,
+                overflow_count,
+                resolved,
+                pruned_count,
+            ) = await self._load_pending_review()
+            prune_notice = self._format_pruned_notice(pruned_count)
+            if not pending:
+                suffix = f"（{prune_notice}）" if prune_notice else ""
+                yield event.plain_result(f"✅ 无待审争议项{suffix}")
+                return
+            target_id: int | None = None
+            if len(args) >= 2:
+                try:
+                    target_id = int(args[1])
+                except ValueError:
+                    yield event.plain_result("id 必须是数字")
+                    return
+                if not any(q.get("id") == target_id for q in pending):
+                    yield event.plain_result(
+                        f"未找到待审项 #{target_id}（可能已被处理或关联记忆已失效）"
+                    )
+                    return
+            workbench_data = await self._build_review_workbench_payload(
+                pending,
+                target_id,
+                overflow_count=overflow_count,
+                notice=prune_notice,
+                resolved=resolved,
+            )
+            detail_text = format_review_detail_text(workbench_data["selected"])
+            if _chatui_view_supported(event):
+                yield event.view_result(
+                    name=REVIEW_DETAIL_VIEW_NAME,
+                    data=workbench_data,
+                    text=detail_text,
+                    title="记忆审核详情",
+                )
+            else:
+                yield event.plain_result(detail_text)
 
         elif action == "clear":
             async with self._review_lock:
@@ -3426,79 +3546,634 @@ class MemoryPlugin(Star):
             except ValueError:
                 yield event.plain_result("id 必须是数字")
                 return
-            feedback, _pending = await self._decide_review_item(action, target_id)
+            (
+                feedback,
+                _pending,
+                _next_id,
+                _overflow_count,
+                _resolved,
+            ) = await self._decide_review_item(action, target_id)
             yield event.plain_result(feedback)
         else:
             yield event.plain_result(
-                "用法: /memory review [list|approve <id>|reject <id>|clear]"
+                "用法: /memory review [list|detail [id]|approve <id>|reject <id>|clear]"
             )
 
     async def _decide_review_item(
         self, action: str, target_id: int
-    ) -> tuple[str, list[dict[str, Any]]]:
-        """裁决一条待审项，返回 (反馈文本, 最新待审列表)。
+    ) -> tuple[str, list[dict[str, Any]], int | None, int, dict[str, dict[str, Any]]]:
+        """裁决一条待审项，返回 (反馈文本, 最新待审列表, 建议下一选中 ID, 溢出数, 已解析记忆)。
 
         approve 复用 runner.execute_approved，与后台周期阶段互斥；
-        成功才标记 approved，执行失败保留 pending 可重试。
+        引用记忆已删除或已废弃时自动标记 expired 移出待审，其余执行失败保留 pending 可重试。
         """
         async with self._review_lock:
             queue = await self.get_kv_data("maintenance_pending_review", None) or []
-            pending = [q for q in queue if q.get("status") == "pending"]
+            overflow = (
+                await self.get_kv_data("maintenance_pending_review_overflow", None)
+                or []
+            )
+            if not isinstance(queue, list):
+                queue = []
+            if not isinstance(overflow, list):
+                overflow = []
+            pending = [
+                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+            ]
             found = next((q for q in pending if q.get("id") == target_id), None)
             if found is None:
-                return f"未找到待审项 #{target_id}（可能已被处理）", pending
+                (
+                    kept_overflow,
+                    resolved,
+                    pruned_queue,
+                    pruned_overflow,
+                ) = await self._prune_stale_review_locked(queue, overflow)
+                if pruned_queue:
+                    await self.put_kv_data("maintenance_pending_review", queue)
+                if pruned_overflow:
+                    await self.put_kv_data(
+                        "maintenance_pending_review_overflow", kept_overflow
+                    )
+                remaining = [
+                    q
+                    for q in queue
+                    if isinstance(q, dict) and q.get("status") == "pending"
+                ]
+                fallback_id = remaining[0].get("id") if remaining else None
+                return (
+                    f"未找到待审项 #{target_id}（可能已被处理）",
+                    remaining,
+                    fallback_id,
+                    len(kept_overflow),
+                    resolved,
+                )
 
             if action == "reject":
                 found["status"] = "rejected"
+                (
+                    kept_overflow,
+                    resolved,
+                    _pruned_queue,
+                    pruned_overflow,
+                ) = await self._prune_stale_review_locked(queue, overflow)
                 await self.put_kv_data("maintenance_pending_review", queue)
-                return f"🚫 #{target_id} 已废案", [
-                    q for q in queue if q.get("status") == "pending"
+                if pruned_overflow:
+                    await self.put_kv_data(
+                        "maintenance_pending_review_overflow", kept_overflow
+                    )
+                remaining = [
+                    q
+                    for q in queue
+                    if isinstance(q, dict) and q.get("status") == "pending"
                 ]
+                next_id = _next_review_selection(pending, target_id, remaining)
+                return (
+                    f"🚫 #{target_id} 已废案",
+                    remaining,
+                    next_id,
+                    len(kept_overflow),
+                    resolved,
+                )
+
+            # 批准前先校验关联记忆是否仍有效，避免已删除/已废弃目标反复执行失败卡在待审队列
+            pre_resolved = await self._fetch_review_memories([found])
+            if pre_resolved is not None:
+                stale_reason = review_op_stale_reason(found.get("op"), pre_resolved)
+                if stale_reason:
+                    found["status"] = "expired"
+                    (
+                        kept_overflow,
+                        resolved,
+                        _pruned_queue,
+                        pruned_overflow,
+                    ) = await self._prune_stale_review_locked(queue, overflow)
+                    await self.put_kv_data("maintenance_pending_review", queue)
+                    if pruned_overflow:
+                        await self.put_kv_data(
+                            "maintenance_pending_review_overflow", kept_overflow
+                        )
+                    remaining = [
+                        q
+                        for q in queue
+                        if isinstance(q, dict) and q.get("status") == "pending"
+                    ]
+                    next_id = _next_review_selection(pending, target_id, remaining)
+                    reason_text = (
+                        "已不存在" if stale_reason == "missing" else "已处于废弃状态"
+                    )
+                    return (
+                        f"#{target_id} 引用的记忆{reason_text}，已自动清理",
+                        remaining,
+                        next_id,
+                        len(kept_overflow),
+                        resolved,
+                    )
 
             runner = self._scheduler.runner if self._scheduler else None
             if not runner:
-                return f"⚠️ #{target_id} 调度器未运行，无法执行", pending
+                resolved = await self._resolve_review_memories(pending)
+                return (
+                    f"⚠️ #{target_id} 调度器未运行，无法执行",
+                    pending,
+                    target_id,
+                    len(overflow),
+                    resolved,
+                )
             try:
                 ok = await runner.execute_approved(found.get("op", {}))
             except Exception as e:
-                return f"⚠️ #{target_id} 执行异常: {e}", pending
+                resolved = await self._resolve_review_memories(pending)
+                return (
+                    f"⚠️ #{target_id} 执行异常: {e}",
+                    pending,
+                    target_id,
+                    len(overflow),
+                    resolved,
+                )
             if not ok:
-                return f"⚠️ #{target_id} 执行失败，条目保留待审可重试", pending
+                resolved = await self._resolve_review_memories(pending)
+                return (
+                    f"⚠️ #{target_id} 执行失败，条目保留待审可重试",
+                    pending,
+                    target_id,
+                    len(overflow),
+                    resolved,
+                )
             found["status"] = "approved"
+            (
+                kept_overflow,
+                resolved,
+                _pruned_queue,
+                pruned_overflow,
+            ) = await self._prune_stale_review_locked(queue, overflow)
             await self.put_kv_data("maintenance_pending_review", queue)
-            return f"✅ #{target_id} 已批准并执行", [
-                q for q in queue if q.get("status") == "pending"
+            if pruned_overflow:
+                await self.put_kv_data(
+                    "maintenance_pending_review_overflow", kept_overflow
+                )
+            remaining = [
+                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
             ]
+            next_id = _next_review_selection(pending, target_id, remaining)
+            return (
+                f"✅ #{target_id} 已批准并执行",
+                remaining,
+                next_id,
+                len(kept_overflow),
+                resolved,
+            )
+
+    @staticmethod
+    def _parse_optional_review_id(data: Any) -> int | None:
+        if not isinstance(data, dict) or data.get("id") is None:
+            return None
+        raw_id = data.get("id")
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            raise ValueError("视图操作缺少有效的待审 id")
+        return raw_id
+
+    @staticmethod
+    def _parse_required_review_id(data: Any) -> int:
+        raw_id = data.get("id") if isinstance(data, dict) else None
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            raise ValueError("视图操作缺少有效的待审 id")
+        return raw_id
 
     async def _handle_review_action(
         self, event: AstrMessageEvent, action: str
     ) -> AsyncGenerator[Any, None]:
-        """处理审核卡片的通过/驳回回调，成功后用最新队列刷新卡片。"""
+        """处理审核卡片与右侧工作台的通过/驳回回调，并按来源视图刷新快照。"""
         if not event.is_admin():
             raise PermissionError("仅管理员可操作待审队列")
         interaction = event.get_ui_interaction()
         if interaction is None:
             return
-        data = interaction.data if isinstance(interaction.data, dict) else None
-        target_id = data.get("id") if isinstance(data, dict) else None
-        if not isinstance(target_id, int) or isinstance(target_id, bool):
-            raise ValueError("卡片操作缺少有效的待审 id")
-        feedback, pending = await self._decide_review_item(action, target_id)
+        target_id = self._parse_required_review_id(interaction.data)
+        (
+            feedback,
+            pending,
+            next_id,
+            overflow_count,
+            resolved,
+        ) = await self._decide_review_item(action, target_id)
         error = feedback if feedback.startswith("⚠️") else ""
         notice = "" if error else feedback
+        if interaction.view.name == REVIEW_DETAIL_VIEW_NAME:
+            if notice and next_id is not None and next_id != target_id:
+                notice = f"{notice}，已切换至下一条 #{next_id}"
+            yield event.view_result(
+                data=await self._build_review_workbench_payload(
+                    pending,
+                    next_id,
+                    overflow_count=overflow_count,
+                    notice=notice,
+                    error=error,
+                    resolved=resolved,
+                )
+            )
+            return
         yield event.view_result(
-            data=_review_card_data(pending, notice=notice, error=error)
+            data=await self._build_review_card_payload(
+                pending,
+                overflow_count=overflow_count,
+                notice=notice,
+                error=error,
+                resolved=resolved,
+            )
         )
 
-    @_ui_action("approve")
+    @filter.ui_action("inspect")
+    async def review_inspect_action(self, event: AstrMessageEvent):
+        """审核卡片回调：在右侧工作台打开完整详情并刷新当前卡片。"""
+        if not event.is_admin():
+            raise PermissionError("仅管理员可查看待审详情")
+        interaction = event.get_ui_interaction()
+        if interaction is None:
+            return
+        target_id = self._parse_optional_review_id(interaction.data)
+        (
+            pending,
+            overflow_count,
+            resolved,
+            pruned_count,
+        ) = await self._load_pending_review()
+        prune_notice = self._format_pruned_notice(pruned_count)
+        if not pending:
+            notice = (
+                f"当前无待审争议项（{prune_notice}）"
+                if prune_notice
+                else "当前无待审争议项"
+            )
+            yield event.view_result(
+                data=await self._build_review_card_payload(
+                    [],
+                    overflow_count=overflow_count,
+                    notice=notice,
+                    resolved=resolved,
+                )
+            )
+            return
+
+        notices: list[str] = []
+        if target_id is not None and not any(q.get("id") == target_id for q in pending):
+            notices.append(
+                f"未找到待审项 #{target_id}（可能已被处理或关联记忆已失效），已切换到当前待审项"
+            )
+            target_id = None
+        if prune_notice:
+            notices.append(prune_notice)
+        notice = "；".join(notices)
+
+        workbench_data = await self._build_review_workbench_payload(
+            pending,
+            target_id,
+            overflow_count=overflow_count,
+            notice=notice,
+            resolved=resolved,
+        )
+        detail_text = format_review_detail_text(workbench_data["selected"])
+        yield event.view_result(
+            name=REVIEW_DETAIL_VIEW_NAME,
+            data=workbench_data,
+            text=detail_text,
+            title="记忆审核详情",
+        )
+        yield event.view_result(
+            data=await self._build_review_card_payload(
+                pending,
+                overflow_count=overflow_count,
+                notice=notice,
+                resolved=resolved,
+            )
+        )
+
+    @filter.ui_action("select")
+    async def review_select_action(self, event: AstrMessageEvent):
+        """右侧工作台回调：在同一标签内切换查看另一条待审操作。"""
+        if not event.is_admin():
+            raise PermissionError("仅管理员可查看待审详情")
+        interaction = event.get_ui_interaction()
+        if interaction is None:
+            return
+        target_id = self._parse_required_review_id(interaction.data)
+        (
+            pending,
+            overflow_count,
+            resolved,
+            pruned_count,
+        ) = await self._load_pending_review()
+        notices: list[str] = []
+        if pending and not any(q.get("id") == target_id for q in pending):
+            notices.append(f"未找到待审项 #{target_id}（可能已被处理或关联记忆已失效）")
+        prune_notice = self._format_pruned_notice(pruned_count)
+        if prune_notice:
+            notices.append(prune_notice)
+        yield event.view_result(
+            data=await self._build_review_workbench_payload(
+                pending,
+                target_id,
+                overflow_count=overflow_count,
+                notice="；".join(notices),
+                resolved=resolved,
+            )
+        )
+
+    @filter.ui_action("refresh")
+    async def review_refresh_action(self, event: AstrMessageEvent):
+        """审核卡片与右侧工作台共用回调：重新拉取最新待审队列。"""
+        if not event.is_admin():
+            raise PermissionError("仅管理员可刷新待审队列")
+        interaction = event.get_ui_interaction()
+        if interaction is None:
+            return
+        (
+            pending,
+            overflow_count,
+            resolved,
+            pruned_count,
+        ) = await self._load_pending_review()
+        notice = self._format_pruned_notice(pruned_count)
+        if interaction.view.name == REVIEW_DETAIL_VIEW_NAME:
+            target_id = self._parse_optional_review_id(interaction.data)
+            yield event.view_result(
+                data=await self._build_review_workbench_payload(
+                    pending,
+                    target_id,
+                    overflow_count=overflow_count,
+                    notice=notice,
+                    resolved=resolved,
+                )
+            )
+            return
+        yield event.view_result(
+            data=await self._build_review_card_payload(
+                pending,
+                overflow_count=overflow_count,
+                notice=notice,
+                resolved=resolved,
+            )
+        )
+
+    @staticmethod
+    def _parse_required_review_uri(data: Any) -> str:
+        raw_uri = data.get("uri") if isinstance(data, dict) else None
+        if not isinstance(raw_uri, str) or not raw_uri.strip():
+            raise ValueError("视图操作缺少有效的记忆 URI")
+        return raw_uri.strip()
+
+    async def _deprecate_review_memory(
+        self, target_id: int, target_uri: str
+    ) -> tuple[
+        str, str, list[dict[str, Any]], int, int | None, dict[str, dict[str, Any]]
+    ]:
+        """在审核详情中废弃某条关联记忆；若该条目仍有其他活跃记忆则留屏继续处理，否则自动清理。"""
+        async with self._review_lock:
+            queue = await self.get_kv_data("maintenance_pending_review", None) or []
+            overflow = (
+                await self.get_kv_data("maintenance_pending_review_overflow", None)
+                or []
+            )
+            if not isinstance(queue, list):
+                queue = []
+            if not isinstance(overflow, list):
+                overflow = []
+            pending_before = [
+                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+            ]
+            found = next((q for q in pending_before if q.get("id") == target_id), None)
+            if found is None:
+                (
+                    kept_overflow,
+                    resolved,
+                    pruned_queue,
+                    pruned_overflow,
+                ) = await self._prune_stale_review_locked(queue, overflow)
+                if pruned_queue:
+                    await self.put_kv_data("maintenance_pending_review", queue)
+                if pruned_overflow:
+                    await self.put_kv_data(
+                        "maintenance_pending_review_overflow", kept_overflow
+                    )
+                remaining = [
+                    q
+                    for q in queue
+                    if isinstance(q, dict) and q.get("status") == "pending"
+                ]
+                fallback_id = remaining[0].get("id") if remaining else None
+                return (
+                    f"未找到待审项 #{target_id}（可能已被处理）",
+                    "",
+                    remaining,
+                    len(kept_overflow),
+                    fallback_id,
+                    resolved,
+                )
+            if target_uri not in collect_op_uris(found.get("op")):
+                raise ValueError("指定记忆不属于当前待审项")
+
+            mgr = self.memory_mgr
+            if not mgr or not mgr.is_kb_connected:
+                return (
+                    "",
+                    "知识库未连接，无法废弃记忆",
+                    pending_before,
+                    len(overflow),
+                    target_id,
+                    {},
+                )
+
+            existing = await mgr.get_memories_by_uris(
+                [target_uri], include_deprecated=True
+            )
+            record = existing.get(target_uri)
+            if not record:
+                (
+                    kept_overflow,
+                    resolved,
+                    pruned_queue,
+                    pruned_overflow,
+                ) = await self._prune_stale_review_locked(queue, overflow)
+                if pruned_queue:
+                    await self.put_kv_data("maintenance_pending_review", queue)
+                if pruned_overflow:
+                    await self.put_kv_data(
+                        "maintenance_pending_review_overflow", kept_overflow
+                    )
+                remaining = [
+                    q
+                    for q in queue
+                    if isinstance(q, dict) and q.get("status") == "pending"
+                ]
+                next_id = _next_review_selection(pending_before, target_id, remaining)
+                return (
+                    f"记忆 {target_uri} 不存在或已被删除，已清理失效待审项",
+                    "",
+                    remaining,
+                    len(kept_overflow),
+                    next_id,
+                    resolved,
+                )
+            if record.get("metadata", {}).get("deprecated", False):
+                current_resolved = await self._fetch_review_memories([found])
+                keep_current = current_resolved is not None and (
+                    review_op_has_active_memory(found.get("op"), current_resolved)
+                )
+                (
+                    kept_overflow,
+                    resolved,
+                    pruned_queue,
+                    pruned_overflow,
+                ) = await self._prune_stale_review_locked(
+                    queue,
+                    overflow,
+                    keep_ids={target_id} if keep_current else None,
+                )
+                if pruned_queue:
+                    await self.put_kv_data("maintenance_pending_review", queue)
+                if pruned_overflow:
+                    await self.put_kv_data(
+                        "maintenance_pending_review_overflow", kept_overflow
+                    )
+                remaining = [
+                    q
+                    for q in queue
+                    if isinstance(q, dict) and q.get("status") == "pending"
+                ]
+                selected_id = (
+                    target_id
+                    if keep_current and any(q.get("id") == target_id for q in remaining)
+                    else _next_review_selection(pending_before, target_id, remaining)
+                )
+                return (
+                    f"记忆 {target_uri} 已处于废弃状态",
+                    "",
+                    remaining,
+                    len(kept_overflow),
+                    selected_id,
+                    resolved,
+                )
+
+            runner = self._scheduler.runner if self._scheduler else None
+            try:
+                if runner is not None:
+                    ok = await runner.execute_approved(
+                        {
+                            "type": "archive",
+                            "uri": target_uri,
+                            "reason": "人工审核废弃",
+                        }
+                    )
+                else:
+                    ok = await mgr.deprecate_memory(target_uri, reason="人工审核废弃")
+            except Exception as e:
+                resolved = await self._resolve_review_memories(pending_before)
+                return (
+                    "",
+                    f"废弃记忆 {target_uri} 异常: {e}",
+                    pending_before,
+                    len(overflow),
+                    target_id,
+                    resolved,
+                )
+            if not ok:
+                resolved = await self._resolve_review_memories(pending_before)
+                return (
+                    "",
+                    f"废弃记忆 {target_uri} 失败，请重试",
+                    pending_before,
+                    len(overflow),
+                    target_id,
+                    resolved,
+                )
+
+            post_resolved = await self._fetch_review_memories([found])
+            keep_current = post_resolved is not None and review_op_has_active_memory(
+                found.get("op"), post_resolved
+            )
+            (
+                kept_overflow,
+                resolved,
+                pruned_queue,
+                pruned_overflow,
+            ) = await self._prune_stale_review_locked(
+                queue,
+                overflow,
+                keep_ids={target_id} if keep_current else None,
+            )
+            if pruned_queue:
+                await self.put_kv_data("maintenance_pending_review", queue)
+            if pruned_overflow:
+                await self.put_kv_data(
+                    "maintenance_pending_review_overflow", kept_overflow
+                )
+            remaining = [
+                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+            ]
+            if keep_current:
+                total_pruned = pruned_queue + pruned_overflow
+                notice = f"已废弃记忆 {target_uri}"
+                if total_pruned:
+                    notice = f"{notice}，已自动清理 {total_pruned} 条关联失效待审项"
+                return (
+                    notice,
+                    "",
+                    remaining,
+                    len(kept_overflow),
+                    target_id,
+                    resolved,
+                )
+
+            next_id = _next_review_selection(pending_before, target_id, remaining)
+            notice = f"已废弃记忆 {target_uri}，当前待审项已自动清理"
+            if next_id is not None:
+                notice = f"{notice}，已切换至下一条 #{next_id}"
+            return (
+                notice,
+                "",
+                remaining,
+                len(kept_overflow),
+                next_id,
+                resolved,
+            )
+
+    @filter.ui_action("deprecate_memory")
+    async def review_deprecate_memory_action(self, event: AstrMessageEvent):
+        """右侧工作台回调：废弃当前待审项引用的某条活跃记忆。"""
+        if not event.is_admin():
+            raise PermissionError("仅管理员可废弃记忆")
+        interaction = event.get_ui_interaction()
+        if interaction is None:
+            return
+        target_id = self._parse_required_review_id(interaction.data)
+        target_uri = self._parse_required_review_uri(interaction.data)
+        (
+            notice,
+            error,
+            pending,
+            overflow_count,
+            selected_id,
+            resolved,
+        ) = await self._deprecate_review_memory(target_id, target_uri)
+        yield event.view_result(
+            data=await self._build_review_workbench_payload(
+                pending,
+                selected_id,
+                overflow_count=overflow_count,
+                notice=notice,
+                error=error,
+                resolved=resolved,
+            )
+        )
+
+    @filter.ui_action("approve")
     async def review_approve_action(self, event: AstrMessageEvent):
-        """审核卡片回调：通过一条待审操作。"""
+        """审核卡片与工作台回调：通过一条待审操作。"""
         async for result in self._handle_review_action(event, "approve"):
             yield result
 
-    @_ui_action("reject")
+    @filter.ui_action("reject")
     async def review_reject_action(self, event: AstrMessageEvent):
-        """审核卡片回调：驳回一条待审操作。"""
+        """审核卡片与工作台回调：驳回一条待审操作。"""
         async for result in self._handle_review_action(event, "reject"):
             yield result
 
@@ -3557,13 +4232,6 @@ class MemoryPlugin(Star):
 
     async def _run_maintenance_test(self, stage: str) -> str:
         """运行后台阶段 dry-run，并只返回计数摘要。"""
-        if not maintenance_supported():
-            # 后台整理管线整体要求 4.30+，不通过临时调度器绕过版本门控
-            return (
-                f"[后台整理测试: {stage}]\n"
-                f"  结果: 失败（{unsupported_maintenance_reason()}）\n"
-                "  模式: dry-run，无持久化写入"
-            )
         scheduler = self._scheduler
         if scheduler is None:
             scheduler = MaintenanceScheduler(

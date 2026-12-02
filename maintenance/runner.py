@@ -41,6 +41,7 @@ try:  # 正常插件加载（包内相对导入）
         normalize_memory_scope,
         validate_owner_ids,
     )
+    from ..review_views import collect_review_uris, review_op_stale_reason
 except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
     from extraction_utils import normalize_extracted_scope
     from memory_protocol import (
@@ -49,6 +50,7 @@ except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.p
         normalize_memory_scope,
         validate_owner_ids,
     )
+    from review_views import collect_review_uris, review_op_stale_reason
 
 
 @dataclass
@@ -1148,12 +1150,35 @@ class MaintenanceRunner:
         raw = _json.dumps(op, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
+    async def _resolve_pending_uris(
+        self, ops: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]] | None:
+        """批量检查待审操作引用的记忆存在性与状态；KB 不可用或重建中返回 None。"""
+        mgr = self._memory_mgr
+        if (
+            not mgr
+            or not getattr(mgr, "is_kb_connected", False)
+            or getattr(mgr, "is_rebuilding", False)
+        ):
+            return None
+        uris = collect_review_uris([{"op": op} for op in ops])
+        if not uris:
+            return {}
+        try:
+            return await mgr.get_memories_by_uris(uris, include_deprecated=True)
+        except Exception as e:
+            logger.debug(
+                "[简单长期记忆] 待审队列校验关联记忆失败，跳过失效清理: error_type=%s",
+                type(e).__name__,
+            )
+            return None
+
     async def _flush_pending_review(
         self,
         items: list[tuple[dict[str, Any], dict[str, Any]]],
         session_id: str,
     ) -> set[str]:
-        """批量写入待审队列，并保存容量溢出的非提取操作。"""
+        """批量写入待审队列，自动清理关联记忆已失效条目，并保存容量溢出的非提取操作。"""
         if not self._kv_put or not self._kv_get:
             return set()
         try:
@@ -1200,6 +1225,41 @@ class MaintenanceRunner:
                     for it in queue
                     if isinstance(it, dict) and it.get("status") == "pending"
                 ]
+
+            candidate_ops = (
+                [it["op"] for it in queue if isinstance(it.get("op"), dict)]
+                + [entry["op"] for entry in overflow]
+                + [op for op, _ in items if isinstance(op, dict)]
+            )
+            resolved = await self._resolve_pending_uris(candidate_ops)
+            stale_pruned = 0
+            stale_incoming_sigs: set[str] = set()
+            if resolved is not None:
+                live_queue: list[dict[str, Any]] = []
+                for it in queue:
+                    if review_op_stale_reason(it.get("op"), resolved):
+                        stale_pruned += 1
+                        pruned += 1
+                        continue
+                    live_queue.append(it)
+                queue = live_queue
+
+                live_overflow: list[dict[str, Any]] = []
+                for entry in overflow:
+                    if review_op_stale_reason(entry.get("op"), resolved):
+                        stale_pruned += 1
+                        continue
+                    live_overflow.append(entry)
+                overflow = live_overflow
+
+                live_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for op, verdict in items:
+                    if review_op_stale_reason(op, resolved):
+                        stale_pruned += 1
+                        stale_incoming_sigs.add(self._op_signature(op))
+                        continue
+                    live_items.append((op, verdict))
+                items = live_items
 
             existing_sigs = {
                 it.get("op_signature") or self._op_signature(it.get("op", {}))
@@ -1286,21 +1346,23 @@ class MaintenanceRunner:
             if overflow_changed:
                 await self._kv_put("maintenance_pending_review_overflow", overflow_kept)
 
-            if items or overflow or pruned:
+            if items or raw_overflow or pruned or stale_pruned:
                 logger.info(
                     "[简单长期记忆] 待审入队: 新增 %s, 溢出转存 %s, "
-                    "队列满保留 %s, 提取日志保留 %s, 去重跳过 %s, 清理终态 %s, 当前待审 %s",
+                    "队列满保留 %s, 提取日志保留 %s, 去重跳过 %s, "
+                    "清理终态/失效 %s（其中失效 %s）, 当前待审 %s",
                     added,
                     drained,
                     len(overflow_kept),
                     journal_deferred,
                     deduped,
                     pruned,
+                    stale_pruned,
                     len(queue),
                 )
             if added and self._config.get("review_notify_enabled", True):
                 await self._send_review_notification(len(queue))
-            return existing_sigs
+            return existing_sigs | stale_incoming_sigs
         except Exception as e:
             logger.warning(f"[简单长期记忆] 写入待审队列失败: {e}")
             return set()
@@ -1525,6 +1587,15 @@ class MaintenanceRunner:
         confidence = op.get("confidence", 1.0)
 
         if not source or not target:
+            return False
+
+        resolved = await self._resolve_pending_uris([op])
+        if resolved is not None and review_op_stale_reason(op, resolved):
+            logger.warning(
+                "[简单长期记忆] new_link 关联记忆已不存在或已废弃，跳过写入: %s -> %s",
+                source,
+                target,
+            )
             return False
 
         # 写入关联表
