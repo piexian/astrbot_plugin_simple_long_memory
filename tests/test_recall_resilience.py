@@ -21,10 +21,13 @@ from real_stack import (
     real_message_event,
 )
 
+from dense_recall import retrieve_with_vector
 from recall_utils import is_query_length_error, query_max_chars, recall_timeout
 
 RECENT_CREATED_AT = "2026-11-27T00:00:00+00:00"
 OWNER_USER_ID = "qq_u1"
+GROUP_UMO = "qq:GroupMessage:g1"
+OTHER_GROUP_UMO = "qq:GroupMessage:g2"
 
 
 def _own_meta(uri: str, **extra) -> dict:
@@ -43,6 +46,32 @@ def _private_event(**kwargs):
         sender_id=kwargs.pop("sender_id", "u1"),
         sender_name=kwargs.pop("sender_name", "小明"),
         **kwargs,
+    )
+
+
+def _group_event(**kwargs):
+    umo = kwargs.pop("umo", GROUP_UMO)
+    return real_message_event(
+        umo=umo,
+        sender_id=kwargs.pop("sender_id", "u1"),
+        sender_name=kwargs.pop("sender_name", "小明"),
+        group_id=umo.split(":", 2)[2],
+        **kwargs,
+    )
+
+
+def _group_meta(uri: str, umo: str = GROUP_UMO, **extra) -> dict:
+    """按运行期写入形状构造群聊记忆元数据。"""
+    parsed = plugin_main.UMOInfo.parse(umo)
+    return make_memory_meta(
+        uri,
+        scope=extra.pop("scope", "group"),
+        owner=OWNER_USER_ID,
+        umo=umo,
+        platform_id=parsed.platform_id,
+        owner_session_id=f"{parsed.platform_id}_{parsed.session_id}",
+        created_at=RECENT_CREATED_AT,
+        **extra,
     )
 
 
@@ -267,8 +296,7 @@ class RecallResilienceTests(RealStackTestCase):
         lengths = [
             len(str(entry["input"])) for entry in self._embedding_requests()[before:]
         ]
-        self.assertEqual(lengths.count(200), 1)
-        self.assertEqual(lengths.count(400), 3)
+        self.assertEqual(lengths, [400, 200])
 
     async def test_server_error_keeps_disclosure_hit_without_network_retry(self):
         await self._seed(disclosure="咖啡 饮品")
@@ -287,11 +315,166 @@ class RecallResilienceTests(RealStackTestCase):
 
         memories = await self.mgr.recall_memories(_private_event(), "咖啡", top_k=3)
 
-        self.assertEqual(len(self._embedding_requests()) - before, 3)
+        self.assertEqual(len(self._embedding_requests()) - before, 1)
         self.assertEqual(
             sorted(memory["metadata"]["uri"] for memory in memories),
             ["facts://coffee", "facts://global-hit"],
         )
+
+
+class SharedVectorDenseTests(RealStackTestCase):
+    async def test_vector_adapter_matches_core_retrieve_result_order(self):
+        await self.start_stack(
+            with_decision=False,
+            config={"recall_sparse_fusion": False, "use_reranker": False},
+        )
+        # 先写入不匹配过滤器的记录，使它们在 FAISS 原始排名中靠前；core 先取 20 条再过滤
+        for index in range(4):
+            await self.mgr.vec_db.insert(
+                f"foreign-{index}",
+                make_memory_meta(
+                    f"facts://foreign-{index}",
+                    owner="qq_u2",
+                    umo="qq:private:u2",
+                    created_at=RECENT_CREATED_AT,
+                ),
+                f"doc-foreign-{index}",
+            )
+        for index in range(4):
+            await self.mgr.vec_db.insert(
+                f"own-{index}", _own_meta(f"facts://own-{index}"), f"doc-own-{index}"
+            )
+        filters = {
+            "memory_scope": "personal",
+            "owner_user_id": OWNER_USER_ID,
+            "is_memory_record": True,
+            "deprecated": False,
+        }
+        vector = await self.mgr.vec_db.embedding_provider.get_embedding("咖啡")
+
+        expected = await self.mgr.vec_db.retrieve(
+            "咖啡", k=3, rerank=False, metadata_filters=filters
+        )
+        actual = await retrieve_with_vector(self.mgr.vec_db, vector, 3, filters)
+
+        self.assertEqual(
+            [(item.similarity, item.data["id"]) for item in actual],
+            [(item.similarity, item.data["id"]) for item in expected],
+        )
+        self.assertEqual(len(actual), 3)
+        owners = {json.loads(item.data["metadata"])["owner_user_id"] for item in actual}
+        self.assertEqual(owners, {OWNER_USER_ID})
+
+
+class ScopeFanOutTests(RealStackTestCase):
+    async def asyncSetUp(self):
+        await self.start_stack(
+            with_decision=False,
+            config={
+                "global_memory": True,
+                "share_group_across_groups": True,
+                "recall_sparse_fusion": False,
+                "use_reranker": False,
+                "max_memories_per_inject": 10,
+            },
+            memories=[
+                (
+                    "doc-global",
+                    "群组约定：周五复盘",
+                    make_memory_meta(
+                        "facts://global",
+                        scope="global",
+                        created_at=RECENT_CREATED_AT,
+                    ),
+                ),
+                (
+                    "doc-personal",
+                    "我常喝手冲咖啡",
+                    _group_meta("facts://personal", umo=GROUP_UMO, scope="personal"),
+                ),
+                (
+                    "doc-group-own",
+                    "本群偏好：周五晚开会",
+                    _group_meta("facts://group-own", domain="preferences"),
+                ),
+                (
+                    "doc-conversation",
+                    "本次会话提到咖啡",
+                    _group_meta("facts://conversation", scope="conversation"),
+                ),
+                (
+                    "doc-cross-fact",
+                    "跨群事实：咖啡机在二楼",
+                    _group_meta(
+                        "facts://cross-fact", umo=OTHER_GROUP_UMO, domain="fact"
+                    ),
+                ),
+                (
+                    "doc-cross-facts",
+                    "跨群事实：周五有咖啡",
+                    _group_meta(
+                        "facts://cross-facts", umo=OTHER_GROUP_UMO, domain="facts"
+                    ),
+                ),
+                (
+                    "doc-cross-preference",
+                    "跨群偏好：周六团建",
+                    _group_meta(
+                        "facts://cross-preference",
+                        umo=OTHER_GROUP_UMO,
+                        domain="preferences",
+                    ),
+                ),
+                (
+                    "doc-foreign",
+                    "别人的私密咖啡记忆",
+                    make_memory_meta(
+                        "facts://foreign",
+                        owner="qq_u2",
+                        umo=GROUP_UMO,
+                        created_at=RECENT_CREATED_AT,
+                    ),
+                ),
+            ],
+        )
+
+    def _embedding_requests(self):
+        return [
+            entry for entry in self.server.request_log if entry["kind"] == "embeddings"
+        ]
+
+    async def test_six_scope_channels_share_one_embedding_and_keep_isolation(self):
+        before = len(self._embedding_requests())
+
+        memories = await self.mgr.recall_memories(_group_event(), "咖啡", top_k=10)
+
+        requests = self._embedding_requests()[before:]
+        self.assertEqual(len(requests), 1)
+        self.assertIn("咖啡", str(requests[0]["input"]))
+        self.assertEqual(
+            sorted(memory["metadata"]["uri"] for memory in memories),
+            [
+                "facts://conversation",
+                "facts://cross-fact",
+                "facts://cross-facts",
+                "facts://global",
+                "facts://group-own",
+                "facts://personal",
+            ],
+        )
+
+    async def test_length_retry_is_not_multiplied_by_scope_filters(self):
+        before = len(self._embedding_requests())
+        self.server.queue_embedding_error(400, "maximum context length exceeded")
+        query = "咖啡" * 200
+
+        memories = await self.mgr.recall_memories(_group_event(), query, top_k=10)
+
+        lengths = [
+            len(str(entry["input"])) for entry in self._embedding_requests()[before:]
+        ]
+        self.assertEqual(lengths, [400, 200])
+        self.assertIn("facts://personal", {m["metadata"]["uri"] for m in memories})
 
 
 if __name__ == "__main__":

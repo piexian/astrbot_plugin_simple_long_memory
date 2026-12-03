@@ -437,14 +437,20 @@ class RunnerExtractionTests(_ExtractionCase):
         runner = self.runner()
         await self._prepare_journal(runner, _create_op(_block()), [row_id])
 
-        # 真实存储故障：行状态提交失败时日志保留，避免下周期重复提取
+        # 真实存储关闭且管理器不再持有当前实例：就绪检查得到 manager_missing，无法自愈
         storage = self.mgr.vec_db.document_storage
+        helper = self.mgr._kb_helper
+        kb_id = helper.kb.kb_id
+        kb_insts = self.context.kb_manager.kb_insts
         await storage.close()
+        kb_insts.pop(kb_id)
         await self._settle_warning(runner, "提取日志保留")
         self.assertTrue((await self.journal())["operations"])
 
-        # 存储恢复后重试成功，日志才清理，行落 processed
+        # 实例归位且存储重建后行仍为 pending，证明故障期没有误提交；重试成功才清理日志
+        kb_insts[kb_id] = helper
         await storage.initialize()
+        self.assertEqual((await self.counts()).get("pending"), 1)
         await runner._settle_inbox_blocks()
         self.assertFalse(await self.journal())
         self.assertEqual((await self.counts()).get("processed"), 1)

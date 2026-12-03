@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Any
 from astrbot.api import logger
 
 from .contact_index import ContactIndex, ContactObservation
+from .dense_recall import retrieve_with_vector
+from .kb_readiness import KBNotReadyError, KBReadiness
 from .maintenance.inbox import INBOX_RETENTION_DAYS, MaintenanceInbox
 from .maintenance.links import MemoryLinkManager
 from .memory_protocol import (
@@ -262,6 +264,7 @@ class MemoryManager:
         self.config = config
         self._kb_helper: KBHelper | None = None
         self._kb_name: str = ""
+        self._kb_health: KBReadiness | None = None
         self._rebuilding = False  # 重建/迁移锁
         self._pending_writes: list[dict[str, Any]] = []  # 重建期间暂存的写入
         # KV 持久化回调（由 Star 插件注入）
@@ -436,6 +439,15 @@ class MemoryManager:
                 "candidates": 0,
                 "dry_run": dry_run,
             }
+        try:
+            await self.ensure_kb_ready()
+        except KBNotReadyError:
+            return {
+                "purged": 0,
+                "links_cleaned": 0,
+                "candidates": 0,
+                "dry_run": dry_run,
+            }
         from .maintenance.purge import purge_deprecated_memories
 
         result = await purge_deprecated_memories(
@@ -484,13 +496,22 @@ class MemoryManager:
             raise ValueError(f"知识库 '{self._kb_name}' 不存在，请先在知识库管理中创建")
 
         self._kb_helper = kb
+        self._kb_health = KBReadiness(self.kb_mgr, kb, self._kb_name)
+        try:
+            await self._kb_health.ensure()
+        except KBNotReadyError:
+            logger.warning(
+                "[简单长期记忆] 知识库尚未就绪: kb=%s, state=unusable",
+                self._kb_name,
+            )
+        self._kb_helper = self._kb_health.helper
         logger.info(f"[简单长期记忆] 已连接知识库: {self._kb_name}")
         await self._migrate_patch_chunk_index()
         await self._migrate_patch_deprecated_at()
 
-        # 通过闭包动态读取当前 vec_db，避免 AstrBot 4.30 重载 provider 重建 FaissVecDB 后持有已关闭连接
-        def _current_vec_db():
-            return self.vec_db
+        # 通过闭包动态读取当前 vec_db，核心替换 helper 或关闭连接后自动恢复
+        async def _current_vec_db():
+            return await self.ensure_kb_ready()
 
         self._link_manager = MemoryLinkManager(_current_vec_db)
         await self._link_manager.ensure_table()
@@ -578,10 +599,20 @@ class MemoryManager:
 
     @property
     def vec_db(self):
-        """获取向量数据库实例"""
-        if not self._kb_helper:
+        """获取向量数据库实例；连接失效时抛出 KBNotReadyError。"""
+        if not self._kb_helper or not self._kb_health:
             raise RuntimeError("记忆管理器未初始化")
-        return self._kb_helper.vec_db
+        vec_db = self._kb_health.current_vec_db()
+        self._kb_helper = self._kb_health.helper
+        return vec_db
+
+    async def ensure_kb_ready(self) -> Any:
+        """返回可用 vec_db；核心替换 helper 或连接失效时自动恢复。"""
+        if not self._kb_helper or not self._kb_health:
+            raise KBNotReadyError("记忆管理器未初始化")
+        vec_db = await self._kb_health.ensure()
+        self._kb_helper = self._kb_health.helper
+        return vec_db
 
     async def _exec_metadata_update(
         self,
@@ -596,6 +627,7 @@ class MemoryManager:
         """
         if not self._kb_helper:
             return 0
+        await self.ensure_kb_ready()
         try:
             doc_storage = self.vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
@@ -648,6 +680,7 @@ class MemoryManager:
         """
         if ttl_days <= 0 or not self._kb_helper:
             return 0
+        await self.ensure_kb_ready()
         kb_id = self._kb_helper.kb.kb_id
         cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=ttl_days)).isoformat()
         set_clause = TTL_EXPIRE_SET_CLAUSE
@@ -672,6 +705,7 @@ class MemoryManager:
         """
         if not self._kb_helper or limit <= 0:
             return []
+        await self.ensure_kb_ready()
         owner_user_id = self._current_owner_user_id(event)
         memory_scope = MemoryScope.PERSONAL
         kb_id = self._kb_helper.kb.kb_id
@@ -723,6 +757,7 @@ class MemoryManager:
         uris = [u for u in uris if u]
         if not uris:
             return 0
+        await self.ensure_kb_ready()
         now_iso = datetime.now(timezone.utc).isoformat()
         set_clause = (
             "json_set(metadata, '$.deprecated', 1, '$.compressed', 1, "
@@ -1003,11 +1038,14 @@ class MemoryManager:
         *,
         limit: int = 200,
         trace_id: str = "",
+        vec_db: Any | None = None,
     ) -> list[dict[str, Any]]:
         """先按数组成员限定候选，避免其他人的记忆挤占共享检索窗口。"""
         parsed = UMOInfo.parse(event.unified_msg_origin)
         if not parsed.is_valid or not event.get_sender_id():
             return []
+        if vec_db is None:
+            vec_db = await self.ensure_kb_ready()
         filters = {
             "memory_scope": MemoryScope.PERSONAL,
             "visibility": MemoryVisibility.GROUP,
@@ -1024,7 +1062,7 @@ class MemoryManager:
         try:
             from sqlalchemy import text as sa_text
 
-            async with self.vec_db.document_storage.get_session() as session:
+            async with vec_db.document_storage.get_session() as session:
                 rows = (
                     await session.execute(
                         sa_text(
@@ -1066,9 +1104,14 @@ class MemoryManager:
         top_k: int,
         domain: str | None,
         trace_id: str = "",
+        vec_db: Any | None = None,
     ) -> list[dict[str, Any]]:
         docs = await self._shared_personal_documents(
-            event, domain, limit=self._memory_list_scan_limit(1, 200), trace_id=trace_id
+            event,
+            domain,
+            limit=self._memory_list_scan_limit(1, 200),
+            trace_id=trace_id,
+            vec_db=vec_db,
         )
         tokens = self._tokenize_query(query) or query.lower().split()
         for doc in docs:
@@ -1278,6 +1321,9 @@ class MemoryManager:
         if uri is None:
             uri = str(MemoryURI.generate(domain))
 
+        if not self._rebuilding:
+            await self.ensure_kb_ready()
+
         extraction_id = (extra_metadata or {}).get("extraction_id")
         if extraction_id:
             for item in self._pending_writes:
@@ -1483,6 +1529,7 @@ class MemoryManager:
         """
         old_domain = old_metadata.get("domain", "facts")
         old_uri = old_metadata.get("uri", "")
+        await self.ensure_kb_ready()
         new_uri = str(MemoryURI.generate(old_domain))
         new_doc_id = str(uuid.uuid4())
         existing_replacement = []
@@ -1653,11 +1700,13 @@ class MemoryManager:
         )
         return new_uri
 
-    async def has_any_active_memory(self) -> bool:
+    async def has_any_active_memory(self, vec_db: Any | None = None) -> bool:
         """知识库中是否仍有活跃（未废弃）记忆。"""
-        if not self._kb_helper:
-            return False
-        docs = await self.vec_db.document_storage.get_documents(
+        if vec_db is None:
+            if not self._kb_helper:
+                return False
+            vec_db = await self.ensure_kb_ready()
+        docs = await vec_db.document_storage.get_documents(
             metadata_filters={"is_memory_record": True, "deprecated": False},
             limit=1,
         )
@@ -1680,7 +1729,7 @@ class MemoryManager:
         if vec_db is None:
             if not self._kb_helper:
                 return None
-            vec_db = self.vec_db
+            vec_db = await self.ensure_kb_ready()
 
         required_owners = {
             str(owner).strip() for owner in (owner_user_ids or []) if str(owner).strip()
@@ -1779,6 +1828,63 @@ class MemoryManager:
             )
             return []
 
+    async def _embed_recall_query(
+        self,
+        query: str,
+        deadline: float,
+        trace_id: str,
+        retry_budget: list[int],
+        vec_db: Any,
+    ) -> Any | None:
+        """整轮召回只请求一次 Embedding；失败或超时返回 None，交给本地通道兜底。"""
+        try:
+            provider = vec_db.embedding_provider
+        except Exception as e:
+            logger.warning(
+                "[简单长期记忆] Embedding 不可用: trace_id=%s, error_type=%s",
+                trace_id,
+                type(e).__name__,
+            )
+            return None
+        dense_query = query
+        for attempt in range(2):
+            try:
+                vector = await asyncio.wait_for(
+                    provider.get_embedding(dense_query),
+                    timeout=max(0.001, (deadline - time.monotonic()) * 0.65),
+                )
+            except Exception as e:
+                if (
+                    attempt == 0
+                    and retry_budget[0]
+                    and len(dense_query) > 128
+                    and is_query_length_error(e)
+                ):
+                    retry_budget[0] -= 1
+                    dense_query = bound_query(
+                        dense_query, max(128, len(dense_query) // 2)
+                    )
+                    logger.debug(
+                        "[简单长期记忆] 长度超限缩短重试: trace_id=%s, chars=%s",
+                        trace_id,
+                        len(dense_query),
+                    )
+                    continue
+                logger.warning(
+                    "[简单长期记忆] Embedding 降级至本地检索: trace_id=%s, "
+                    "error_type=%s",
+                    trace_id,
+                    type(e).__name__,
+                )
+                return None
+            logger.debug(
+                "[简单长期记忆] 整轮 Embedding 完成: trace_id=%s, chars=%s",
+                trace_id,
+                len(dense_query),
+            )
+            return vector
+        return None
+
     async def recall_memories(
         self,
         event: AstrMessageEvent,
@@ -1833,8 +1939,12 @@ class MemoryManager:
             bump,
         )
         # 池空短路：无活跃记忆时跳过全部检索通道，避免空库白烧 embedding
-        if self._kb_helper and not await self._run_recall_channel(
-            self.has_any_active_memory(), deadline, trace_id
+        try:
+            vec_db = await self.ensure_kb_ready()
+        except KBNotReadyError:
+            vec_db = None
+        if vec_db is not None and not await self._run_recall_channel(
+            self.has_any_active_memory(vec_db), deadline, trace_id
         ):
             logger.debug(
                 "[简单长期记忆] 召回短路: 无活跃记忆, trace_id=%s, source=%s",
@@ -1853,15 +1963,19 @@ class MemoryManager:
                 filters["domain"] = domain
             if memory_scope:
                 filters["memory_scope"] = memory_scope
+            query_vector = await self._embed_recall_query(
+                query, deadline, trace_id, retry_budget, vec_db
+            )
             raw = await self._run_recall_channel(
                 self._retrieve_with_filter(
                     query,
                     fetch_k,
                     filters,
+                    query_vector,
                     trace_id=trace_id,
                     final_top_k=top_k,
                     deadline=deadline,
-                    retry_budget=retry_budget,
+                    vec_db=vec_db,
                 ),
                 deadline,
                 trace_id,
@@ -1893,23 +2007,31 @@ class MemoryManager:
                 [_debug_filter_summary(filters) for filters in filters_list],
             )
 
+            # 整轮共用一个查询向量：每个作用域过滤器只做 FAISS 检索，不再各自 Embedding
+            query_vector = None
+            if filters_list:
+                query_vector = await self._embed_recall_query(
+                    query, deadline, trace_id, retry_budget, vec_db
+                )
+
             tasks = [
                 self._retrieve_with_filter(
                     query,
                     fetch_k,
                     filters,
+                    query_vector,
                     trace_id=trace_id,
                     final_top_k=top_k,
                     event=event,
                     deadline=deadline,
-                    retry_budget=retry_budget,
+                    vec_db=vec_db,
                 )
                 for filters in filters_list
             ]
             if memory_scope in (None, MemoryScope.PERSONAL):
                 tasks.append(
                     self._retrieve_shared_personal(
-                        event, query, fetch_k, domain, trace_id
+                        event, query, fetch_k, domain, trace_id, vec_db=vec_db
                     )
                 )
             results_list = await asyncio.gather(
@@ -2102,11 +2224,12 @@ class MemoryManager:
         避免语义搜索的不确定性。
         """
         try:
-            if not self.vec_db or not hasattr(self.vec_db, "document_storage"):
+            vec_db = await self.ensure_kb_ready()
+            if not hasattr(vec_db, "document_storage"):
                 logger.warning("[简单长期记忆] document_storage 不可用")
                 return None
 
-            doc_storage = self.vec_db.document_storage
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -2243,13 +2366,16 @@ class MemoryManager:
         query: str,
         top_k: int,
         filters: dict[str, Any],
+        query_vector: Any,
         trace_id: str = "",
         final_top_k: int | None = None,
         event: AstrMessageEvent | None = None,
         deadline: float | None = None,
-        retry_budget: list[int] | None = None,
+        vec_db: Any | None = None,
     ) -> list[dict[str, Any]]:
+        """单路检索：共享查询向量做稠密检索，再融合稀疏与 Disclosure 通道。"""
         started_at = time.monotonic()
+        vec_db = vec_db if vec_db is not None else self.vec_db
         logger.debug(
             "[简单长期记忆] 检索通道开始: trace_id=%s, top_k=%s, filter=%s",
             trace_id or "-",
@@ -2257,46 +2383,21 @@ class MemoryManager:
             _debug_filter_summary(filters),
         )
         use_rerank = self.config.get("use_reranker", True)
-        # 稠密检索（本阶段不 rerank，融合后再统一 rerank）
+        # 稠密检索复用整轮共享向量（本阶段不 rerank，融合后再统一 rerank）
         deadline = deadline or time.monotonic() + recall_timeout(self.config)
-        retry_budget = [1] if retry_budget is None else retry_budget
-        dense_query = query
         dense_results = []
-        for attempt in range(2):
+        if query_vector is not None:
             try:
                 dense_results = await asyncio.wait_for(
-                    self.vec_db.retrieve(
-                        query=dense_query,
-                        k=top_k,
-                        rerank=False,
-                        metadata_filters=filters,
-                    ),
+                    retrieve_with_vector(vec_db, query_vector, top_k, filters),
                     timeout=max(0.001, (deadline - time.monotonic()) * 0.65),
                 )
-                break
             except Exception as e:
-                if (
-                    attempt == 0
-                    and retry_budget[0]
-                    and len(dense_query) > 128
-                    and is_query_length_error(e)
-                ):
-                    retry_budget[0] -= 1
-                    dense_query = bound_query(
-                        dense_query, max(128, len(dense_query) // 2)
-                    )
-                    logger.debug(
-                        "[简单长期记忆] 长度超限缩短重试: trace_id=%s, chars=%s",
-                        trace_id,
-                        len(dense_query),
-                    )
-                    continue
                 logger.warning(
                     "[简单长期记忆] dense 降级至本地检索: trace_id=%s, error_type=%s",
                     trace_id,
                     type(e).__name__,
                 )
-                break
         dense_memories: list[dict[str, Any]] = []
         for result in dense_results:
             data = result.data
@@ -2312,12 +2413,12 @@ class MemoryManager:
         sparse_memories: list[dict[str, Any]] = []
         if self.config.get("recall_sparse_fusion", True):
             sparse_memories = await self._sparse_retrieve(
-                query, top_k, filters, trace_id=trace_id
+                query, top_k, filters, trace_id=trace_id, vec_db=vec_db
             )
 
         # Disclosure 精确匹配通道
         disclosure_memories = await self._disclosure_retrieve(
-            query, top_k, filters, trace_id=trace_id
+            query, top_k, filters, trace_id=trace_id, vec_db=vec_db
         )
 
         # RRF 多通道融合（空列表自动跳过）
@@ -2394,8 +2495,10 @@ class MemoryManager:
         top_k: int,
         filters: dict[str, Any],
         trace_id: str = "",
+        vec_db: Any | None = None,
     ) -> list[dict[str, Any]]:
         """FTS5 稀疏检索（P0.3）。不可用或失败时返回空列表，调用方回退纯稠密。"""
+        vec_db = vec_db if vec_db is not None else self.vec_db
         tokens = self._tokenize_query(query)
         if not tokens:
             logger.debug(
@@ -2404,7 +2507,7 @@ class MemoryManager:
             )
             return []
         try:
-            docs = await self.vec_db.document_storage.search_sparse(
+            docs = await vec_db.document_storage.search_sparse(
                 query_tokens=tokens, limit=max(top_k * 3, 20)
             )
         except Exception as e:
@@ -2504,14 +2607,17 @@ class MemoryManager:
         top_k: int,
         filters: dict[str, Any],
         trace_id: str = "",
+        vec_db: Any | None = None,
     ) -> list[dict[str, Any]]:
         """Disclosure 精确匹配检索通道。
 
         查找 disclosure 字段与查询关键词有交集的记忆，
         确保“当用户问 X 时”类型的触发条件不会被向量相似度漏掉。
         """
-        if not self._kb_helper:
-            return []
+        if vec_db is None:
+            if not self._kb_helper:
+                return []
+            vec_db = self.vec_db
 
         # 分词：优先用 AstrBot 分词器，不可用时 fallback 到空格分词
         query_tokens = self._tokenize_query(query)
@@ -2540,7 +2646,7 @@ class MemoryManager:
         offset = 0
 
         try:
-            doc_storage = self.vec_db.document_storage
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -2696,6 +2802,7 @@ class MemoryManager:
         self, uri: str, memory_scope: str, owner_id: str
     ) -> dict[str, Any]:
         """返回管理员精确删除目标的预览及当前记录指纹。"""
+        await self.ensure_kb_ready()
         filters: dict[str, Any] = {
             "uri": uri,
             "memory_scope": memory_scope,
@@ -2819,6 +2926,7 @@ class MemoryManager:
         uris: list[str] = []
         deleted = 0
         collection_ok = False
+        await self.ensure_kb_ready()
         logger.debug(
             "[简单长期记忆] 删除开始: uri=%s, filters=%s",
             uri,
@@ -2950,6 +3058,7 @@ class MemoryManager:
         all_users: bool = False,
     ) -> int:
         """统计 clear_memories 将影响的记录数。"""
+        await self.ensure_kb_ready()
         filters = self._build_query_filter(
             event,
             all_users=all_users,
@@ -2962,6 +3071,7 @@ class MemoryManager:
         self, filters: dict[str, Any], *, scope_label: str
     ) -> int:
         """底层清空逻辑：查询 doc_ids → 删除 → 反注册 → 同步统计"""
+        await self.ensure_kb_ready()
         doc_ids: list[str] = []
         uris: list[str] = []
         count = 0
@@ -3009,6 +3119,7 @@ class MemoryManager:
             (记忆列表, 总数, 总数是否被扫描上限截断)
         """
         truncated = False
+        vec_db = await self.ensure_kb_ready()
         if all_users:
             filters: dict[str, Any] = {
                 "is_memory_record": True,
@@ -3016,9 +3127,9 @@ class MemoryManager:
             }
             if domain:
                 filters["domain"] = domain
-            total = await self.vec_db.count_documents(metadata_filter=filters)
+            total = await vec_db.count_documents(metadata_filter=filters)
             offset = (page - 1) * page_size
-            docs = await self.vec_db.document_storage.get_documents(
+            docs = await vec_db.document_storage.get_documents(
                 metadata_filters=filters,
                 offset=offset,
                 limit=page_size,
@@ -3050,6 +3161,7 @@ class MemoryManager:
         page_size: int = 10,
     ) -> tuple[list[dict[str, Any]], int, bool]:
         scan_limit = self._memory_list_scan_limit(page, page_size)
+        await self.ensure_kb_ready()
         source_filters = self._build_recall_filters(
             event, self.config.get("global_memory", True), domain=domain
         )
@@ -3105,6 +3217,7 @@ class MemoryManager:
         all_users: bool = False,
     ) -> dict[str, Any] | None:
         """通过 URI 查询当前用户或管理员可见的活跃记忆。"""
+        await self.ensure_kb_ready()
         if all_users:
             filters: dict[str, Any] = {
                 "uri": uri,
@@ -3138,6 +3251,7 @@ class MemoryManager:
         """按 URI 批量读取记忆记录（供审核详情与关联预览展示完整内容）。"""
         if not self._kb_helper:
             return {}
+        await self.ensure_kb_ready()
         ordered_uris: list[str] = []
         seen: set[str] = set()
         for raw_uri in uris:
@@ -3277,6 +3391,7 @@ class MemoryManager:
             统计信息字典
         """
         query_event = None if all_users else event
+        await self.ensure_kb_ready()
         filters = self._build_query_filter(query_event, all_users=all_users)
 
         # 总数
@@ -3406,6 +3521,7 @@ class MemoryManager:
         if owner_filter:
             filters.update(owner_filter)
 
+        await self.ensure_kb_ready()
         stats: dict[str, Any] = {
             "offset": offset,
             "limit": limit,
@@ -3495,6 +3611,7 @@ class MemoryManager:
         Returns:
             是否成功
         """
+        await self.ensure_kb_ready()
         try:
             old_docs = await self.vec_db.document_storage.get_documents(
                 metadata_filters={"uri": uri, "is_memory_record": True},
@@ -3574,6 +3691,7 @@ class MemoryManager:
         if not source_uris or not merged_content:
             return {"merged_uri": "", "deprecated_count": 0, "success": False}
 
+        await self.ensure_kb_ready()
         try:
             # 0. 预验证：所有源必须存在且未 deprecated，否则不做任何修改
             for pre_uri in source_uris:
@@ -3809,6 +3927,7 @@ class MemoryManager:
         domain: str | None = None,
     ) -> int:
         """统计 clear_memories_by_user 将影响的记录数。"""
+        await self.ensure_kb_ready()
         filters: dict[str, Any] = {
             "user_id": target_user_id,
             "is_memory_record": True,
@@ -4097,6 +4216,8 @@ class MemoryManager:
         """
         if self._rebuilding:
             raise RuntimeError("重建/迁移正在进行中，请等待完成")
+
+        await self.ensure_kb_ready()
 
         # 立即加锁，防止并发竞态；finally 会兜底释放，避免异常路径遗留锁
         self._rebuilding = True
@@ -4650,11 +4771,16 @@ class MemoryManager:
         exported_inbox: list[dict[str, Any]],
     ) -> dict[str, int]:
         """切换活跃 KB，并把关联、接触与缓冲表复制到目标库。"""
-        link_manager = MemoryLinkManager(target_kb.vec_db)
+        target_readiness = KBReadiness(self.kb_mgr, target_kb, target_kb_name)
+
+        async def _target_vec_db():
+            return await target_readiness.ensure()
+
+        link_manager = MemoryLinkManager(_target_vec_db)
         await link_manager.ensure_table()
-        contact_index = ContactIndex(target_kb.vec_db)
+        contact_index = ContactIndex(_target_vec_db)
         await contact_index.ensure_table()
-        inbox = MaintenanceInbox(target_kb.vec_db)
+        inbox = MaintenanceInbox(_target_vec_db)
         await inbox.ensure_table()
 
         imported = {
@@ -4673,8 +4799,10 @@ class MemoryManager:
                     f"复制{name}失败: 需要 {expected[name]} 条, 实际 {count}"
                 )
 
+        # 复制与计数校验全部成功后才切换活动 KB，失败时保持原 helper 与闭包
         self._kb_helper = target_kb
         self._kb_name = target_kb_name
+        self._kb_health = target_readiness
         self._link_manager = link_manager
         self._contact_index = contact_index
         self.inbox = inbox
@@ -4748,6 +4876,7 @@ class MemoryManager:
 
     async def verify_migration_source(self, source_kb_name: str) -> dict[str, Any]:
         """核对目标库是否完整包含源库记忆，供清理前把关。"""
+        await self.ensure_kb_ready()
         record = await self.get_migration_record()
         if not record:
             return {"ok": False, "reason": "没有迁移来源记录，请先完成一次迁移"}
@@ -4988,6 +5117,9 @@ class MemoryManager:
         if not write_kb:
             logger.warning("[简单长期记忆] 缓冲写入结束: 当前没有可写入的知识库")
             return 0
+        if target_kb is None:
+            await self.ensure_kb_ready()
+            write_kb = self._kb_helper
 
         pending = list(self._pending_writes)
         self._pending_writes.clear()

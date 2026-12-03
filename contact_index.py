@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -62,17 +63,20 @@ class ContactIndex:
         self._initialized = False
         self._write_lock = asyncio.Lock()
 
-    @property
-    def _vec_db(self) -> Any:
+    async def _ready_vec_db(self) -> Any:
         source = self._vec_db_source
-        return source() if callable(source) else source
+        vec_db = source() if callable(source) else source
+        if inspect.isawaitable(vec_db):
+            vec_db = await vec_db
+        return vec_db
 
     async def ensure_table(self) -> bool:
         """幂等创建接触表与索引。"""
         if self._initialized:
             return True
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -106,7 +110,8 @@ class ContactIndex:
             "max_sessions": MAX_CONTACT_SESSIONS_PER_USER,
         }
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with (
                 self._write_lock,
                 doc_storage.get_session() as session,
@@ -217,7 +222,8 @@ class ContactIndex:
             return []
         params = {**params, "limit": limit}
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -256,7 +262,8 @@ class ContactIndex:
     async def export_all(self) -> list[dict[str, Any]] | None:
         """导出全部接触记录（用于 KB 迁移）；失败返回 None。"""
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -279,7 +286,8 @@ class ContactIndex:
         if not records:
             return 0
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with (
                 self._write_lock,
                 doc_storage.get_session() as session,
@@ -307,7 +315,8 @@ class ContactIndex:
 
     async def _delete(self, statement: str, params: dict[str, Any]) -> int | None:
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with (
                 self._write_lock,
                 doc_storage.get_session() as session,

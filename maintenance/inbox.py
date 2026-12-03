@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -165,10 +166,12 @@ class MaintenanceInbox:
         self._initialized = False
         self._write_lock = asyncio.Lock()
 
-    @property
-    def _vec_db(self) -> Any:
+    async def _ready_vec_db(self) -> Any:
         source = self._vec_db_source
-        return source() if callable(source) else source
+        vec_db = source() if callable(source) else source
+        if inspect.isawaitable(vec_db):
+            vec_db = await vec_db
+        return vec_db
 
     @property
     def ready(self) -> bool:
@@ -180,7 +183,8 @@ class MaintenanceInbox:
         if self._initialized:
             return True
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -212,7 +216,8 @@ class MaintenanceInbox:
             "created_at": created_at,
         }
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with (
                 self._write_lock,
                 doc_storage.get_session() as session,
@@ -394,7 +399,8 @@ class MaintenanceInbox:
         if not self._initialized:
             return 0
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with (
                 self._write_lock,
                 doc_storage.get_session() as session,
@@ -426,7 +432,8 @@ class MaintenanceInbox:
             f"OR (status = '{STATUS_FAILED}' AND retry_count >= {INBOX_MAX_RETRIES})"
         )
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -474,7 +481,8 @@ class MaintenanceInbox:
         if not self._initialized or not umo:
             return []
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -519,7 +527,8 @@ class MaintenanceInbox:
         if not self._initialized:
             return {}
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -538,7 +547,8 @@ class MaintenanceInbox:
     async def _fetch_rows(self, max_retries: int) -> list[_InboxRow]:
         """拉取可提取行：pending 或重试额度内的 failed，按 (umo, cid, id) 排序。"""
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -637,7 +647,8 @@ class MaintenanceInbox:
     async def export_all(self) -> list[dict[str, Any]] | None:
         """导出全部缓冲行（用于 KB 迁移）；失败返回 None。"""
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -661,7 +672,8 @@ class MaintenanceInbox:
         if not records:
             return 0
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with (
                 self._write_lock,
                 doc_storage.get_session() as session,
@@ -693,7 +705,8 @@ class MaintenanceInbox:
         if not self._initialized:
             return False
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with (
                 self._write_lock,
                 doc_storage.get_session() as session,
