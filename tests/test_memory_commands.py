@@ -950,10 +950,17 @@ class RebuildMigrationTests(_PluginCase):
                 await self.context.kb_manager.create_kb(
                     target_name, embedding_provider_id=EMBEDDING_PROVIDER_ID
                 )
+                bound_helper = self.mgr._kb_helper
+                bound_health = self.mgr._kb_health
+                bound_inbox = self.mgr.inbox
                 with patcher:
                     result = await self.mgr.rebuild_memories(target_kb_name=target_name)
                 self.assertFalse(result["migration_committed"])
                 self.assertEqual(self.mgr.current_kb_name, source_name)
+                # 复制失败不得提前切换 helper、readiness 或动态闭包管理器
+                self.assertIs(self.mgr._kb_helper, bound_helper)
+                self.assertIs(self.mgr._kb_health, bound_health)
+                self.assertIs(self.mgr.inbox, bound_inbox)
                 self.assertEqual(await self.uris(source_kb), {"facts://a"})
                 await self._reset_to_source_kb(source_name)
 

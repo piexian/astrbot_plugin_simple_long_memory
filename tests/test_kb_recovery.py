@@ -1,0 +1,156 @@
+"""KBHelper / FaissVecDB 失效后的真实栈恢复回归。
+
+全部使用真实 AstrBot 4.30 组件：KnowledgeBaseManager.update_kb 替换 helper、
+真实 KBHelper.terminate/initialize、真实 FaissVecDB/DocumentStorage 与
+MemoryManager/ContactIndex/MemoryLinkManager/MaintenanceInbox。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+
+from real_stack import (
+    RealStackTestCase,
+    make_memory_meta,
+    real_message_event,
+)
+
+from maintenance.inbox import InboxRecord
+from maintenance.runner import MaintenanceRunner
+
+RECENT_CREATED_AT = "2026-11-27T00:00:00+00:00"
+OWNER_USER_ID = "qq_u1"
+UMO = "qq:FriendMessage:u1"
+
+
+def _event():
+    return real_message_event(umo=UMO, sender_id="u1", sender_name="小明")
+
+
+def _meta(uri: str) -> dict:
+    return make_memory_meta(
+        uri,
+        owner=OWNER_USER_ID,
+        umo=UMO,
+        created_at=RECENT_CREATED_AT,
+    )
+
+
+def _inbox_record(umo: str = UMO) -> InboxRecord:
+    return InboxRecord(
+        umo=umo,
+        platform_id="qq",
+        session_type="private",
+        session_id="u1",
+        conversation_id="c1",
+        sender_id="u1",
+        sender_name="小明",
+        user_text="今天聊咖啡",
+        assistant_brief="记住了",
+    )
+
+
+class KBRecoveryTests(RealStackTestCase):
+    async def asyncSetUp(self):
+        await self.start_stack(
+            with_decision=False,
+            config={"recall_sparse_fusion": False, "use_reranker": False},
+        )
+        await self.mgr.vec_db.insert(
+            "用户喜欢喝手冲咖啡", _meta("facts://coffee"), "doc-coffee"
+        )
+
+    async def _recall_uris(self) -> list[str]:
+        memories = await self.mgr.recall_memories(_event(), "咖啡", top_k=5)
+        return [memory["metadata"]["uri"] for memory in memories]
+
+    async def _inbox_rows(self, vec_db, umo: str = UMO) -> list:
+        from sqlalchemy import text as sa_text
+
+        async with vec_db.document_storage.get_session() as session:
+            return (
+                await session.execute(
+                    sa_text("SELECT id, umo FROM maintenance_inbox WHERE umo = :umo"),
+                    {"umo": umo},
+                )
+            ).all()
+
+    async def test_update_kb_replacement_is_adopted_by_recall_and_append(self):
+        old_helper = self.mgr._kb_helper
+        kb_id = old_helper.kb.kb_id
+        new_helper = await self.context.kb_manager.update_kb(kb_id, self.kb_name)
+
+        self.assertIsNot(new_helper, old_helper)
+        self.assertIs(self.context.kb_manager.kb_insts[kb_id], new_helper)
+        self.assertFalse(hasattr(old_helper, "vec_db"))
+        # 插件仍缓存旧 helper，恢复时必须改认管理器的现行 helper
+        self.assertIs(self.mgr._kb_helper, old_helper)
+
+        self.assertEqual(await self._recall_uris(), ["facts://coffee"])
+        self.assertIs(self.mgr._kb_helper, new_helper)
+
+        row_id = await self.mgr.inbox.append(_inbox_record())
+        self.assertIsNotNone(row_id)
+        rows = await self._inbox_rows(new_helper.vec_db)
+        self.assertEqual([int(row.id) for row in rows], [row_id])
+
+        uri = await self.mgr.store_memory(_event(), "用户常驻杭州", "facts")
+        docs = await new_helper.vec_db.document_storage.get_documents(
+            metadata_filters={"uri": uri}, limit=1
+        )
+        self.assertEqual(len(docs), 1)
+
+    async def test_terminated_helper_rebuilds_vec_db_for_recall_and_append(self):
+        helper = self.mgr._kb_helper
+        await helper.terminate()
+        self.assertFalse(hasattr(helper, "vec_db"))
+
+        self.assertEqual(await self._recall_uris(), ["facts://coffee"])
+        self.assertTrue(hasattr(helper, "vec_db"))
+        self.assertIs(self.mgr.vec_db, helper.vec_db)
+
+        row_id = await self.mgr.inbox.append(_inbox_record())
+        self.assertIsNotNone(row_id)
+        rows = await self._inbox_rows(helper.vec_db)
+        self.assertEqual([int(row.id) for row in rows], [row_id])
+
+    async def test_closed_vec_db_reconnects_storage_and_keeps_reads_non_empty(self):
+        vec_db = self.mgr._kb_helper.vec_db
+        await vec_db.close()
+        self.assertIsNone(vec_db.document_storage.engine)
+
+        recovered = await asyncio.gather(
+            *(self.mgr.ensure_kb_ready() for _ in range(5))
+        )
+        self.assertTrue(all(item is vec_db for item in recovered))
+        self.assertIsNotNone(vec_db.document_storage.engine)
+
+        self.assertEqual(await self._recall_uris(), ["facts://coffee"])
+        self.assertIs(self.mgr.vec_db, vec_db)
+
+        row_id = await self.mgr.inbox.append(_inbox_record())
+        self.assertIsNotNone(row_id)
+        rows = await self._inbox_rows(vec_db)
+        self.assertEqual([int(row.id) for row in rows], [row_id])
+
+    async def test_background_stage_recovers_terminated_helper(self):
+        helper = self.mgr._kb_helper
+        await helper.terminate()
+        self.assertFalse(hasattr(helper, "vec_db"))
+
+        runner = MaintenanceRunner(
+            context=self.context,
+            memory_mgr=self.mgr,
+            llm=self.make_llm(),
+            config={},
+        )
+        result = await runner.run_test_stage("purge")
+
+        self.assertEqual(result["stage"], "purge")
+        self.assertTrue(hasattr(helper, "vec_db"))
+        self.assertIs(self.mgr.vec_db, helper.vec_db)
+
+
+if __name__ == "__main__":
+    unittest.main()

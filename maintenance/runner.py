@@ -259,6 +259,7 @@ class MaintenanceRunner:
 
         try:
             logger.info(f"[简单长期记忆] 开始整理周期: {session_id}")
+            await self._memory_mgr.ensure_kb_ready()
 
             # 重置周期级状态（LLM 统计、人格缓存、核验计数）
             self._reset_cycle_state()
@@ -430,6 +431,7 @@ class MaintenanceRunner:
             self._llm._cache_enabled = False
             logger.debug("[简单长期记忆] 后台测试已禁用 LLM 磁盘缓存")
         try:
+            await self._memory_mgr.ensure_kb_ready()
             if normalized == "purge":
                 result["purge"] = await self._memory_mgr.purge_deprecated(
                     after_days=self._config.get("auto_purge_after_days", 7),
@@ -1532,6 +1534,7 @@ class MaintenanceRunner:
         if not uri or not new_content:
             return False
 
+        await self._memory_mgr.ensure_kb_ready()
         extraction_id = op.get("_extract_id")
         done = []
         if extraction_id:

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import inspect
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -55,17 +56,20 @@ class MemoryLinkManager:
         self._vec_db_source = vec_db
         self._initialized = False
 
-    @property
-    def _vec_db(self) -> Any:
+    async def _ready_vec_db(self) -> Any:
         source = self._vec_db_source
-        return source() if callable(source) else source
+        vec_db = source() if callable(source) else source
+        if inspect.isawaitable(vec_db):
+            vec_db = await vec_db
+        return vec_db
 
     async def ensure_table(self) -> None:
         """确保关联表和索引存在（幂等）。"""
         if self._initialized:
             return
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -90,7 +94,8 @@ class MemoryLinkManager:
         if not source_uri or not target_uri:
             return False
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -132,7 +137,8 @@ class MemoryLinkManager:
             limit: 最大返回条数
         """
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -186,7 +192,8 @@ class MemoryLinkManager:
     ) -> list[dict[str, Any]]:
         """查询指向某条记忆的入边关联。"""
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -234,7 +241,8 @@ class MemoryLinkManager:
     async def clear_all(self) -> int | None:
         """删除全部关联边，返回删除行数；失败返回 None。"""
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -250,7 +258,8 @@ class MemoryLinkManager:
         if not uris:
             return 0
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -274,7 +283,8 @@ class MemoryLinkManager:
         if not self._initialized:
             return 0
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -301,7 +311,8 @@ class MemoryLinkManager:
     async def count_links(self) -> int:
         """统计关联总数。"""
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -315,7 +326,8 @@ class MemoryLinkManager:
     async def export_all(self) -> list[dict[str, Any]] | None:
         """导出所有关联记录（用于 KB 迁移）；失败返回 None。"""
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session:
                 from sqlalchemy import text as sa_text
 
@@ -350,7 +362,8 @@ class MemoryLinkManager:
             return 0
         imported = 0
         try:
-            doc_storage = self._vec_db.document_storage
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
