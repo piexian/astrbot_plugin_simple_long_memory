@@ -16,6 +16,8 @@ from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from real_stack import (
     CHAT_PROVIDER_ID,
+    PLUGIN_DECISION_MODEL,
+    PLUGIN_DECISION_PROVIDER_ID,
     MemoryPlugin,
     RealStackTestCase,
     decisions_by_request_choices,
@@ -26,6 +28,7 @@ from real_stack import (
 from maintenance.agents.analyst import AnalystAgent
 from maintenance.agents.organizer import OrganizerAgent
 from maintenance.agents.reviewer import ReviewerAgent
+from maintenance.inbox import InboxRecord
 from maintenance.persona import PersonaSummaryProvider
 from maintenance.runner import AgentManifest, MaintenanceReport, MaintenanceRunner
 from maintenance.verifier import (
@@ -307,6 +310,66 @@ class OrganizerInspectionTests(_CurationCase):
         self.assertEqual(manifest["archive"][0]["uri"], "events://daily-noise")
 
 
+class MaintenanceGateProviderTests(_CurationCase):
+    async def test_extraction_and_inspection_share_the_named_provider_and_budget(self):
+        await self.start_stack(
+            with_plugin=True,
+            config={
+                "decision_provider_id": PLUGIN_DECISION_PROVIDER_ID,
+                "extraction_min_content_length": 1,
+                "maintenance_max_llm_calls": 2,
+            },
+            memories=[self.memory("facts://swim", "用户每周三游泳")],
+        )
+        self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
+        await self.plugin._start_scheduler()
+        runner = self.plugin._scheduler.runner
+        inbox = self.mgr.inbox
+        await inbox.append(
+            InboxRecord(
+                umo=UMO_U1,
+                platform_id="qq",
+                session_type="private",
+                session_id="u1",
+                conversation_id="c1",
+                sender_id="u1",
+                sender_name="测试用户",
+                user_text="早上好",
+                assistant_brief="你好",
+                created_at=(
+                    datetime.now(timezone.utc) - timedelta(hours=1)
+                ).isoformat(),
+            )
+        )
+        missing = await runner._run_extraction(dry_run=False)
+        self.assertEqual(missing.metrics["gate_unavailable"], 1)
+        self.assertEqual((await inbox.status_counts())["pending"], 1)
+        self.assertEqual(runner._llm.calls, 0)
+
+        await self.load_plugin_decision_provider()
+        self.server.set_decision_factory(
+            decisions_by_request_probability([0.1, 0.0, 0.0, 0.0])
+        )
+        extracted = await runner._run_extraction(dry_run=False)
+        self.assertEqual(extracted.metrics["gate_rejected"], 1)
+        self.assertEqual((await inbox.status_counts())["skipped"], 1)
+        self.server.set_decision_factory(
+            decisions_by_request_probability([0.9, 0.0, 0.0, 0.0])
+        )
+        inspected = await runner._run_organizer()
+        self.assertEqual(inspected.metrics["inspection_kept"], 1)
+        self.assertEqual(runner._llm.calls, 2)
+
+        exhausted = await runner._run_organizer()
+        self.assertEqual(exhausted.metrics["inspection_unavailable"], 1)
+        self.assertEqual(exhausted.operations, [])
+        requests = [r for r in self.server.request_log if r["kind"] != "embeddings"]
+        self.assertEqual(
+            [(r["kind"], r["model"]) for r in requests],
+            [("systemone", PLUGIN_DECISION_MODEL)] * 2,
+        )
+
+
 class AnalystChineseClassificationTests(_CurationCase):
     """中文四分类：Decision 优先、真实 relation_type 与跨 owner 隔离。"""
 
@@ -318,6 +381,7 @@ class AnalystChineseClassificationTests(_CurationCase):
             self.memory("facts://b2", "用户的工作地点是苏州", owner="qq_u2"),
         ]
         await self.start_stack(with_decision=True, memories=memories)
+        await self.load_plugin_decision_provider()
         # 两对候选各一次 Decision 问答（relation + link_type）：
         # u1 对 link/supports，u2 对 none
         self.server.set_decision_factory(
@@ -325,7 +389,14 @@ class AnalystChineseClassificationTests(_CurationCase):
                 [("link", 0.85), ("supports", 0.9), ("none", 0.9), ("related", 0.5)]
             )
         )
-        manifest = await _agent(AnalystAgent, self, self.make_llm()).run()
+        llm = self.make_llm(max_calls=2)
+        manifest = await _agent(
+            AnalystAgent,
+            self,
+            llm,
+            {"decision_provider_id": PLUGIN_DECISION_PROVIDER_ID},
+        ).run()
+        self.assertEqual(llm.remaining_calls, 0)
         self.assertEqual(len(manifest["new_links"]), 1)
         link = manifest["new_links"][0]
         self.assertEqual(link["relation"], "supports")
@@ -336,11 +407,81 @@ class AnalystChineseClassificationTests(_CurationCase):
         self.assertEqual(manifest["decision_calls"], 2)
         self.assertEqual(manifest["chat_fallback_calls"], 0)
         decision_requests = [
-            r for r in self.server.request_log if r["kind"] == "decisions"
+            r
+            for r in self.server.request_log
+            if r["kind"] in ("systemone", "decisions")
         ]
         self.assertEqual(len(decision_requests), 2)
-        self.assertEqual([len(r["questions"]) for r in decision_requests], [2, 2])
+        self.assertEqual(
+            [(r["path"], r["model"]) for r in decision_requests],
+            [("/v1/systemone", PLUGIN_DECISION_MODEL)] * 2,
+        )
+        for request in decision_requests:
+            questions = request["questions"]
+            self.assertEqual(set(questions), {"relation", "link_type"})
+            self.assertEqual({q["type"] for q in questions.values()}, {"choice"})
         self.assertEqual([r["kind"] for r in self.server.request_log].count("chat"), 0)
+
+    async def test_invalid_decision_id_reports_error_without_classifying(self):
+        await self.start_stack(
+            memories=[
+                self.memory("facts://a1", "private-memory-body 用户在杭州工作"),
+                self.memory("facts://a2", "用户的工作地点是杭州"),
+            ]
+        )
+        self.server.request_log.clear()
+        original_docs = await self.active_docs()
+        for provider_id, reason in (
+            ("private-config-marker\nsensitive-decision-reason", "missing"),
+            (CHAT_PROVIDER_ID, "not_decision"),
+            (["private-config-marker"], "invalid_type"),
+        ):
+            with self.subTest(reason=reason):
+                llm = self.make_llm()
+                runner = self.runner(llm=llm, decision_provider_id=provider_id)
+                with self.assertLogs("astrbot", "DEBUG") as captured:
+                    report = await runner._run_analyst()
+                self.assertFalse(report.parsed)
+                self.assertEqual(report.operations, [])
+                diagnostic = f"decision_provider_id reason={reason}"
+                self.assertEqual(report.error, diagnostic)
+                output = "\n".join(captured.output)
+                self.assertIn(diagnostic, output)
+                for marker in (
+                    "private-config-marker",
+                    "sensitive-decision-reason",
+                    CHAT_PROVIDER_ID,
+                    "private-memory-body",
+                ):
+                    self.assertNotIn(marker, output)
+                self.assertEqual(llm.calls, 0)
+                self.assertEqual(self.server.request_log, [])
+                self.assertEqual(await self.active_docs(), original_docs)
+
+    async def test_named_decision_http_failure_uses_budgeted_chat(self):
+        await self.start_stack(
+            memories=[
+                self.memory("facts://a1", "用户在杭州工作"),
+                self.memory("facts://a2", "用户的工作地点是杭州"),
+            ]
+        )
+        await self.load_plugin_decision_provider()
+        self.server.request_log.clear()
+        self.server.queue_chat(_results(_merge_result("用户在杭州工作", "同一事实")))
+        llm = self.make_llm(max_calls=2)
+        manifest = await _agent(
+            AnalystAgent,
+            self,
+            llm,
+            {"decision_provider_id": PLUGIN_DECISION_PROVIDER_ID},
+        ).run()
+        self.assertEqual(len(manifest["merges"]), 1)
+        self.assertEqual(llm.errors, 1)
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(
+            [(r["kind"], r["model"]) for r in self.server.request_log],
+            [("systemone", PLUGIN_DECISION_MODEL), ("chat", "test-model")],
+        )
 
     async def test_decision_conflict_orients_by_time(self):
         memories = [

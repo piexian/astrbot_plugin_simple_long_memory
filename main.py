@@ -37,6 +37,7 @@ from .maintenance.inbox import (
     InboxRecord,
 )
 from .maintenance.memory_gate import (
+    GATE_DECISION_CONFIG_ERROR,
     GateCandidate,
     GateOutcome,
     LlmGenerateJudge,
@@ -1987,12 +1988,13 @@ class MemoryPlugin(Star):
         return await inbox.append(record)
 
     def _plugin_gate(self) -> MemoryGate:
-        """插件级长生命周期闸门，保留 Decision 未配置的探测缓存。"""
+        """实时提取和工具写入复用同一个准入闸门。"""
         gate = getattr(self, "_memory_gate", None)
         if gate is None:
             gate = MemoryGate(
                 decision_service=getattr(self.context, "decision", None),
                 provider_manager=getattr(self.context, "provider_manager", None),
+                decision_provider_id=self.config.get("decision_provider_id"),
             )
             self._memory_gate = gate
         return gate
@@ -2333,6 +2335,8 @@ class MemoryPlugin(Star):
             return None
         if outcome is not None and outcome.status == "rejected":
             return f"Error: memory rejected by admission gate ({outcome.reason})"
+        if outcome is not None and outcome.reason == GATE_DECISION_CONFIG_ERROR:
+            return f"Error: {outcome.reason}; check the plugin's Decision provider ID"
         return "Error: memory gate temporarily unavailable, please retry later"
 
     # ==================== 用户命令 ====================

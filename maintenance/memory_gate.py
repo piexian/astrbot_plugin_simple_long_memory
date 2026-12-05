@@ -5,7 +5,7 @@
 严格分开，失败返回 unavailable，由调用方 fail closed 处理。
 
 优先走真实 context.decision（DecisionService + 专用 Decision provider）；
-未配置 Decision provider 时缓存不可用状态直接走批量 Chat JSON 降级，
+留空且全局未配置时走 Chat 降级，显式提供商配置错误时返回 unavailable。
 已配置但单次请求异常时仅对本批降级，不把临时故障缓存成未配置。
 """
 
@@ -19,15 +19,16 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from astrbot.api import logger
-from astrbot.api.provider import (
-    DecisionBooleanAnswer,
-    DecisionBooleanQuestion,
-    ProviderType,
-)
+from astrbot.api.provider import DecisionBooleanAnswer, DecisionBooleanQuestion
 
+from .decision_provider import (
+    DecisionProviderConfigError,
+    DecisionSelection,
+    ask_decision,
+)
 from .prompts import MEMORY_GATE_PROMPT, build_prompt
 
-_DECISION_PROVIDER_TYPE = ProviderType.DECISION
+GATE_DECISION_CONFIG_ERROR = "invalid decision_provider_id"
 
 
 def build_maintenance_gate(
@@ -37,6 +38,7 @@ def build_maintenance_gate(
     return MemoryGate(
         decision_service=getattr(context, "decision", None),
         provider_manager=getattr(context, "provider_manager", None),
+        decision_provider_id=config.get("decision_provider_id"),
         decision_ask=llm.ask_decisions,
         chat_judge=MaintenanceLLMJudge(llm, config.get("maintenance_model_id", "")),
     )
@@ -199,6 +201,7 @@ class MemoryGate:
         *,
         decision_service: Any = None,
         provider_manager: Any = None,
+        decision_provider_id: str | None = None,
         chat_judge: ChatJudge | None = None,
         decision_ask: Any = None,
     ) -> None:
@@ -209,7 +212,7 @@ class MemoryGate:
         # decision_ask 为受控问答回调（如 MaintenanceLLM.ask_decisions），
         # 提供时 Decision 问答经它执行以计入调用预算；实时/工具路径不传
         self._decision_ask = decision_ask
-        self._decision_unavailable = False
+        self._decision = DecisionSelection(decision_provider_id)
 
     async def evaluate(
         self,
@@ -224,9 +227,19 @@ class MemoryGate:
         """
         if not candidates:
             return {}
-        outcomes: dict[str, GateOutcome] | None = None
-        if self._decision_ready():
+        try:
             outcomes = await self._evaluate_decision(candidates)
+        except DecisionProviderConfigError as exc:
+            logger.error(
+                "[简单长期记忆] 闸门配置错误: decision_provider_id reason=%s",
+                exc.reason,
+            )
+            return {
+                candidate.candidate_id: GateOutcome(
+                    "unavailable", GATE_DECISION_CONFIG_ERROR
+                )
+                for candidate in candidates
+            }
         if outcomes is None:
             outcomes = await self._evaluate_chat(candidates, chat_judge)
         approved = sum(1 for o in outcomes.values() if o.status == "approved")
@@ -241,33 +254,13 @@ class MemoryGate:
         )
         return outcomes
 
-    def _decision_ready(self) -> bool:
-        """Decision 路径是否可尝试；已确认未配置则跳过探测。"""
-        if (
-            self._decision_service is None
-            or self._provider_manager is None
-            or self._decision_unavailable
-        ):
-            return False
-        return True
-
     async def _evaluate_decision(
         self, candidates: list[GateCandidate]
     ) -> dict[str, GateOutcome] | None:
-        """真实 DecisionService 判定；不可用或异常返回 None 走 Chat 降级。"""
-        provider = None
-        try:
-            provider = await self._provider_manager.get_using_provider_async(
-                _DECISION_PROVIDER_TYPE
-            )
-        except Exception as e:
-            logger.debug(
-                "[简单长期记忆] 闸门探测 Decision provider 失败: error_type=%s",
-                type(e).__name__,
-            )
-        if provider is None:
-            self._decision_unavailable = True
-            logger.debug("[简单长期记忆] 未配置 Decision provider，闸门走 Chat 降级")
+        """Decision 未配置或请求临时失败时返回 None，配置错误交给调用方。"""
+        if not await self._decision.ready(
+            self._decision_service, self._provider_manager
+        ):
             return None
 
         questions: dict[str, Any] = {}
@@ -284,12 +277,21 @@ class MemoryGate:
         try:
             if self._decision_ask is not None:
                 # 受控问答回调自带超时与预算计数
-                answers = await self._decision_ask(questions, state)
+                answers = await self._decision_ask(
+                    questions, state, provider_id=self._decision.provider_id
+                )
             else:
                 answers = await asyncio.wait_for(
-                    self._decision_service.ask(questions, state),
+                    ask_decision(
+                        self._decision_service,
+                        questions,
+                        state,
+                        self._decision.provider_id,
+                    ),
                     timeout=GATE_DECISION_TIMEOUT_SECONDS,
                 )
+        except DecisionProviderConfigError:
+            raise
         except Exception as e:
             logger.debug(
                 "[简单长期记忆] 闸门 Decision 判定失败，本批降级 Chat: error_type=%s",

@@ -21,6 +21,10 @@
       "description": "记忆提取模型",
       "hint": "用于从对话中提取记忆的 LLM 模型（留空则使用会话主 LLM）"
     },
+    "decision_provider_id": {
+      "description": "记忆判定提供商 ID",
+      "hint": "填写 AstrBot 中 Decision 类型提供商的实例 ID，不是上游模型名。留空使用全局 Decision 提供商；全局未配置时使用聊天模型判定。"
+    },
     "summarization_provider_id": {
       "description": "记忆总结模型",
       "hint": "用于记忆合并、压缩等总结操作的 LLM 模型（留空则使用会话主 LLM）"

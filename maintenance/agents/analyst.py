@@ -19,8 +19,8 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.provider import DecisionChoiceAnswer, DecisionChoiceQuestion
 
+from ..decision_provider import DecisionSelection
 from ..llm import MaintenanceLLM
-from ..memory_gate import _DECISION_PROVIDER_TYPE
 from ..prompts import ANALYST_CLASSIFY_PROMPT, build_prompt
 from ..relations import (
     PAIR_VERDICTS,
@@ -64,8 +64,7 @@ class AnalystAgent:
         self._verify_confidence_threshold = float(
             config.get("maintenance_verification_confidence_threshold", 0.6)
         )
-        # Decision provider 未配置时缓存不可用状态，本周期直接走 Chat 降级
-        self._decision_unavailable = False
+        self._decision = DecisionSelection(config.get("decision_provider_id"))
 
     async def run(
         self,
@@ -135,7 +134,10 @@ class AnalystAgent:
         # 3. 逐对分类：Decision 优先，失败的对收集进 Chat 降级批量
         consumed_uris: set[str] = set()
         fallback_pairs: list[tuple[dict[str, Any], dict[str, Any], float]] = []
-        decision_ready = await self._decision_ready()
+        decision_ready = await self._decision.ready(
+            getattr(self._context, "decision", None),
+            getattr(self._context, "provider_manager", None),
+        )
         for mem_a, mem_b, cosine in candidate_pairs:
             if self._caps_reached(manifest):
                 break
@@ -258,31 +260,6 @@ class AnalystAgent:
         else:
             manifest["merges"].append(op)
 
-    async def _decision_ready(self) -> bool:
-        """Decision 路径是否可尝试；已确认未配置则本周期直接走 Chat 降级。"""
-        if self._decision_unavailable:
-            return False
-        provider_manager = getattr(self._context, "provider_manager", None)
-        decision_service = getattr(self._context, "decision", None)
-        if provider_manager is None or decision_service is None:
-            self._decision_unavailable = True
-            return False
-        try:
-            provider = await provider_manager.get_using_provider_async(
-                _DECISION_PROVIDER_TYPE
-            )
-        except Exception as e:
-            logger.debug(
-                "[简单长期记忆] 分析师探测 Decision provider 失败: error_type=%s",
-                type(e).__name__,
-            )
-            provider = None
-        if provider is None:
-            self._decision_unavailable = True
-            logger.debug("[简单长期记忆] 未配置 Decision provider，分类走 Chat 降级")
-            return False
-        return True
-
     async def _classify_by_decision(
         self, mem_a: dict[str, Any], mem_b: dict[str, Any], cosine: float
     ) -> dict[str, Any] | None:
@@ -318,7 +295,9 @@ class AnalystAgent:
             "memory_b": self._pair_state(mem_b),
             "cosine": round(float(cosine), 3),
         }
-        answers = await self._llm.ask_decisions(questions, state)
+        answers = await self._llm.ask_decisions(
+            questions, state, provider_id=self._decision.provider_id
+        )
         if not isinstance(answers, dict):
             return None
         relation = answers.get("relation")

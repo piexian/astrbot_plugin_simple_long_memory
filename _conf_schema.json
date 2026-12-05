@@ -36,6 +36,12 @@
     "_special": "select_provider",
     "hint": "用于从对话中提取记忆的LLM模型（留空则使用会话主LLM）"
   },
+  "decision_provider_id": {
+    "description": "记忆判定提供商 ID",
+    "type": "string",
+    "default": "",
+    "hint": "填写 AstrBot 中 Decision 类型提供商的实例 ID，不是上游模型名。留空使用全局 Decision 提供商；全局未配置时使用聊天模型判定。"
+  },
   "summarization_provider_id": {
     "description": "记忆总结模型",
     "type": "string",

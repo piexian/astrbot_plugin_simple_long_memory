@@ -21,6 +21,7 @@ from .agents.analyst import AnalystAgent
 from .agents.curator import CuratorAgent
 from .agents.organizer import OrganizerAgent
 from .agents.reviewer import ReviewerAgent
+from .decision_provider import DecisionProviderConfigError
 from .extraction_journal import ExtractionJournal
 from .inbox import STATUS_PROCESSED, STATUS_SKIPPED
 from .llm import MaintenanceLLM
@@ -856,10 +857,7 @@ class MaintenanceRunner:
         return manifest
 
     def _get_gate(self) -> MemoryGate:
-        """后台闸门：懒加载并复用同一实例，Decision 未配置缓存跨提取调用有效。
-
-        Decision 走 MaintenanceLLM 受控包装计入总预算；Chat 降级复用 maintenance_model_id。
-        """
+        """后台提取和巡检共用闸门，Decision 与 Chat 降级都计入维护预算。"""
         gate = getattr(self, "_gate", None)
         if gate is None:
             gate = build_maintenance_gate(self._context, self._llm, self._config)
@@ -1022,6 +1020,9 @@ class MaintenanceRunner:
             await self._attach_verification_ops(manifest, result)
             manifest.metrics.update(self._op_type_counts(manifest.operations))
             manifest.notes = result.get("notes", "")
+        except DecisionProviderConfigError as exc:
+            manifest.error = f"decision_provider_id reason={exc.reason}"
+            logger.warning("[简单长期记忆] 分析师配置错误: %s", manifest.error)
         except Exception as e:
             manifest.error = str(e)
             logger.warning(f"[简单长期记忆] 分析师执行失败: {e}")
