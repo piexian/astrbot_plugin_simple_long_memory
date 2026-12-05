@@ -14,7 +14,9 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 from real_stack import (
+    PLUGIN_DECISION_PROVIDER_ID,
     RealStackTestCase,
+    approve_gate_request,
     decisions_by_request_probability,
     real_message_event,
 )
@@ -23,6 +25,7 @@ from maintenance.agents.curator import SOURCE_EXCERPT_MAX_CHARS, CuratorAgent
 from maintenance.agents.reviewer import ReviewerAgent
 from maintenance.extraction_journal import JOURNAL_KV_KEY
 from maintenance.inbox import ConversationBlock, InboxRecord
+from maintenance.memory_gate import GATE_BATCH_MAX_CHARS, GATE_HEADS
 from maintenance.runner import MaintenanceRunner
 from memory_protocol import UMOInfo
 from prompts import sanitize_memory_content
@@ -162,11 +165,12 @@ class _ExtractionCase(RealStackTestCase):
         return self
 
     def runner(self, *, kv_put=None, **config):
+        config = self._config(**config)
         return MaintenanceRunner(
             context=self.context,
             memory_mgr=self.mgr,
-            llm=self.make_llm(),
-            config=self._config(**config),
+            llm=self.make_llm(max_calls=config["maintenance_max_llm_calls"]),
+            config=config,
             kv_put=kv_put or self.plugin.put_kv_data,
             kv_get=self.plugin.get_kv_data,
         )
@@ -296,7 +300,7 @@ class CuratorAgentTests(_ExtractionCase):
 
         # 模型失败可重试，且阻断后续块（避免同一轮重复提交）
         blocks = [_block(first_id=1, last_id=10), _block(first_id=11, last_id=20)]
-        self.server.queue_chat_error(400, {"error": {"message": "bad request"}})
+        self.server.queue_chat('{"memories": "invalid"}')
         failure = await self.curator(max_calls=10).run(blocks, 10)
         self.assertEqual(_outcomes(failure), ["failed", "skipped_budget"])
         self.assertEqual(len(_chat_prompts(self.server)), prompts + 1)
@@ -372,6 +376,23 @@ class RunnerExtractionTests(_ExtractionCase):
         journal = await self.journal()
         self.assertEqual(len(journal["operations"]), 1)
 
+    async def test_journal_keeps_create_before_update_across_gate_batches(self):
+        umo = "qq:FriendMessage:u1"
+        uri = await self.store_old_memory("用户喝咖啡", umo=umo)
+        for age in (120, 60):
+            await _seed_turn(self.inbox, umo=umo, text="聊" * 1600, minutes_ago=age)
+        self.server.set_decision_factory(approve_gate_request)
+        update = {"uri": uri, "new_content": "用户改喝茶", "reason": "偏好变化"}
+        self.server.queue_chat(
+            _reply(updates=[update]), _reply(memories=[_proposal("新习惯")])
+        )
+        manifest = await self.extract(self.runner())
+        self.assertEqual(
+            [op["type"] for op in manifest.operations], ["create", "update"]
+        )
+        self.assertEqual((await self.journal())["operations"], manifest.operations)
+        self.assertEqual(await self.counts(), {"pending": 2})
+
     async def test_gate_unavailable_keeps_rows_pending(self):
         await self.start_extraction(with_decision=False)
         await _seed_turn(self.inbox, minutes_ago=90)
@@ -398,7 +419,7 @@ class RunnerExtractionTests(_ExtractionCase):
         # 模型失败 → 行标记 failed 并递增重试计数
         await _seed_turn(self.inbox, minutes_ago=90)
         self.server.set_decision_factory(_gate_script("approve"))
-        self.server.queue_chat_error(400, {"error": {"message": "bad request"}})
+        self.server.queue_chat('{"memories": "invalid"}')
         await self.extract(self.runner())
         self.assertEqual((await self.counts()).get("failed"), 1)
 
@@ -480,6 +501,266 @@ class RunnerExtractionTests(_ExtractionCase):
         self.assertEqual(manifest.operations[0]["content"], "旧提案")
         self.assertEqual(self.server.request_log, [])  # 不新提取、不判定
         self.assertEqual((await self.counts()).get("pending"), 1)  # 新行不受旧日志影响
+
+
+class BoundedExtractionTests(_ExtractionCase):
+    async def asyncSetUp(self):
+        await self.start_extraction()
+        await self.load_plugin_decision_provider()
+        self.server.set_default_chat(_reply())
+        self.server.set_decision_factory(approve_gate_request)
+
+    def night(self, **config):
+        return self.runner(decision_provider_id=PLUGIN_DECISION_PROVIDER_ID, **config)
+
+    def requests(self):
+        return [r for r in self.server.request_log if r["kind"] != "embeddings"]
+
+    async def preview_blocks(self, limit):
+        result = await self.inbox.collect_blocks(
+            gap_minutes=30,
+            max_chars=2000,
+            min_user_chars=1,
+            max_blocks=limit,
+            commit=False,
+        )
+        return result["blocks"]
+
+    async def test_twenty_blocks_interleave_bounded_http_gates_with_curator(self):
+        for i in range(20):
+            await _seed_turn(
+                self.inbox, cid=f"s{i:02d}", text="聊" * (1750 if i < 2 else 180)
+            )
+        row = (await self.inbox.export_all())[0]
+        backlog = [{**row, "conversation_id": f"tail-{i}"} for i in range(521)]
+        self.assertEqual(await self.inbox.import_all(backlog), 521)
+        self.server.queue_chat(_reply(memories=[_proposal("用户每周游泳")]))
+        report = await self.night(maintenance_max_llm_calls=60).run_cycle()
+        self.assertEqual(report.errors, [])
+        metrics = report.extract_manifest.metrics
+        self.assertEqual(metrics["blocks"], 20)
+        self.assertEqual(metrics["gate_approved"], 20)
+        self.assertEqual(metrics["blocks_processed"], 20)
+        self.assertEqual(metrics["inbox"]["rows_fetched"], 541)
+        self.assertEqual(await self.counts(), {"processed": 20, "pending": 521})
+        self.assertEqual(report.pending_rows, 521)
+        self.assertEqual(report.oldest_pending_at, row["created_at"])
+        self.assertEqual(len(await self.active_docs()), 1)
+        self.assertFalse(await self.journal())
+        sizes, remaining = [], 0
+        for request in self.requests():
+            if request["kind"] == "systemone":
+                self.assertEqual(remaining, 0, "放行的块应先提取再开下一批")
+                items = request["state"]["candidates"]
+                remaining = len(items)
+                sizes.append(remaining)
+                self.assertIn(remaining, (1, 2))
+                self.assertEqual(len(request["questions"]), 4 * remaining)
+                size = sum(len(c["content"]) + len(c["evidence"]) for c in items)
+                self.assertLessEqual(size, GATE_BATCH_MAX_CHARS)
+            else:
+                self.assertEqual(request["kind"], "chat")
+                self.assertGreater(remaining, 0)
+                remaining -= 1
+        self.assertEqual(remaining, 0)
+        self.assertEqual(sizes[0], 1)
+        self.assertIn(2, sizes)
+        self.assertEqual(report.llm_stats["calls"], len(self.requests()))
+
+    async def test_budget_includes_5xx_fallback_and_actual_extraction(self):
+        for i in range(6):
+            await _seed_turn(self.inbox, cid=f"s{i}")
+        blocks = await self.preview_blocks(6)
+        scores = dict(zip(GATE_HEADS, _GATE_APPROVED))
+        fallback = {"results": [{"id": b.key, **scores} for b in blocks[:2]]}
+        self.server.queue_decision_error(503, {})
+        self.server.queue_chat(json.dumps(fallback), _reply())
+        report = await self.night(maintenance_max_llm_calls=5).run_cycle()
+        metrics = report.extract_manifest.metrics
+        kinds = [r["kind"] for r in self.requests()]
+        self.assertEqual(kinds, ["systemone", "chat", "chat"])
+        self.assertEqual(metrics["gate_approved"], 2)
+        self.assertEqual(metrics["budget_deferred"], 5)
+        self.assertEqual(metrics["blocks_processed"], 1)
+        self.assertEqual(report.llm_stats["calls"], 3)
+        self.assertEqual(report.llm_stats["errors"], 1)
+        self.assertEqual(report.errors, [])
+        self.assertEqual(await self.counts(), {"pending": 5, "processed": 1})
+        self.assertIsNotNone(report.oldest_pending_at)
+        pending = await self.inbox._fetch_rows(3)
+        oldest = min(r.created_at for r in pending).isoformat()
+        self.assertEqual(report.oldest_pending_at, oldest)
+        # 刚放行但未轮到提取的第二个会话，应先于处理过的第一个会话。
+        await _seed_turn(self.inbox, cid="s0", minutes_ago=45)
+        self.assertEqual((await self.preview_blocks(1))[0].conversation_id, "s1")
+        self.server.request_log.clear()
+        empty = await self.night(maintenance_max_llm_calls=1).run_cycle()
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(empty.extract_manifest.metrics["budget_deferred"], 6)
+        self.assertEqual(empty.pending_rows, 6)
+
+    async def test_decision_read_timeout_falls_back_for_the_same_block(self):
+        import time
+
+        import httpx
+
+        await _seed_turn(self.inbox)
+        block = (await self.preview_blocks(1))[0]
+        provider = await self.context.provider_manager.get_provider_by_id(
+            PLUGIN_DECISION_PROVIDER_ID
+        )
+        provider.client.timeout = httpx.Timeout(2.0, read=0.05)
+
+        def slow_reply(request):
+            time.sleep(0.25)
+            return approve_gate_request(request)
+
+        self.server.set_decision_factory(slow_reply)
+        scores = dict(zip(GATE_HEADS, _GATE_APPROVED))
+        self.server.queue_chat(json.dumps({"results": [{"id": block.key, **scores}]}))
+        report = await self.night(maintenance_max_llm_calls=5).run_cycle()
+        requests = self.requests()
+        self.assertEqual([r["kind"] for r in requests], ["systemone", "chat", "chat"])
+        self.assertIn(block.key, str(requests[1]["messages"]))
+        self.assertEqual(report.llm_stats["errors"], 1)
+        self.assertEqual(report.extract_manifest.metrics["blocks_processed"], 1)
+        self.assertEqual(await self.counts(), {"processed": 1})
+
+    async def test_last_gate_call_does_not_borrow_fallback_budget(self):
+        await _seed_turn(self.inbox)
+        self.server.queue_decision_error(503, {})
+        report = await self.night(maintenance_max_llm_calls=2).run_cycle()
+        self.assertEqual([r["kind"] for r in self.requests()], ["systemone"])
+        self.assertEqual(report.llm_stats["calls"], 1)
+        self.assertEqual(report.llm_stats["errors"], 1)
+        self.assertEqual(report.extract_manifest.metrics["budget_deferred"], 1)
+        self.assertEqual(await self.counts(), {"pending": 1})
+
+    async def test_command_reports_configuration_failure_without_disclosing_input(self):
+        await _seed_turn(self.inbox, cid="private-id", text="private-body" * 25)
+        self.plugin.config["decision_provider_id"] = "private-missing-provider"
+        result = await self.plugin._run_maintenance_test("extract")
+        for expected in (
+            "选中块=1",
+            "技术不可用=1",
+            "待处理行=1",
+            "模型错误 0",
+            "阶段错误 1",
+        ):
+            self.assertIn(expected, result)
+        self.assertNotIn("private-", result)
+        self.assertEqual(self.server.request_log, [])
+        self.assertEqual(await self.counts(), {"pending": 1})
+
+    async def test_rotation_survives_new_runners_failures_and_read_only_preview(self):
+        for label, age in (("a-first", 240), ("a-second", 180), ("a-third", 100)):
+            await _seed_turn(
+                self.inbox, umo="qq:group:a", text=label * 30, minutes_ago=age
+            )
+        for label in ("b", "c"):
+            await _seed_turn(
+                self.inbox, umo=f"qq:group:{label}", text=f"{label}-turn" * 30
+            )
+        sample = await self.preview_blocks(3)
+        self.assertEqual([b.umo for b in sample], [f"qq:group:{x}" for x in "abc"])
+
+        async def cycle_with(label, *, preview=False):
+            self.server.request_log.clear()
+            runner = self.night(maintenance_extract_max_blocks_per_cycle=1)
+            report = await runner.run_cycle(dry_run=preview)
+            gates = [r for r in self.requests() if r["kind"] == "systemone"]
+            self.assertEqual(len(gates), 1)
+            self.assertIn(label, gates[0]["state"]["candidates"][0]["content"])
+            return report
+
+        self.server.queue_decision_error(503, {})
+        self.server.queue_chat("not json")
+        first = await cycle_with("a-first")
+        self.assertEqual(first.extract_manifest.metrics["gate_unavailable"], 1)
+        self.assertEqual(await self.counts(), {"pending": 5})
+        await cycle_with("b-turn", preview=True)
+        self.assertEqual(await self.counts(), {"pending": 5})
+        await cycle_with("b-turn")
+        await cycle_with("c-turn")
+        await cycle_with("a-second")
+        await cycle_with("a-third")
+        await cycle_with("a-first")
+        self.assertEqual(await self.counts(), {"processed": 5})
+
+    async def test_failed_curator_does_not_spend_more_gates_on_blocked_session(self):
+        for i in range(4):
+            await _seed_turn(
+                self.inbox, text=f"turn-{i}" * 40, minutes_ago=240 - 40 * i
+            )
+        self.server.queue_chat_error(503, {})
+        report = await self.night().run_cycle()
+        self.assertEqual([r["kind"] for r in self.requests()], ["systemone", "chat"])
+        self.assertEqual(report.extract_manifest.metrics["deferred_after_failure"], 3)
+        self.assertEqual(await self.counts(), {"pending": 4})
+        self.server.request_log.clear()
+        await self.night(maintenance_extract_max_blocks_per_cycle=1).run_cycle()
+        first = self.requests()[0]["state"]["candidates"][0]["content"]
+        self.assertIn("turn-1", first)
+        self.assertEqual(await self.counts(), {"pending": 3, "processed": 1})
+
+    async def test_system_one_refusals_quarantine_whole_batches_without_chat(self):
+        for i in range(6):
+            await _seed_turn(
+                self.inbox, cid=f"sensitive-session-{i}", text="sensitive-body" * 20
+            )
+        op = {"type": "create", "content": "sensitive-proposal", "umo": "qq:private:u1"}
+        queue = [{"id": 9, "status": "pending", "op": op}]
+        await self.plugin.put_kv_data("maintenance_pending_review", queue)
+        blocked = {"error": {"code": 100701, "message": "sensitive-reason"}}
+        for status, body in [(400, blocked), (400, {}), (403, {})]:
+            self.server.queue_decision_error(status, body)
+        with self.assertLogs("astrbot", "INFO") as logs:
+            report = await self.night().run_cycle()
+        metrics = report.extract_manifest.metrics
+        self.assertEqual([r["kind"] for r in self.requests()], ["systemone"] * 3)
+        self.assertEqual(metrics["gate_upstream_refused"], 6)
+        self.assertEqual(metrics["gate_rejected"], 0)
+        self.assertEqual(metrics["gate_unavailable"], 0)
+        self.assertEqual(report.llm_stats["errors"], 3)
+        self.assertEqual(await self.counts(), {"upstream_refused": 6})
+        recent = await self.inbox.fetch_recent_rows_for_umo("qq:private:u1")
+        self.assertEqual(recent, [])
+        self.assertFalse(await self.journal())
+        self.assertEqual(await self.active_docs(), [])
+        saved = await self.plugin.get_kv_data("maintenance_pending_review", None)
+        self.assertEqual(saved, queue)
+        summary = next(line for line in logs.output if "整理周期完成:" in line)
+        for expected in (
+            "选中块=6",
+            "放行=0",
+            "上游拒绝=6",
+            "实际提取块=0",
+            "待处理行=0",
+            "阶段错误=0",
+            "模型错误=3",
+        ):
+            self.assertIn(expected, summary)
+        self.assertNotIn("sensitive-", summary + json.dumps(report.to_dict()))
+        self.server.request_log.clear()
+        await self.night().run_cycle()
+        self.assertEqual(self.server.request_log, [])
+
+    async def test_curator_retries_transport_failures_but_not_refusals(self):
+        from astrbot.core.provider.sources import request_retry
+
+        await _seed_turn(self.inbox)
+        self.server.queue_chat_error(503, {"error": {"message": "unavailable"}})
+        with patch.object(request_retry, "REQUEST_RETRY_ATTEMPTS", 3):
+            temporary = await self.night().run_cycle()
+        self.assertEqual([r["kind"] for r in self.requests()], ["systemone", "chat"])
+        self.assertEqual(temporary.extract_manifest.metrics["curator_unavailable"], 1)
+        self.assertEqual(await self.counts(), {"pending": 1})
+        self.server.queue_chat_error(400, {"error": {"message": "bad request"}})
+        refused = await self.night().run_cycle()
+        self.assertEqual(refused.extract_manifest.metrics["curator_refused"], 1)
+        self.assertEqual(await self.counts(), {"upstream_refused": 1})
+        self.assertEqual(await self.active_docs(), [])
+        self.assertFalse(await self.journal())
 
 
 class ExtractionReliabilityTests(_ExtractionCase):

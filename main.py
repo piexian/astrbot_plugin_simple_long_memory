@@ -43,6 +43,7 @@ from .maintenance.memory_gate import (
     LlmGenerateJudge,
     MemoryGate,
 )
+from .maintenance.runner import format_extract_counts
 from .maintenance.scheduler import MaintenanceScheduler
 from .memory_manager import (
     MemoryManager,
@@ -1898,7 +1899,9 @@ class MemoryPlugin(Star):
         ):
             inbox = getattr(self.memory_mgr, "inbox", None)
             if inbox is not None:
-                await inbox.mark_realtime_extracted(inbox_row_id)
+                await inbox.mark_realtime_extracted(
+                    inbox_row_id, refused=bool(extraction.get("gate_upstream_refused"))
+                )
 
     def _clear_pending_snapshot(self, event: AstrMessageEvent) -> None:
         """取消或报错且无有效回复时仅清除当前事件对应的待匹配请求。"""
@@ -2031,6 +2034,7 @@ class MemoryPlugin(Star):
                 "extraction_performed": performed,
                 "stored": 0,
                 "gate_rejected": 0,
+                "gate_upstream_refused": 0,
                 "gate_unavailable": 0,
             }
             base.update(extra)
@@ -2163,7 +2167,10 @@ class MemoryPlugin(Star):
                 if outcome is not None and outcome.status == "rejected":
                     extraction_done["gate_rejected"] += 1
                     continue
-                if outcome is None or outcome.status == "unavailable":
+                if outcome is not None and outcome.status == "upstream_refused":
+                    extraction_done["gate_upstream_refused"] += 1
+                    continue
+                if outcome is None or not outcome.approved:
                     # 判定失败 fail closed：本条不入库，不中断其余候选
                     extraction_done["gate_unavailable"] += 1
                     continue
@@ -2253,7 +2260,7 @@ class MemoryPlugin(Star):
             logger.debug(
                 "[简单长期记忆] 自动提取完成: snapshots=%s, parsed=%s, "
                 "stored=%s, skipped_empty=%s, skipped_duplicate=%s, "
-                "gate_rejected=%s, gate_unavailable=%s, store_failures=%s, "
+                "gate_rejected=%s, gate_upstream_refused=%s, gate_unavailable=%s, store_failures=%s, "
                 "elapsed_ms=%s",
                 len(snapshots),
                 len(memories),
@@ -2261,6 +2268,7 @@ class MemoryPlugin(Star):
                 skipped_empty_count,
                 skipped_duplicate_count,
                 extraction_done["gate_rejected"],
+                extraction_done["gate_upstream_refused"],
                 extraction_done["gate_unavailable"],
                 store_failures,
                 round((time.monotonic() - extraction_started_at) * 1000),
@@ -2335,6 +2343,8 @@ class MemoryPlugin(Star):
             return None
         if outcome is not None and outcome.status == "rejected":
             return f"Error: memory rejected by admission gate ({outcome.reason})"
+        if outcome is not None and outcome.status == "upstream_refused":
+            return "Error: memory admission refused by upstream provider"
         if outcome is not None and outcome.reason == GATE_DECISION_CONFIG_ERROR:
             return f"Error: {outcome.reason}; check the plugin's Decision provider ID"
         return "Error: memory gate temporarily unavailable, please retry later"
@@ -4248,8 +4258,12 @@ class MemoryPlugin(Star):
         try:
             result = await scheduler.runner.run_test_stage(stage)
         except Exception as e:
-            logger.exception("[简单长期记忆] 后台测试失败: stage=%s", stage)
-            return f"[后台整理测试: {stage}]\n  结果: 失败 ({e})\n  模式: dry-run，无持久化写入"
+            logger.warning(
+                "[简单长期记忆] 后台测试失败: stage=%s, error_type=%s",
+                stage,
+                type(e).__name__,
+            )
+            return f"[后台整理测试: {stage}]\n  结果: 失败 ({type(e).__name__})\n  模式: dry-run，无持久化写入"
 
         report = [f"[后台整理测试: {stage}]", "  模式: dry-run（不执行持久化写入）"]
         purge = result.get("purge")
@@ -4266,18 +4280,10 @@ class MemoryPlugin(Star):
             metrics = extract.get("metrics") or {}
             inbox_stats = metrics.get("inbox") or {}
             report.append(
-                "  extract: 解析 {parsed}，缓冲行 {rows}，产出块 {blocks}，"
-                "闸门通过 {approved}/拒绝 {rejected}/失败 {unavailable}，"
-                "新增 {created}，更新 {updated}".format(
-                    parsed="成功" if extract.get("parsed") else "失败",
-                    rows=inbox_stats.get("rows_fetched", 0),
-                    blocks=metrics.get("blocks", 0),
-                    approved=metrics.get("gate_approved", 0),
-                    rejected=metrics.get("gate_rejected", 0),
-                    unavailable=metrics.get("gate_unavailable", 0),
-                    created=metrics.get("created", 0),
-                    updated=metrics.get("updated", 0),
-                )
+                f"  extract: 解析 {'成功' if extract.get('parsed') else '失败'}，"
+                f"缓冲行 {inbox_stats.get('rows_fetched', 0)}，{format_extract_counts(metrics)}，"
+                f"待处理行={result.get('pending_rows')}，最老时间={result.get('oldest_pending_at') or '—'}，"
+                f"新增提案={metrics.get('created', 0)}，更新提案={metrics.get('updated', 0)}"
             )
         for name in ("organizer", "analyst"):
             manifest = result.get(name)
@@ -4299,9 +4305,11 @@ class MemoryPlugin(Star):
                 ]
                 if name == "organizer":
                     parts.append(
-                        "巡检 {inspected}，merge {merge}，archive {archive}，"
-                        "update {update}".format(
+                        "巡检 {inspected}，上游拒绝 {refused}，预算延期 {deferred}，"
+                        "merge {merge}，archive {archive}，update {update}".format(
                             inspected=metrics.get("inspected", 0),
+                            refused=metrics.get("inspection_upstream_refused", 0),
+                            deferred=metrics.get("inspection_budget_deferred", 0),
                             merge=metrics.get("op_merge", 0),
                             archive=metrics.get("op_archive", 0),
                             update=metrics.get("op_update", 0),
@@ -4309,8 +4317,9 @@ class MemoryPlugin(Star):
                     )
                 else:
                     parts.append(
-                        "link {link}，conflict {conflict}，merge {merge}".format(
+                        "link {link}，conflict {conflict}，merge {merge}，上游拒绝 {refused}".format(
                             link=metrics.get("op_new_link", 0),
+                            refused=metrics.get("upstream_refused", 0),
                             conflict=metrics.get("op_contradiction", 0),
                             merge=metrics.get("op_merge", 0),
                         )
@@ -4338,17 +4347,20 @@ class MemoryPlugin(Star):
             report.append(f"  reviewer: 裁决 {result['reviewer_verdicts_count']}")
         llm_stats = result.get("llm_stats") or {}
         report.append(
-            "  LLM: 调用 {calls}，缓存命中 {cache_hits}，错误 {errors}".format(
+            "  LLM: 调用 {calls}，缓存命中 {cache_hits}，模型错误 {errors}".format(
                 calls=llm_stats.get("calls", 0),
                 cache_hits=llm_stats.get("cache_hits", 0),
                 errors=llm_stats.get("errors", 0),
             )
         )
-        errors = result.get("errors") or []
-        conclusion = (
-            "完成（无阶段错误）" if not errors else f"完成（{len(errors)} 项阶段错误）"
-        )
-        report.append(f"  结论: {conclusion}")
+        stage_errors = result.get("stage_errors")
+        if stage_errors is None:
+            stage_errors = sum(
+                bool(value.get("error"))
+                for value in result.values()
+                if isinstance(value, dict)
+            )
+        report.append(f"  结论: 阶段错误 {stage_errors}")
         return "\n".join(report)
 
     # ==================== LLM 工具 ====================

@@ -67,7 +67,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # 读超时的客户端可能在脚本化应答完成前关闭连接。
+            return
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
@@ -121,11 +125,8 @@ class _Handler(BaseHTTPRequestHandler):
             ):
                 self._reply(400, {"error": "expected state and named questions"})
                 return
-            answers = server.next_decision_answers(path, request)
-            if answers is None:
-                self._reply(500, {"error": "no scripted decision response"})
-                return
-            self._reply(200, {"answers": answers})
+            status, payload = server.next_decision_response(path, request)
+            self._reply(status, payload)
         elif path.endswith("/rerank"):
             status, payload = server.next_rerank_response(request)
             self._reply(status, payload)
@@ -144,6 +145,7 @@ class LocalAstrBotServer(ThreadingHTTPServer):
         self._chat_contents: list[Any] = []
         self._default_chat_content = " {} "
         self._decision_factory = None
+        self._decision_errors: list[tuple[int, dict]] = []
         self._embedding_errors: list[tuple[int, str]] = []
         self._embedding_vectors: dict[str, list[float]] | None = None
         self._rerank_errors: list[tuple[int, str]] = []
@@ -184,18 +186,25 @@ class LocalAstrBotServer(ThreadingHTTPServer):
         self._default_chat_content = content
 
     # ---------- decisions ----------
-    def next_decision_answers(self, path, request):
+    def queue_decision_error(self, status: int, payload: dict) -> None:
+        self._decision_errors.append((status, payload))
+
+    def next_decision_response(self, path, request):
         self.request_log.append(
             {
                 "kind": path.rsplit("/", 1)[-1],
                 "path": path,
                 "model": request.get("model"),
                 "questions": request.get("questions"),
+                "state": request.get("state", request.get("input")),
             }
         )
-        if self._decision_factory is None:
-            return None
-        return self._decision_factory(request)
+        if self._decision_errors:
+            return self._decision_errors.pop(0)
+        answers = self._decision_factory(request) if self._decision_factory else None
+        if answers is None:
+            return 500, {"error": "no scripted decision response"}
+        return 200, {"answers": answers}
 
     def set_decision_factory(self, factory):
         """按请求生成 OpenAI 应答列表或 System One 按题名索引的应答。"""
@@ -340,6 +349,12 @@ def decisions_by_request_probability(probabilities):
         return answers
 
     return factory
+
+
+def approve_gate_request(request):
+    """按本次 HTTP 请求里的四头候选数生成放行应答。"""
+    count = len(request["questions"]) // 4
+    return decisions_by_request_probability([0.95, 0.05, 0.05, 0.05] * count)(request)
 
 
 def start_server():

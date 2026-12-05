@@ -313,6 +313,32 @@ class PluginDecisionProviderTests(RealStackTestCase):
             self.assertEqual(len(questions), 4)
             self.assertEqual({q["type"] for q in questions.values()}, {"noul"})
 
+    async def test_refused_tool_and_realtime_candidates_do_not_write(self):
+        await self.start_stack(
+            with_plugin=True,
+            config={
+                "extraction_provider_id": CHAT_PROVIDER_ID,
+                "extraction_interval": 1,
+                "extraction_min_content_length": 1,
+            },
+        )
+        event = real_message_event(message_str="我每周三游泳")
+        self.server.queue_decision_error(403, {})
+        result = await self.plugin.tool_store(event, "用户每周三游泳")
+        self.assertIn("refused by upstream", result)
+        self.server.queue_chat(
+            json.dumps([{"content": "用户每周三游泳", "subject": "tester"}])
+        )
+        self.server.queue_decision_error(400, {})
+        self.plugin._accumulate_request_snapshot(
+            event, ProviderRequest(prompt=event.message_str)
+        )
+        result = await self.plugin._record_response_and_maybe_extract(event, "记住了")
+        self.assertEqual((result["gate_upstream_refused"], result["stored"]), (1, 0))
+        self.assertEqual(await self.active_docs(), [])
+        kinds = [r["kind"] for r in self.server.request_log]
+        self.assertEqual(kinds, ["decisions", "chat", "decisions"])
+
     async def test_chat_id_is_a_configuration_error_even_with_a_global_decision(self):
         await self.start_stack(
             with_plugin=True, config={"decision_provider_id": CHAT_PROVIDER_ID}

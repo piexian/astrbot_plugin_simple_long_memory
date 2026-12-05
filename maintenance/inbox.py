@@ -11,8 +11,11 @@ import asyncio
 import hashlib
 import inspect
 import json
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import groupby
+from operator import attrgetter
 from typing import Any
 
 from astrbot.api import logger
@@ -26,10 +29,10 @@ INBOX_QUIET_MINUTES = 10
 """末块距当前不足该分钟数且未达字符上限时留待下周期合并。"""
 
 INBOX_MAX_RETRIES = 3
-"""单行提取失败重试上限，超过后不再进入提取，保留到清理。"""
+"""提取输出无效的重试上限；上游拒绝的行不重试。"""
 
 INBOX_RETENTION_DAYS = 14
-"""终态（processed/skipped/放弃的 failed）行超过该天数后由 purge 清理。"""
+"""已处理、跳过、上游拒绝和重试耗尽的行按该天数清理。"""
 
 INBOX_USER_TEXT_MAX_CHARS = 2000
 INBOX_ASSISTANT_BRIEF_MAX_CHARS = 300
@@ -38,6 +41,7 @@ STATUS_PENDING = "pending"
 STATUS_SKIPPED = "skipped"
 STATUS_PROCESSED = "processed"
 STATUS_FAILED = "failed"
+STATUS_UPSTREAM_REFUSED = "upstream_refused"
 
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS maintenance_inbox (
@@ -55,6 +59,15 @@ CREATE TABLE IF NOT EXISTS maintenance_inbox (
     status TEXT NOT NULL DEFAULT 'pending',
     realtime_extracted INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+_CREATE_ROTATION_SQL = """
+CREATE TABLE IF NOT EXISTS maintenance_inbox_rotation (
+    umo TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    last_row_id INTEGER NOT NULL,
+    PRIMARY KEY (umo, conversation_id)
 )
 """
 
@@ -129,6 +142,7 @@ class _InboxRow:
     created_at: datetime
     realtime_extracted: bool
     retry_count: int
+    last_served_id: int = 0
 
 
 def _parse_created_at(raw: str) -> datetime:
@@ -189,13 +203,16 @@ class MaintenanceInbox:
                 from sqlalchemy import text as sa_text
 
                 await session.execute(sa_text(_CREATE_TABLE_SQL))
+                await session.execute(sa_text(_CREATE_ROTATION_SQL))
                 await session.execute(sa_text(_CREATE_PENDING_INDEX_SQL))
                 await session.execute(sa_text(_CREATE_CREATED_INDEX_SQL))
             self._initialized = True
             logger.debug("[简单长期记忆] 后台提取缓冲表就绪")
             return True
         except Exception as e:
-            logger.warning(f"[简单长期记忆] 后台提取缓冲表创建失败: {e}")
+            logger.warning(
+                "[简单长期记忆] 后台提取缓冲表创建失败: %s", type(e).__name__
+            )
             return False
 
     async def append(self, record: InboxRecord) -> int | None:
@@ -240,22 +257,23 @@ class MaintenanceInbox:
                     params,
                 )
                 row_id = int(result.lastrowid or 0)
-            logger.debug(
-                "[简单长期记忆] 轮次已入缓冲: umo=%s, cid=%s, row=%s",
-                record.umo,
-                record.conversation_id,
-                row_id,
-            )
             return row_id
         except Exception as e:
             logger.warning(f"[简单长期记忆] 轮次入缓冲失败: {type(e).__name__}")
             return None
 
-    async def mark_realtime_extracted(self, row_id: int) -> bool:
-        """实时提取已实际完成后标记该行，后台整理只做增量补漏。"""
+    async def mark_realtime_extracted(
+        self, row_id: int, *, refused: bool = False
+    ) -> bool:
+        """记录实际完成的实时提取，并隔离被上游拒绝的本轮来源。"""
         return await self._execute_write(
-            "UPDATE maintenance_inbox SET realtime_extracted = 1 WHERE id = :id",
-            {"id": int(row_id)},
+            "UPDATE maintenance_inbox SET realtime_extracted = 1, "
+            "status = CASE WHEN :refused THEN :terminal ELSE status END WHERE id = :id",
+            {
+                "id": int(row_id),
+                "refused": refused,
+                "terminal": STATUS_UPSTREAM_REFUSED,
+            },
         )
 
     async def _mark_rows_status(self, row_ids: list[int], status: str) -> bool:
@@ -272,8 +290,8 @@ class MaintenanceInbox:
         )
 
     async def mark_rows(self, row_ids: list[int], status: str) -> bool:
-        """提交行终态（processed/skipped）。"""
-        if status not in (STATUS_PROCESSED, STATUS_SKIPPED):
+        """提交无需再次送判的行终态。"""
+        if status not in (STATUS_PROCESSED, STATUS_SKIPPED, STATUS_UPSTREAM_REFUSED):
             return False
         return await self._mark_rows_status(row_ids, status)
 
@@ -333,55 +351,53 @@ class MaintenanceInbox:
         max_chars = max(64, int(max_chars))
         skipped_ids: list[int] = []
 
-        # SQL 排序保证同 (umo, conversation_id) 的行连续且按 id 升序
-        groups: list[tuple[str, list[_InboxRow]]] = []
-        for row in rows:
-            if not UMOInfo.parse(row.umo).is_valid:
-                stats["invalid_umo_skipped"] += 1
-                skipped_ids.append(row.id)
+        sessions: deque[deque[list[_InboxRow]]] = deque()
+        for (umo, _), group in groupby(rows, key=attrgetter("umo", "conversation_id")):
+            group_rows = list(group)
+            if not UMOInfo.parse(umo).is_valid:
+                stats["invalid_umo_skipped"] += len(group_rows)
+                skipped_ids.extend(row.id for row in group_rows)
                 continue
-            group_key = f"{row.umo}:{row.conversation_id}"
-            if groups and groups[-1][0] == group_key:
-                groups[-1][1].append(row)
-            else:
-                groups.append((group_key, [row]))
-
-        for _, group_rows in groups:
-            if stats["block_cap_reached"]:
-                break
             blocks = self._split_group(group_rows, gap, max_chars)
-            if not blocks:
-                continue
-            last_row = group_rows[-1]
-            last_block_chars = sum(len(render_turn_line(row)) for row in blocks[-1])
-            hold_last = (
-                current - last_row.created_at < quiet and last_block_chars < max_chars
-            )
-            if hold_last:
-                blocks = blocks[:-1]
+            size_split = self._size_split_blocks(blocks, gap)
+            if (
+                current - group_rows[-1].created_at < quiet
+                and sum(len(render_turn_line(row)) for row in blocks[-1]) < max_chars
+            ):
+                blocks.pop()
                 stats["blocks_held_quiet"] += 1
-            size_split_blocks = self._size_split_blocks(blocks, gap)
-            for block_index, block_rows in enumerate(blocks):
-                if len(result["blocks"]) >= max(1, int(max_blocks)):
-                    stats["block_cap_reached"] = True
-                    logger.info(
-                        "[简单长期记忆] 缓冲切块达上限: max=%s，剩余块下周期处理",
-                        max_blocks,
-                    )
-                    break
-                block = self._build_block(group_rows[0], block_rows)
+
+            eligible = deque()
+            for index, block_rows in enumerate(blocks):
                 if (
-                    block.user_chars < max(0, int(min_user_chars))
-                    and block_index not in size_split_blocks
+                    index not in size_split
+                    and sum(len(row.user_text) for row in block_rows) < min_user_chars
                 ):
                     stats["blocks_skipped_short"] += 1
                     skipped_ids.extend(row.id for row in block_rows)
-                    continue
-                result["blocks"].append(block)
-                stats["blocks_emitted"] += 1
+                else:
+                    eligible.append(block_rows)
+            if eligible:
+                cursor = group_rows[0].last_served_id
+                eligible.rotate(-sum(block[0].id <= cursor for block in eligible))
+                sessions.append(eligible)
 
-        if commit and skipped_ids:
-            await self.mark_rows(skipped_ids, STATUS_SKIPPED)
+        limit = max(1, int(max_blocks))
+        while sessions and len(result["blocks"]) < limit:
+            session_blocks = sessions.popleft()
+            block_rows = session_blocks.popleft()
+            result["blocks"].append(self._build_block(block_rows[0], block_rows))
+            if session_blocks:
+                sessions.append(session_blocks)
+        stats["blocks_emitted"] = len(result["blocks"])
+        stats["block_cap_reached"] = bool(sessions)
+
+        if (
+            commit
+            and skipped_ids
+            and not await self.mark_rows(skipped_ids, STATUS_SKIPPED)
+        ):
+            raise RuntimeError("inbox skip failed")
         logger.debug(
             "[简单长期记忆] 缓冲切块完成: fetched=%s, emitted=%s, short=%s, "
             "quiet=%s, invalid_umo=%s, cap=%s",
@@ -393,6 +409,43 @@ class MaintenanceInbox:
             stats["block_cap_reached"],
         )
         return result
+
+    async def record_attempts(self, blocks: list[ConversationBlock]) -> None:
+        """记录实际送判顺序；替换后的 rowid 决定该会话下次的轮转顺序。"""
+        from sqlalchemy import text
+
+        vec_db = await self._ready_vec_db()
+        async with (
+            self._write_lock,
+            vec_db.document_storage.get_session() as session,
+            session.begin(),
+        ):
+            await session.execute(
+                text(
+                    "INSERT OR REPLACE INTO maintenance_inbox_rotation "
+                    "(umo, conversation_id, last_row_id) VALUES (:umo, :cid, :row)"
+                ),
+                [
+                    {"umo": b.umo, "cid": b.conversation_id, "row": b.last_id}
+                    for b in blocks
+                ],
+            )
+
+    async def backlog(self) -> tuple[int, str | None]:
+        """统计仍可提取的缓冲行及最早写入时间。"""
+        from sqlalchemy import text
+
+        vec_db = await self._ready_vec_db()
+        async with vec_db.document_storage.get_session() as session:
+            result = await session.execute(
+                text(
+                    "SELECT COUNT(*), MIN(created_at) FROM maintenance_inbox "
+                    "WHERE status IN ('pending', 'failed') AND retry_count < :cap"
+                ),
+                {"cap": INBOX_MAX_RETRIES},
+            )
+            count, oldest = result.one()
+        return count, _parse_created_at(oldest).isoformat() if oldest else None
 
     async def clear_all(self) -> int | None:
         """清空缓冲表，返回删除行数；失败返回 None。"""
@@ -408,6 +461,7 @@ class MaintenanceInbox:
             ):
                 from sqlalchemy import text as sa_text
 
+                await session.execute(sa_text("DELETE FROM maintenance_inbox_rotation"))
                 result = await session.execute(sa_text("DELETE FROM maintenance_inbox"))
                 return max(0, result.rowcount or 0)
         except Exception as e:
@@ -428,7 +482,7 @@ class MaintenanceInbox:
             datetime.now(timezone.utc) - timedelta(days=max(0, int(retention_days)))
         ).isoformat()
         terminal_clause = (
-            f"status IN ('{STATUS_PROCESSED}', '{STATUS_SKIPPED}') "
+            f"status IN ('{STATUS_PROCESSED}', '{STATUS_SKIPPED}', '{STATUS_UPSTREAM_REFUSED}') "
             f"OR (status = '{STATUS_FAILED}' AND retry_count >= {INBOX_MAX_RETRIES})"
         )
         try:
@@ -464,6 +518,12 @@ class MaintenanceInbox:
                     {"cutoff": cutoff},
                 )
                 result["purged"] = max(0, deleted.rowcount or 0)
+                await session.execute(
+                    sa_text(
+                        "DELETE FROM maintenance_inbox_rotation WHERE last_row_id NOT IN "
+                        "(SELECT id FROM maintenance_inbox)"
+                    )
+                )
         except Exception as e:
             logger.warning(f"[简单长期记忆] 缓冲表清理失败: {type(e).__name__}")
         if result["purged"]:
@@ -477,7 +537,7 @@ class MaintenanceInbox:
     async def fetch_recent_rows_for_umo(
         self, umo: str, limit: int = 10
     ) -> list[_InboxRow]:
-        """按 UMO 读取最近的缓冲行（任意状态），供核验工具补上下文。"""
+        """按 UMO 读取可用于核验的近期缓冲行，排除上游拒绝的输入。"""
         if not self._initialized or not umo:
             return []
         try:
@@ -493,7 +553,8 @@ class MaintenanceInbox:
                             "conversation_id, sender_id, sender_name, user_text, "
                             "assistant_brief, created_at, realtime_extracted, "
                             "retry_count FROM maintenance_inbox "
-                            "WHERE umo = :umo ORDER BY id DESC LIMIT :limit"
+                            "WHERE umo = :umo AND status != 'upstream_refused' "
+                            "ORDER BY id DESC LIMIT :limit"
                         ),
                         {"umo": str(umo), "limit": max(1, int(limit))},
                     )
@@ -545,7 +606,7 @@ class MaintenanceInbox:
             return {}
 
     async def _fetch_rows(self, max_retries: int) -> list[_InboxRow]:
-        """拉取可提取行：pending 或重试额度内的 failed，按 (umo, cid, id) 排序。"""
+        """优先读取最久未送判的会话，每个会话内部仍按原始行序切块。"""
         try:
             vec_db = await self._ready_vec_db()
             doc_storage = vec_db.document_storage
@@ -558,10 +619,11 @@ class MaintenanceInbox:
                             "SELECT id, umo, platform_id, session_type, session_id, "
                             "conversation_id, sender_id, sender_name, user_text, "
                             "assistant_brief, created_at, realtime_extracted, "
-                            "retry_count FROM maintenance_inbox "
-                            "WHERE status IN ('pending', 'failed') "
+                            "retry_count, COALESCE(r.last_row_id, 0) AS last_served_id "
+                            "FROM maintenance_inbox LEFT JOIN maintenance_inbox_rotation r "
+                            "USING (umo, conversation_id) WHERE status IN ('pending', 'failed') "
                             "AND retry_count < :max_retries "
-                            "ORDER BY umo, conversation_id, id"
+                            "ORDER BY COALESCE(r.rowid, 0), umo, conversation_id, id"
                         ),
                         {"max_retries": max(1, int(max_retries))},
                     )
@@ -581,12 +643,12 @@ class MaintenanceInbox:
                         created_at=_parse_created_at(row.created_at),
                         realtime_extracted=bool(row.realtime_extracted),
                         retry_count=int(row.retry_count),
+                        last_served_id=int(row.last_served_id),
                     )
                     for row in rows
                 ]
         except Exception as e:
-            logger.warning(f"[简单长期记忆] 缓冲表读取失败: {type(e).__name__}")
-            return []
+            raise RuntimeError("inbox read failed") from e
 
     @staticmethod
     def _size_split_blocks(blocks: list[list[_InboxRow]], gap: timedelta) -> set[int]:

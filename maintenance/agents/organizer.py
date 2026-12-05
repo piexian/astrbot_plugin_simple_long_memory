@@ -16,16 +16,21 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ..decision_provider import UpstreamRefused
 from ..llm import MaintenanceLLM
 from ..memory_gate import (
+    GATE_BUDGET_EXHAUSTED,
     GATE_CONTENT_MAX_CHARS,
+    GATE_DECISION_CONFIG_ERROR,
     GATE_HEADS,
     GateCandidate,
     MemoryGate,
     build_maintenance_gate,
+    gate_batches,
 )
 from ..persona import PersonaSummaryProvider
 from ..prompts import ORGANIZER_CLEANING_PROMPT, build_prompt
+from ..refusals import RefusedCandidates
 from ..relations import valid_unit_number
 from ..verifier import VerificationTask
 
@@ -73,6 +78,7 @@ class OrganizerAgent:
         *,
         gate: MemoryGate | None = None,
         persona_provider: PersonaSummaryProvider | None = None,
+        refusals: RefusedCandidates | None = None,
     ) -> None:
         self._context = context
         self._memory_mgr = memory_mgr
@@ -86,6 +92,7 @@ class OrganizerAgent:
         # 宿主传入周期内复用的闸门与人格读取器；单测直接构造时按同样规则自建
         self._gate = gate
         self._persona_provider = persona_provider
+        self._refusals = refusals or RefusedCandidates()
 
     async def run(self, owner_filter: dict[str, Any] | None = None) -> dict[str, Any]:
         """运行整理师，返回 manifest。
@@ -118,6 +125,10 @@ class OrganizerAgent:
             "inspected": 0,
             "inspection_kept": 0,
             "inspection_unavailable": 0,
+            "inspection_upstream_refused": 0,
+            "inspection_budget_deferred": 0,
+            "refusal_skipped": 0,
+            "merge_upstream_refused": 0,
             "verification_tasks": [],
         }
         memories = await self._get_active_memories(owner_filter)
@@ -133,14 +144,17 @@ class OrganizerAgent:
             manifest["vector_missing"],
         )
 
+        await self._refusals.load()
+        eligible = [m for m in memories if not self._refusals.contains(m)]
+        manifest["refusal_skipped"] = len(memories) - len(eligible)
         consumed_uris: set[str] = set()
-        if len(memories) >= 2:
-            consumed_uris = await self._run_merge_channel(manifest, memories)
+        if len(eligible) >= 2:
+            consumed_uris = await self._run_merge_channel(manifest, eligible)
         else:
             manifest["notes"] = "记忆数量不足，跳过相似合并"
 
         # 单条存量巡检不受 len<2 限制；单条记忆也能评估
-        await self._run_inspection(manifest, memories, consumed_uris)
+        await self._run_inspection(manifest, eligible, consumed_uris)
 
         logger.debug(
             "[简单长期记忆] 整理师完成: candidates=%s, merge=%s, inspected=%s, "
@@ -178,12 +192,22 @@ class OrganizerAgent:
                 logger.warning("[简单长期记忆] 整理师 LLM 调用已达上限，跳剩余候选")
                 break
 
-            verdict = await self._llm.judge_relation(
-                text_a=mem_a["content"],
-                text_b=mem_b["content"],
-                cosine=cosine,
-                model_id=self._config.get("maintenance_model_id", ""),
-            )
+            if self._refusals.contains(mem_a, mem_b):
+                continue
+            try:
+                verdict = await self._llm.judge_relation(
+                    text_a=mem_a["content"],
+                    text_b=mem_b["content"],
+                    cosine=cosine,
+                    model_id=self._config.get("maintenance_model_id", ""),
+                )
+            except UpstreamRefused:
+                manifest["merge_upstream_refused"] += 1
+                consumed_uris.update((mem_a["uri"], mem_b["uri"]))
+                await self._refusals.remember(
+                    [self._refusals.signature(m) for m in (mem_a, mem_b)]
+                )
+                continue
             manifest["llm_calls"] = self._llm.calls
 
             if verdict.verdict == "merge":
@@ -221,39 +245,54 @@ class OrganizerAgent:
         gate = self._gate or build_maintenance_gate(
             self._context, self._llm, self._config
         )
-        outcomes = await gate.evaluate(
-            [
-                GateCandidate(
-                    candidate_id=mem["uri"],
-                    content=str(mem["content"]),
-                    evidence=self._inspection_evidence(mem),
-                )
-                for mem in batch
-            ]
+        by_uri = {mem["uri"]: mem for mem in batch}
+        candidates = (
+            GateCandidate(
+                mem["uri"], str(mem["content"]), self._inspection_evidence(mem)
+            )
+            for mem in batch
         )
-        cleaning: list[dict[str, Any]] = []
-        for mem in batch:
-            outcome = outcomes.get(mem["uri"])
-            if outcome is None or not outcome.approved:
-                if outcome is not None and outcome.status == "rejected":
-                    cleaning.append(mem)
+        for group in gate_batches(candidates):
+            if not self._llm.remaining_calls:
+                manifest["inspection_budget_deferred"] += len(group)
+                manifest["inspection_unavailable"] += len(group)
+                continue
+            outcomes = await gate.evaluate(group)
+            cleaning = []
+            refused = []
+            for uri, outcome in outcomes.items():
+                if outcome.approved:
+                    manifest["inspection_kept"] += 1
+                elif outcome.status == "rejected":
+                    cleaning.append(by_uri[uri])
+                elif outcome.status == "upstream_refused":
+                    refused.append(by_uri[uri])
                 else:
-                    # 闸门不可用：fail closed 保留
+                    if outcome.reason == GATE_DECISION_CONFIG_ERROR:
+                        manifest["error"] = GATE_DECISION_CONFIG_ERROR
                     manifest["inspection_unavailable"] += 1
-                    continue
-            else:
-                manifest["inspection_kept"] += 1
-        if not cleaning:
-            return
-
-        if self._llm.remaining_calls <= 0:
-            logger.info("[简单长期记忆] 巡检清洗预算耗尽，候选留待下周期")
-            manifest["inspection_unavailable"] += len(cleaning)
-            return
-        decisions = await self._clean_batch(cleaning, outcomes)
+                    if outcome.reason == GATE_BUDGET_EXHAUSTED:
+                        manifest["inspection_budget_deferred"] += 1
+            if refused:
+                await self._remember_refused(manifest, refused)
+            if not cleaning:
+                continue
+            if not self._llm.remaining_calls:
+                manifest["inspection_budget_deferred"] += len(cleaning)
+                manifest["inspection_unavailable"] += len(cleaning)
+                continue
+            try:
+                decisions = await self._clean_batch(cleaning, outcomes)
+            except UpstreamRefused:
+                await self._remember_refused(manifest, cleaning)
+                continue
+            for mem in cleaning:
+                self._apply_cleaning_decision(manifest, mem, decisions.get(mem["uri"]))
         manifest["llm_calls"] = self._llm.calls
-        for mem in cleaning:
-            self._apply_cleaning_decision(manifest, mem, decisions.get(mem["uri"]))
+
+    async def _remember_refused(self, manifest: dict, memories: list[dict]) -> None:
+        manifest["inspection_upstream_refused"] += len(memories)
+        await self._refusals.remember([self._refusals.signature(m) for m in memories])
 
     def _select_inspection_batch(
         self, memories: list[dict[str, Any]]
@@ -439,7 +478,7 @@ class OrganizerAgent:
                     break
                 offset += page_size
         except Exception as e:
-            logger.warning(f"[简单长期记忆] 拉取记忆列表失败: {e}")
+            logger.warning("[简单长期记忆] 拉取记忆列表失败: %s", type(e).__name__)
         return all_memories
 
     async def _screen_merge_candidates(
@@ -528,6 +567,6 @@ class OrganizerAgent:
         except ImportError:
             logger.warning("[简单长期记忆] numpy 不可用，跳过向量预筛")
         except Exception as e:
-            logger.warning(f"[简单长期记忆] 向量预筛失败: {e}")
+            logger.warning("[简单长期记忆] 向量预筛失败: %s", type(e).__name__)
 
         return candidates

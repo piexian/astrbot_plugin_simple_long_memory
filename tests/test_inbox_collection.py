@@ -298,6 +298,20 @@ class RealtimeExtractionMarkTests(_RealChainCase):
         self.assertFalse(rows[1].realtime_extracted)
         self.assertEqual(self.server.request_log, [])
 
+    async def test_refused_realtime_turn_is_not_requeued_for_background(self):
+        await self.load_plugin_decision_provider()
+        self.server.queue_chat(
+            json.dumps([{"content": "用户每周游泳", "subject": "tester"}])
+        )
+        self.server.queue_decision_error(400, {})
+        await self._turn_with_request("我每周游泳")
+        self.assertEqual(await self.inbox.status_counts(), {"upstream_refused": 1})
+        self.assertEqual(await self._rows(), [])
+        self.assertEqual(await self.active_docs(), [])
+        kinds = [r["kind"] for r in self.server.request_log]
+        self.assertEqual(kinds, ["chat", "systemone"])
+        self.assertTrue((await self.inbox.export_all())[0]["realtime_extracted"])
+
 
 class MemoryStoreToolGateRealChainTests(_RealChainCase):
     async def _gate(self, content="用户每周三都去打羽毛球"):

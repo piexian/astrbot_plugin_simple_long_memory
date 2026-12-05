@@ -20,6 +20,7 @@ from real_stack import (
     PLUGIN_DECISION_PROVIDER_ID,
     MemoryPlugin,
     RealStackTestCase,
+    approve_gate_request,
     decisions_by_request_choices,
     decisions_by_request_probability,
     make_memory_meta,
@@ -30,6 +31,7 @@ from maintenance.agents.organizer import OrganizerAgent
 from maintenance.agents.reviewer import ReviewerAgent
 from maintenance.inbox import InboxRecord
 from maintenance.persona import PersonaSummaryProvider
+from maintenance.refusals import REFUSALS_KEY
 from maintenance.runner import AgentManifest, MaintenanceReport, MaintenanceRunner
 from maintenance.verifier import (
     VERIFICATION_BUDGET_RESERVE,
@@ -214,14 +216,18 @@ class OrganizerInspectionTests(_CurationCase):
         gate = [_gate_result(risky, durable=0.2)]
         gate.append(_gate_result(emotional, durable=0.3))
         gate.append(_gate_result(receipt, durable=0.1))
-        self.server.queue_chat(_gate_results(gate))
         # archive 中标、update 改写与原文相同、archive 置信度 NaN：都只产出提案
         archive_risky = _action(risky, "archive", "改写 bot 人格")
         rewrite = _action(emotional, "update", "中性化改写")
         rewrite["new_content"] = text
         nan_confidence = _action(receipt, "archive", "一次性任务回执")
         nan_confidence["confidence"] = float("nan")
-        self.server.queue_chat(_results(archive_risky, rewrite, nan_confidence))
+        self.server.queue_chat(
+            _gate_results([gate[0], gate[2]]),
+            _results(archive_risky, nan_confidence),
+            _gate_results([gate[1]]),
+            _results(rewrite),
+        )
         manifest = await _agent(OrganizerAgent, self, self.make_llm()).run()
         self.assertEqual(manifest["inspected"], 3)
         self.assertEqual(len(manifest["archive"]), 1)
@@ -267,6 +273,59 @@ class OrganizerInspectionTests(_CurationCase):
         # 它们会因结果缺失被计为不可用（fail closed 保留）
         self.assertEqual(manifest["inspection_unavailable"], 0)
         self.assertEqual(len(_chat_prompts(self.server)), 2)
+
+    async def test_twenty_inspections_bound_questions_and_effective_input(self):
+        memories = [
+            self.memory(
+                f"facts://m{i:02d}", "巡检" * (950 if i < 2 else 150), recall=30 - i
+            )
+            for i in range(20)
+        ]
+        await self.start_stack(memories=memories)
+        await self.load_plugin_decision_provider()
+        self.server.request_log.clear()
+        self.server.set_decision_factory(approve_gate_request)
+        runner = self.runner(
+            decision_provider_id=PLUGIN_DECISION_PROVIDER_ID,
+            maintenance_organizer_merge_batch_size=1,
+        )
+        manifest = await runner._run_organizer()
+        self.assertEqual(manifest.metrics["inspection_kept"], 20)
+        sizes = []
+        for r in self.server.request_log:
+            self.assertEqual(r["kind"], "systemone")
+            items = r["state"]["candidates"]
+            sizes.append(len(items))
+            self.assertLessEqual(len(r["questions"]), 8)
+            size = sum(len(c["content"]) + len(c["evidence"]) for c in items)
+            self.assertLessEqual(size, 2800)
+        self.assertEqual(sizes[0], 1)
+        self.assertIn(2, sizes)
+
+    async def test_refused_inspections_stop_before_cleaning_and_analysis(self):
+        memories = [
+            self.memory(f"facts://private-{i}", f"private-text-{i}") for i in range(2)
+        ]
+        await self.start_stack(with_plugin=True, memories=memories)
+        self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
+        self.server.request_log.clear()
+        self.server.queue_decision_error(400, {})
+        config = {
+            "maintenance_extract_enabled": False,
+            "maintenance_organizer_merge_batch_size": 1,
+            "auto_purge_enabled": False,
+        }
+        report = await self.runner(kv=True, **config).run_cycle()
+        metrics = report.organizer_manifest.metrics
+        self.assertEqual(metrics["inspection_upstream_refused"], 2)
+        self.assertEqual(metrics["verification_needed"], 0)
+        self.assertEqual(report.analyst_manifest.operations, [])
+        self.assertEqual(report.executed_ops, 0)
+        self.assertEqual([r["kind"] for r in self.server.request_log], ["decisions"])
+        self.server.request_log.clear()
+        await self.runner(kv=True, **config).run_cycle()
+        self.assertEqual(self.server.request_log, [])
+        self.assertEqual(len(await self.active_docs()), 2)
 
     async def test_inspection_prioritizes_automated_report_and_telemetry_noise(self):
         memories = [
@@ -482,6 +541,55 @@ class AnalystChineseClassificationTests(_CurationCase):
             [(r["kind"], r["model"]) for r in self.server.request_log],
             [("systemone", PLUGIN_DECISION_MODEL), ("chat", "test-model")],
         )
+
+    async def test_openai_refusal_is_not_a_fallback_pair_and_survives_restart(self):
+        from astrbot.core import sp
+
+        await self.start_stack(
+            with_plugin=True,
+            memories=[
+                self.memory("facts://private-a", "private-text-a"),
+                self.memory("facts://private-b", "private-text-b"),
+            ],
+        )
+        self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
+        self.server.set_decision_factory(
+            lambda req: [
+                {"name": q["name"], "type": "refusal"} for q in req["questions"]
+            ]
+        )
+        self.server.request_log.clear()
+        config = {
+            "maintenance_extract_enabled": False,
+            "maintenance_organizer_enabled": False,
+            "auto_purge_enabled": False,
+        }
+        preview = await self.runner(kv=True, **config).run_test_stage("analyst")
+        self.assertEqual(preview["analyst"]["metrics"]["upstream_refused"], 1)
+        self.assertIsNone(await self.plugin.get_kv_data(REFUSALS_KEY, None))
+        report = await self.runner(kv=True, **config).run_cycle()
+        metrics = report.analyst_manifest.metrics
+        self.assertEqual(metrics["upstream_refused"], 1)
+        self.assertEqual(metrics["chat_fallback_calls"], 0)
+        self.assertEqual(metrics["verification_needed"], 0)
+        self.assertEqual(report.executed_ops, 0)
+        self.assertEqual(report.analyst_manifest.operations, [])
+        keys = await self.plugin.get_kv_data(REFUSALS_KEY, [])
+        self.assertEqual(len(keys), 1)
+        self.assertRegex(keys[0], r"^[0-9a-f]{64}$")
+
+        await sp.flush()
+        stored = await sp.db_helper.get_preference(
+            "plugin", self.plugin.plugin_id, REFUSALS_KEY
+        )
+        self.assertEqual(stored.value["val"], keys)
+        retry = await self.runner(kv=True, **config).run_cycle()
+        self.assertEqual(retry.analyst_manifest.metrics["refusal_skipped"], 1)
+        kinds = [r["kind"] for r in self.server.request_log]
+        self.assertEqual(kinds, ["decisions", "decisions"])
+        links = await self.mgr._link_manager.get_links_for_uri("facts://private-a")
+        self.assertEqual(links, [])
+        self.assertIsNone(await self.plugin.get_kv_data(QUEUE_KEY, None))
 
     async def test_decision_conflict_orients_by_time(self):
         memories = [

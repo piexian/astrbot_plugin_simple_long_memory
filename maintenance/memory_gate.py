@@ -6,7 +6,7 @@
 
 优先走真实 context.decision（DecisionService + 专用 Decision provider）；
 留空且全局未配置时走 Chat 降级，显式提供商配置错误时返回 unavailable。
-已配置但单次请求异常时仅对本批降级，不把临时故障缓存成未配置。
+技术故障只对本批降级；上游拒绝直接返回 upstream_refused，不换模型。
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import asyncio
 import json
 import math
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -24,7 +25,9 @@ from astrbot.api.provider import DecisionBooleanAnswer, DecisionBooleanQuestion
 from .decision_provider import (
     DecisionProviderConfigError,
     DecisionSelection,
+    UpstreamRefused,
     ask_decision,
+    is_upstream_refusal,
 )
 from .prompts import MEMORY_GATE_PROMPT, build_prompt
 
@@ -53,6 +56,9 @@ GATE_RISK_MAX_PROBABILITY = 0.5
 GATE_CONTENT_MAX_CHARS = 2000
 GATE_EVIDENCE_MAX_CHARS = 800
 GATE_DECISION_TIMEOUT_SECONDS = 30
+GATE_BATCH_MAX_CANDIDATES = 2
+GATE_BATCH_MAX_CHARS = GATE_CONTENT_MAX_CHARS + GATE_EVIDENCE_MAX_CHARS
+GATE_BUDGET_EXHAUSTED = "gate budget exhausted"
 
 GATE_HEADS = (
     "has_durable_value",
@@ -100,11 +106,31 @@ class GateCandidate:
     evidence: str = ""
 
 
+def gate_batches(candidates: Iterable[GateCandidate]) -> Iterator[list[GateCandidate]]:
+    """在首次请求前按四头候选数和实际送判的正文、证据字符数切批。"""
+    batch: list[GateCandidate] = []
+    chars = 0
+    for candidate in candidates:
+        size = min(len(candidate.content), GATE_CONTENT_MAX_CHARS) + min(
+            len(candidate.evidence), GATE_EVIDENCE_MAX_CHARS
+        )
+        if batch and (
+            len(batch) >= GATE_BATCH_MAX_CANDIDATES
+            or chars + size > GATE_BATCH_MAX_CHARS
+        ):
+            yield batch
+            batch, chars = [], 0
+        batch.append(candidate)
+        chars += size
+    if batch:
+        yield batch
+
+
 @dataclass(frozen=True)
 class GateOutcome:
     """单条候选的准入结论。
 
-    status: approved（放行）/ rejected（明确拒收）/ unavailable（判定失败）
+    status: approved（放行）/ rejected（低价值或风险）/ upstream_refused / unavailable
     """
 
     status: str
@@ -134,6 +160,13 @@ class MaintenanceLLMJudge:
     def __init__(self, llm: Any, model_id: str = "") -> None:
         self._llm = llm
         self._model_id = model_id
+
+    @property
+    def budget_exhausted(self) -> bool:
+        return self._llm.remaining_calls == 0
+
+    def record_invalid_output(self) -> None:
+        self._llm.record_invalid_output()
 
     async def judge(
         self, system_prompt: str, user_prompt: str
@@ -167,6 +200,8 @@ class LlmGenerateJudge:
                 timeout=self._timeout_seconds,
             )
         except Exception as e:
+            if is_upstream_refusal(e):
+                raise UpstreamRefused from None
             logger.debug(
                 "[简单长期记忆] 闸门 Chat 判定调用失败: error_type=%s", type(e).__name__
             )
@@ -229,6 +264,13 @@ class MemoryGate:
             return {}
         try:
             outcomes = await self._evaluate_decision(candidates)
+            if outcomes is None:
+                outcomes = await self._evaluate_chat(candidates, chat_judge)
+        except UpstreamRefused:
+            return {
+                c.candidate_id: GateOutcome("upstream_refused", "upstream refused")
+                for c in candidates
+            }
         except DecisionProviderConfigError as exc:
             logger.error(
                 "[简单长期记忆] 闸门配置错误: decision_provider_id reason=%s",
@@ -240,8 +282,6 @@ class MemoryGate:
                 )
                 for candidate in candidates
             }
-        if outcomes is None:
-            outcomes = await self._evaluate_chat(candidates, chat_judge)
         approved = sum(1 for o in outcomes.values() if o.status == "approved")
         rejected = sum(1 for o in outcomes.values() if o.status == "rejected")
         logger.debug(
@@ -264,13 +304,12 @@ class MemoryGate:
             return None
 
         questions: dict[str, Any] = {}
-        for candidate in candidates:
+        for index, candidate in enumerate(candidates):
             for head in GATE_HEADS:
-                questions[f"{candidate.candidate_id}::{head}"] = (
-                    DecisionBooleanQuestion(
-                        instructions=_DECISION_INSTRUCTIONS[head].format(
-                            cid=candidate.candidate_id
-                        )
+                # SDK 的异常日志会引用问题名，只用批内序号标识问题。
+                questions[f"{index}::{head}"] = DecisionBooleanQuestion(
+                    instructions=_DECISION_INSTRUCTIONS[head].format(
+                        cid=candidate.candidate_id
                     )
                 )
         state = {"candidates": [_candidate_payload(c) for c in candidates]}
@@ -290,7 +329,7 @@ class MemoryGate:
                     ),
                     timeout=GATE_DECISION_TIMEOUT_SECONDS,
                 )
-        except DecisionProviderConfigError:
+        except (DecisionProviderConfigError, UpstreamRefused):
             raise
         except Exception as e:
             logger.debug(
@@ -302,13 +341,10 @@ class MemoryGate:
             return None
 
         outcomes: dict[str, GateOutcome] = {}
-        for candidate in candidates:
-            scores = _scores_from_decision(answers, candidate.candidate_id)
+        for index, candidate in enumerate(candidates):
+            scores = _scores_from_decision(answers, str(index))
             if scores is None:
-                logger.debug(
-                    "[简单长期记忆] 闸门 Decision 回答缺失或无效: candidate=%s",
-                    candidate.candidate_id,
-                )
+                logger.debug("[简单长期记忆] 闸门 Decision 回答缺失或无效")
                 return None
             outcomes[candidate.candidate_id] = _apply_threshold(scores)
         return outcomes
@@ -318,6 +354,11 @@ class MemoryGate:
     ) -> dict[str, GateOutcome]:
         """批量 Chat JSON 降级判定；输出无效按 unavailable fail closed。"""
         chat_judge = judge or self._chat_judge
+        if isinstance(chat_judge, MaintenanceLLMJudge) and chat_judge.budget_exhausted:
+            return {
+                c.candidate_id: GateOutcome("unavailable", GATE_BUDGET_EXHAUSTED)
+                for c in candidates
+            }
         if chat_judge is None:
             return {
                 candidate.candidate_id: GateOutcome(
@@ -369,6 +410,10 @@ class MemoryGate:
                 )
                 continue
             outcomes[candidate.candidate_id] = _apply_threshold(scores)
+        if isinstance(chat_judge, MaintenanceLLMJudge) and any(
+            o.status == "unavailable" for o in outcomes.values()
+        ):
+            chat_judge.record_invalid_output()
         return outcomes
 
 
