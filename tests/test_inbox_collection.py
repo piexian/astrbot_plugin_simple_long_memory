@@ -20,6 +20,7 @@ from real_stack import (
     RealStackTestCase,
     real_message_event,
 )
+from sqlalchemy import text as sa_text
 
 from maintenance.inbox import INBOX_MAX_RETRIES, InboxRecord
 
@@ -275,7 +276,7 @@ class RealtimeExtractionMarkTests(_RealChainCase):
     async def _turn_with_request(self, message_str):
         event = real_message_event(message_str=message_str)
         request = ProviderRequest(prompt=message_str)
-        self.plugin._accumulate_request_snapshot(event, request)
+        await self.plugin.inject_memories(event, request)
         messages = [Message(role="user", content=message_str)]
         await self._turn(event, messages)
         return event
@@ -297,6 +298,20 @@ class RealtimeExtractionMarkTests(_RealChainCase):
         self.assertEqual(len(rows), 2)
         self.assertFalse(rows[1].realtime_extracted)
         self.assertEqual(self.server.request_log, [])
+
+    async def test_refused_realtime_turn_is_not_requeued_for_background(self):
+        await self.load_plugin_decision_provider()
+        self.server.queue_chat(
+            json.dumps([{"content": "用户每周游泳", "subject": "tester"}])
+        )
+        self.server.queue_decision_error(400, {})
+        await self._turn_with_request("我每周游泳")
+        self.assertEqual(await self.inbox.status_counts(), {"upstream_refused": 1})
+        self.assertEqual(await self._rows(), [])
+        self.assertEqual(await self.active_docs(), [])
+        kinds = [r["kind"] for r in self.server.request_log]
+        self.assertEqual(kinds, ["chat", "systemone"])
+        self.assertTrue((await self.inbox.export_all())[0]["realtime_extracted"])
 
 
 class MemoryStoreToolGateRealChainTests(_RealChainCase):
@@ -332,7 +347,16 @@ class InboxAggregationTests(_RealChainCase):
         row_id = await self.inbox.append(_inbox_row(created_at, brief=brief, **fields))
         self.assertIsNotNone(row_id)
         if realtime:
-            self.assertTrue(await self.inbox.mark_realtime_extracted(row_id))
+            async with (
+                self.mgr.vec_db.document_storage.get_session() as session,
+                session.begin(),
+            ):
+                await session.execute(
+                    sa_text(
+                        "UPDATE maintenance_inbox SET realtime_extracted = 1 WHERE id = :id"
+                    ),
+                    {"id": row_id},
+                )
         return row_id
 
     async def _collect(self, **overrides):

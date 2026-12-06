@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 import inspect
+import json
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 
 if TYPE_CHECKING:
-    pass
+    from collections.abc import AsyncGenerator
 
 # 关联类型
 RELATION_RELATED = "related"  # 主题/场景相关
@@ -120,6 +121,82 @@ class MemoryLinkManager:
         except Exception as e:
             logger.warning(f"[简单长期记忆] 添加关联失败: {e}")
             return False
+
+    async def iter_recall_neighbors(
+        self, seed_uris: list[str], primary_uris: list[str]
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """按最高有效边分数遍历一跳邻居，分批读取活跃端点。"""
+        from sqlalchemy import bindparam, text
+
+        ranked_neighbors = text("""
+            WITH edges(neighbor_uri, from_uri, relation_type, confidence) AS (
+                SELECT target_uri, source_uri, relation_type, confidence
+                FROM memory_links WHERE source_uri IN :seeds
+                UNION ALL
+                SELECT source_uri, target_uri, relation_type, confidence
+                FROM memory_links WHERE target_uri IN :seeds
+            )
+            SELECT neighbor_uri, json_group_array(DISTINCT from_uri) AS from_uris,
+                   json_group_array(DISTINCT relation_type) AS relation_types
+            FROM edges
+            WHERE neighbor_uri != '' AND neighbor_uri NOT IN :primary
+              AND relation_type IN :relations
+              AND confidence >= 0.5
+            GROUP BY neighbor_uri
+            ORDER BY MAX(confidence) DESC, neighbor_uri
+        """).bindparams(
+            bindparam("seeds", expanding=True),
+            bindparam("primary", expanding=True),
+            bindparam("relations", expanding=True),
+        )
+        active_documents = text("""
+            SELECT doc_id, text, metadata FROM documents
+            WHERE json_extract(metadata, '$.uri') IN :uris
+              AND json_extract(metadata, '$.is_memory_record') = 1
+              AND json_extract(metadata, '$.deprecated') = 0
+            ORDER BY id
+        """).bindparams(bindparam("uris", expanding=True))
+
+        vec_db = await self._ready_vec_db()
+        async with vec_db.document_storage.get_session() as session:
+            ranked = await session.stream(
+                ranked_neighbors,
+                {
+                    "seeds": seed_uris,
+                    "primary": primary_uris,
+                    "relations": sorted(INJECTABLE_RELATIONS),
+                },
+            )
+            try:
+                async for batch in ranked.partitions(16):
+                    docs_by_uri: dict[str, list[dict[str, Any]]] = {}
+                    rows = await session.execute(
+                        active_documents, {"uris": [n.neighbor_uri for n in batch]}
+                    )
+                    for row in rows:
+                        meta = json.loads(row.metadata)
+                        docs_by_uri.setdefault(meta["uri"], []).append(
+                            {
+                                "doc_id": row.doc_id,
+                                "text": row.text,
+                                "content": row.text,
+                                "metadata": meta,
+                            }
+                        )
+                    for neighbor in batch:
+                        for doc in docs_by_uri.get(neighbor.neighbor_uri, ()):
+                            doc["metadata"].update(
+                                _is_linked=True,
+                                _linked_relation_types=sorted(
+                                    json.loads(neighbor.relation_types)
+                                ),
+                                _linked_from_uris=sorted(
+                                    json.loads(neighbor.from_uris)
+                                ),
+                            )
+                            yield doc
+            finally:
+                await ranked.close()
 
     async def get_links_for_uri(
         self,

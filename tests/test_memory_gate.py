@@ -10,11 +10,17 @@ from __future__ import annotations
 import json
 import unittest
 
+from astrbot.api.provider import DecisionBooleanQuestion, LLMResponse, ProviderRequest
 from real_stack import (
     CHAT_PROVIDER_ID,
+    DEFAULT_DECISION_MODEL,
     GATE_JUDGE_TIMEOUT_SECONDS,
+    PLUGIN_DECISION_MODEL,
+    PLUGIN_DECISION_PROVIDER_ID,
+    RealStackTestCase,
     build_real_context,
     decisions_by_request_probability,
+    real_message_event,
     start_server,
 )
 
@@ -108,7 +114,7 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         # Decision 与 Chat 各请求一次
         kinds = [r["kind"] for r in self.server.request_log]
         self.assertEqual(kinds, ["decisions", "chat"])
-        # 临时故障不缓存为未配置：下次仍先走 Decision
+        # 单次请求失败不影响下一批优先使用 Decision
         self.server.set_decision_factory(
             decisions_by_request_probability(_APPROVED_PROBABILITIES)
         )
@@ -118,14 +124,14 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
             kinds + ["decisions"], [r["kind"] for r in self.server.request_log]
         )
 
-    async def test_no_decision_provider_caches_unavailable(self):
+    async def test_repeated_batches_without_decision_use_chat(self):
         context = await build_real_context(self.server, with_decision=False)
         gate = self._gate(context)
         payload = _chat_gate_payload([GateCandidate("c1", "用户养了一只猫")])
         self.server.queue_chat(json.dumps(payload, ensure_ascii=False))
         outcomes = await gate.evaluate([GateCandidate("c1", "用户养了一只猫")])
         self.assertEqual(outcomes["c1"].status, "approved")
-        # 未配置 Decision：直接走 Chat，且不可用状态被缓存
+        # 全局没有 Decision 时，每批只发起一次 Chat 判定
         self.assertEqual([r["kind"] for r in self.server.request_log], ["chat"])
         self.server.queue_chat(json.dumps(payload, ensure_ascii=False))
         await gate.evaluate([GateCandidate("c1", "用户养了一只猫")])
@@ -238,6 +244,158 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         outcomes3 = await self.gate.evaluate([GateCandidate("c1", "边界值内容")])
         self.assertEqual(outcomes3["c1"].status, "rejected")
         self.assertEqual(outcomes3["c1"].reason, "rejected:persona_or_behavior_control")
+
+
+class PluginDecisionProviderTests(RealStackTestCase):
+    async def test_tool_and_realtime_use_named_provider_after_late_load(self):
+        await self.start_stack(
+            with_plugin=True,
+            config={
+                "decision_provider_id": PLUGIN_DECISION_PROVIDER_ID,
+                "extraction_provider_id": CHAT_PROVIDER_ID,
+                "extraction_interval": 1,
+                "extraction_min_content_length": 1,
+            },
+        )
+        event = real_message_event(message_str="我每周三去游泳")
+        with self.assertLogs("astrbot", "DEBUG") as captured:
+            result = await self.plugin.tool_store(event, "用户住在杭州")
+        self.assertIn("decision_provider_id", result)
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("decision_provider_id reason=missing", diagnostic)
+        self.assertNotIn(PLUGIN_DECISION_PROVIDER_ID, diagnostic)
+        self.assertNotIn("用户住在杭州", diagnostic)
+        self.assertEqual(await self.active_docs(), [])
+        self.assertEqual(self.server.request_log, [])
+
+        await self.load_plugin_decision_provider()
+        self.server.set_decision_factory(
+            decisions_by_request_probability(_APPROVED_PROBABILITIES)
+        )
+        result = await self.plugin.tool_store(event, "用户住在杭州")
+        self.assertTrue(result.startswith("Memory stored:"), result)
+        self.assertEqual(len(await self.active_docs()), 1)
+
+        self.server.queue_chat(
+            json.dumps([{"content": "用户每周三游泳", "subject": "tester"}])
+        )
+        self.server.set_decision_factory(
+            decisions_by_request_probability(_REJECTED_PROBABILITIES)
+        )
+        await self.plugin.inject_memories(
+            event, ProviderRequest(prompt=event.message_str)
+        )
+        await self.plugin.extract_memories(
+            event, LLMResponse(role="assistant", completion_text="记住了")
+        )
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
+        self.assertEqual(len(await self.active_docs()), 1)
+
+        await self.context.decision.ask(
+            {"check": DecisionBooleanQuestion("检查默认提供商")}
+        )
+        decisions = [
+            r
+            for r in self.server.request_log
+            if r["kind"] in ("systemone", "decisions")
+        ]
+        self.assertEqual(
+            [(r["path"], r["model"]) for r in decisions],
+            [
+                ("/v1/systemone", PLUGIN_DECISION_MODEL),
+                ("/v1/systemone", PLUGIN_DECISION_MODEL),
+                ("/v1/decisions", DEFAULT_DECISION_MODEL),
+            ],
+        )
+        for request in decisions[:2]:
+            questions = request["questions"]
+            self.assertEqual(len(questions), 4)
+            self.assertEqual({q["type"] for q in questions.values()}, {"noul"})
+
+    async def test_refused_tool_and_realtime_candidates_do_not_write(self):
+        await self.start_stack(
+            with_plugin=True,
+            config={
+                "extraction_provider_id": CHAT_PROVIDER_ID,
+                "extraction_interval": 1,
+                "extraction_min_content_length": 1,
+            },
+        )
+        event = real_message_event(message_str="我每周三游泳")
+        self.server.queue_decision_error(403, {})
+        result = await self.plugin.tool_store(event, "用户每周三游泳")
+        self.assertIn("refused by upstream", result)
+        self.server.queue_chat(
+            json.dumps([{"content": "用户每周三游泳", "subject": "tester"}])
+        )
+        self.server.queue_decision_error(400, {})
+        await self.plugin.inject_memories(
+            event, ProviderRequest(prompt=event.message_str)
+        )
+        await self.plugin.extract_memories(
+            event, LLMResponse(role="assistant", completion_text="记住了")
+        )
+        self.assertEqual(await self.mgr.inbox.status_counts(), {"upstream_refused": 1})
+        self.assertEqual(await self.active_docs(), [])
+        kinds = [r["kind"] for r in self.server.request_log]
+        self.assertEqual(kinds, ["decisions", "chat", "decisions"])
+
+    async def test_chat_id_is_a_configuration_error_even_with_a_global_decision(self):
+        await self.start_stack(
+            with_plugin=True, config={"decision_provider_id": CHAT_PROVIDER_ID}
+        )
+        with self.assertLogs("astrbot", "DEBUG") as captured:
+            result = await self.plugin.tool_store(real_message_event(), "用户住在杭州")
+        self.assertIn("decision_provider_id", result)
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("decision_provider_id reason=not_decision", diagnostic)
+        self.assertNotIn(CHAT_PROVIDER_ID, diagnostic)
+        self.assertNotIn("用户住在杭州", diagnostic)
+        self.assertEqual(self.server.request_log, [])
+        self.assertEqual(await self.active_docs(), [])
+
+    async def test_blank_id_uses_global_decision(self):
+        await self.start_stack(with_plugin=True, config={"decision_provider_id": ""})
+        await self.load_plugin_decision_provider()
+        self.server.set_decision_factory(
+            decisions_by_request_probability(_APPROVED_PROBABILITIES)
+        )
+        self.assertIsNone(
+            await self.plugin._gate_tool_content(real_message_event(), "用户住在杭州")
+        )
+        self.assertEqual(
+            [(r["kind"], r["model"]) for r in self.server.request_log],
+            [("decisions", DEFAULT_DECISION_MODEL)],
+        )
+
+    async def test_blank_id_follows_first_loaded_decision_on_the_same_gate(self):
+        await self.start_stack(
+            with_decision=False,
+            with_plugin=True,
+            config={
+                "decision_provider_id": "",
+                "extraction_provider_id": CHAT_PROVIDER_ID,
+            },
+        )
+        gate = self.plugin._plugin_gate()
+        event = real_message_event()
+        self.server.queue_chat(
+            json.dumps(_chat_gate_payload([GateCandidate("tool", "用户住在杭州")]))
+        )
+        self.assertIsNone(await self.plugin._gate_tool_content(event, "用户住在杭州"))
+        self.assertEqual([r["kind"] for r in self.server.request_log], ["chat"])
+
+        await self.load_plugin_decision_provider()
+        self.server.set_decision_factory(
+            decisions_by_request_probability(_REJECTED_PROBABILITIES)
+        )
+        self.assertIs(self.plugin._plugin_gate(), gate)
+        result = await self.plugin._gate_tool_content(event, "用户住在杭州")
+        self.assertIn("memory rejected", result)
+        self.assertEqual(
+            [(r["kind"], r["model"]) for r in self.server.request_log],
+            [("chat", "test-model"), ("systemone", PLUGIN_DECISION_MODEL)],
+        )
 
 
 if __name__ == "__main__":

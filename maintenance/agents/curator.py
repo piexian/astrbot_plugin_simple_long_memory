@@ -13,6 +13,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ..decision_provider import UpstreamRefused
 from ..prompts import CURATOR_EXTRACTION_PROMPT, build_prompt
 
 try:  # 正常插件加载（包内相对导入）
@@ -79,12 +80,12 @@ class CuratorAgent:
                 continue
             try:
                 outcome = await self._process_block(block, result, notes)
+            except UpstreamRefused:
+                outcome = "upstream_refused"
             except Exception as e:
-                logger.warning(
-                    "[简单长期记忆] 整理师处理失败: conv=%s, err=%s", block.conv_key, e
-                )
+                logger.warning("[简单长期记忆] 整理师处理失败: %s", type(e).__name__)
                 outcome = "failed"
-            if outcome == "failed":
+            if outcome in ("failed", "unavailable"):
                 blocked_conversations.add(block.conv_key)
             result["outcomes"].append((block, outcome))
         result["notes"] = "; ".join(notes)[:300]
@@ -140,21 +141,19 @@ class CuratorAgent:
         parsed_json = await self._llm.chat_json(
             system, "只回 JSON。", model_id=self._model_id
         )
-        result["blocks_processed"] += 1
+        if parsed_json is None:
+            return "unavailable"
         if (
             not isinstance(parsed_json, dict)
             or not ({"memories", "updates"} & parsed_json.keys())
             or not isinstance(parsed_json.get("memories", []), list)
             or not isinstance(parsed_json.get("updates", []), list)
         ):
-            logger.warning(
-                "[简单长期记忆] 整理师 LLM 失败: conv=%s, ids=%s-%s",
-                block.conv_key,
-                block.first_id,
-                block.last_id,
-            )
+            self._llm.record_invalid_output()
+            logger.warning("[简单长期记忆] 整理师提取输出无效")
             return "failed"
 
+        result["blocks_processed"] += 1
         memories = validate_extracted_memories(
             parsed_json.get("memories"), parsed_umo.session_type
         )
@@ -207,11 +206,7 @@ class CuratorAgent:
             outcome = "nothing"
             result["blocks_nothing"] += 1
         logger.debug(
-            "[简单长期记忆] 整理师对话块完成: conv=%s, ids=%s-%s, outcome=%s, "
-            "create=%s, update=%s",
-            block.conv_key,
-            block.first_id,
-            block.last_id,
+            "[简单长期记忆] 整理师对话块完成: outcome=%s, create=%s, update=%s",
             outcome,
             len(creates),
             len(updates),
@@ -239,9 +234,8 @@ class CuratorAgent:
             )
         except Exception as e:
             logger.debug(
-                "[简单长期记忆] 整理师旧记忆检索失败（按无旧记忆继续）: conv=%s, err=%s",
-                block.conv_key,
-                e,
+                "[简单长期记忆] 整理师旧记忆检索失败（按无旧记忆继续）: %s",
+                type(e).__name__,
             )
             return []
         old: list[dict[str, str]] = []

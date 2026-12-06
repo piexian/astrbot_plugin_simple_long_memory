@@ -21,16 +21,26 @@ from .agents.analyst import AnalystAgent
 from .agents.curator import CuratorAgent
 from .agents.organizer import OrganizerAgent
 from .agents.reviewer import ReviewerAgent
+from .decision_provider import DecisionProviderConfigError
 from .extraction_journal import ExtractionJournal
-from .inbox import STATUS_PROCESSED, STATUS_SKIPPED
+from .inbox import (
+    STATUS_PROCESSED,
+    STATUS_SKIPPED,
+    STATUS_UPSTREAM_REFUSED,
+    ConversationBlock,
+)
 from .llm import MaintenanceLLM
 from .memory_gate import (
+    GATE_BUDGET_EXHAUSTED,
     GATE_CONTENT_MAX_CHARS,
+    GATE_DECISION_CONFIG_ERROR,
     GateCandidate,
     MemoryGate,
     build_maintenance_gate,
+    gate_batches,
 )
 from .persona import PersonaSummaryProvider
+from .refusals import RefusedCandidates
 from .verifier import MaintenanceVerifier, VerificationTask
 
 try:  # 正常插件加载（包内相对导入）
@@ -66,6 +76,18 @@ class AgentManifest:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
+def format_extract_counts(metrics: dict[str, Any]) -> str:
+    """只输出本轮块数和判定类别，不包含候选、提案或理由。"""
+    return (
+        f"选中块={metrics.get('blocks', 0)}，放行={metrics.get('gate_approved', 0)}，"
+        f"低价值={metrics.get('gate_rejected', 0)}，上游拒绝={metrics.get('gate_upstream_refused', 0)}，"
+        f"技术不可用={metrics.get('gate_unavailable', 0)}，预算延期={metrics.get('budget_deferred', 0)}，"
+        f"实际提取块={metrics.get('blocks_processed', 0)}，整理师拒答={metrics.get('curator_refused', 0)}，"
+        f"整理师不可用={metrics.get('curator_unavailable', 0)}，输出无效={metrics.get('curator_failed', 0)}，"
+        f"同会话延期={metrics.get('deferred_after_failure', 0)}，重放提案={metrics.get('journal_replayed', 0)}"
+    )
+
+
 @dataclass
 class MaintenanceReport:
     """一次整理周期的结构化报告。"""
@@ -93,6 +115,12 @@ class MaintenanceReport:
     skipped_ops: int = 0
     failed_ops: int = 0
     errors: list[str] = field(default_factory=list)
+    pending_rows: int | None = None
+    oldest_pending_at: str | None = None
+
+    @property
+    def stage_errors(self) -> int:
+        return sum(not error.startswith("op[") for error in self.errors)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +174,9 @@ class MaintenanceReport:
             "skipped_ops": self.skipped_ops,
             "failed_ops": self.failed_ops,
             "errors": self.errors,
+            "stage_errors": self.stage_errors,
+            "pending_rows": self.pending_rows,
+            "oldest_pending_at": self.oldest_pending_at,
         }
 
 
@@ -252,21 +283,20 @@ class MaintenanceRunner:
         session_id = f"maint-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
         report = MaintenanceReport(session_id=session_id, dry_run=dry_run)
         started = datetime.now(timezone.utc)
+        refusals = RefusedCandidates(self._kv_get, None if dry_run else self._kv_put)
         previous_cache_enabled = getattr(self._llm, "_cache_enabled", None)
         if dry_run and previous_cache_enabled is not None:
             self._llm._cache_enabled = False
             logger.debug("[简单长期记忆] dry-run 已禁用 LLM 磁盘缓存")
 
         try:
-            logger.info(f"[简单长期记忆] 开始整理周期: {session_id}")
+            self._reset_cycle_state()
+            logger.info("[简单长期记忆] 开始整理周期: dry_run=%s", dry_run)
             await self._memory_mgr.ensure_kb_ready()
 
-            # 重置周期级状态（LLM 统计、人格缓存、核验计数）
-            self._reset_cycle_state()
             logger.debug(
-                "[简单长期记忆] 整理周期配置: session=%s, extract=%s, organizer=%s, "
+                "[简单长期记忆] 整理周期配置: extract=%s, organizer=%s, "
                 "analyst=%s, reviewer=%s, max_llm=%s, max_ops=%s",
-                session_id,
                 self._config.get("maintenance_extract_enabled", True),
                 self._config.get("maintenance_organizer_enabled", True),
                 self._config.get("maintenance_analyst_enabled", True),
@@ -281,13 +311,16 @@ class MaintenanceRunner:
                     purge_result = await self._memory_mgr.purge_deprecated(
                         after_days=purge_days, dry_run=dry_run
                     )
-                    report.purge_result = purge_result
+                    report.purge_result = {
+                        k: v for k, v in purge_result.items() if k != "errors"
+                    }
+                    if purge_result.get("errors"):
+                        report.errors.append("purge: partial failure")
                     logger.info(
                         f"[简单长期记忆] purge 完成: {purge_result.get('purged', 0)} 条记忆"
                     )
                 except Exception as e:
-                    report.errors.append(f"purge: {e}")
-                    logger.warning(f"[简单长期记忆] purge 失败: {e}")
+                    report.errors.append(f"purge: {type(e).__name__}")
 
             # ── 阶段 0.5: extract（分段员切对话块 + 整理师提取记忆）──
             if self._config.get("maintenance_extract_enabled", True):
@@ -296,28 +329,28 @@ class MaintenanceRunner:
                         dry_run=dry_run
                     )
                 except Exception as e:
-                    report.errors.append(f"extract: {e}")
-                    logger.warning(f"[简单长期记忆] 提取阶段失败: {e}")
+                    report.errors.append(f"extract: {type(e).__name__}")
 
             # ── 阶段 1: organizer（整理师）──
             if self._config.get("maintenance_organizer_enabled", True):
                 try:
-                    report.organizer_manifest = await self._run_organizer()
+                    report.organizer_manifest = await self._run_organizer(
+                        refusals=refusals
+                    )
                 except Exception as e:
-                    report.errors.append(f"organizer: {e}")
-                    logger.warning(f"[简单长期记忆] organizer 失败: {e}")
+                    report.errors.append(f"organizer: {type(e).__name__}")
 
             # ── 阶段 2: analyst（分析师）──
             if self._config.get("maintenance_analyst_enabled", True):
                 try:
                     report.analyst_manifest = await self._run_analyst(
+                        refusals=refusals,
                         exclude_uris=self._organizer_merge_uris(
                             report.organizer_manifest
-                        )
+                        ),
                     )
                 except Exception as e:
-                    report.errors.append(f"analyst: {e}")
-                    logger.warning(f"[简单长期记忆] analyst 失败: {e}")
+                    report.errors.append(f"analyst: {type(e).__name__}")
 
             # ── 阶段 3: reviewer（审核员）──
             if self._config.get("maintenance_reviewer_enabled", True):
@@ -330,8 +363,7 @@ class MaintenanceRunner:
                         analyst_manifest=report.analyst_manifest,
                     )
                 except Exception as e:
-                    report.errors.append(f"reviewer: {e}")
-                    logger.warning(f"[简单长期记忆] reviewer 失败: {e}")
+                    report.errors.append(f"reviewer: {type(e).__name__}")
                 finally:
                     self._extract_manifest_for_review = None
 
@@ -360,45 +392,66 @@ class MaintenanceRunner:
 
             # ── 阶段 4: Host 执行（根据审核结果执行操作）──
             if dry_run:
-                logger.info(
-                    "[简单长期记忆] 整理 dry-run 完成，跳过阶段 4 的所有写操作: session=%s",
-                    session_id,
-                )
+                logger.info("[简单长期记忆] 整理 dry-run 完成，跳过阶段 4 写入")
             else:
                 await self._execute_operations(report)
 
         except Exception as e:
-            report.errors.append(f"cycle: {e}")
-            logger.error(f"[简单长期记忆] 整理周期异常: {e}")
+            report.errors.append(f"cycle: {type(e).__name__}")
         finally:
+            for manifest in (
+                report.extract_manifest,
+                report.organizer_manifest,
+                report.analyst_manifest,
+            ):
+                if manifest and manifest.error:
+                    report.errors.append(f"{manifest.agent_type}: {manifest.error}")
+            try:
+                backlog = await self._inbox_backlog()
+                report.pending_rows, report.oldest_pending_at = backlog
+            except Exception as exc:
+                report.errors.append(f"backlog: {type(exc).__name__}")
+            finally:
+                self._running = False
+                if dry_run and previous_cache_enabled is not None:
+                    self._llm._cache_enabled = previous_cache_enabled
             finished = datetime.now(timezone.utc)
             report.finished_at = finished.isoformat()
             report.duration_ms = (finished - started).total_seconds() * 1000
-            self._running = False
             report.llm_stats = self._llm.stats()
-            if dry_run and previous_cache_enabled is not None:
-                self._llm._cache_enabled = previous_cache_enabled
-            logger.debug(
-                "[简单长期记忆] 整理周期收尾: session=%s, report=%s",
-                session_id,
-                report.to_dict(),
+            extract = report.extract_manifest.metrics if report.extract_manifest else {}
+            inspection = (
+                report.organizer_manifest.metrics if report.organizer_manifest else {}
             )
-
-            # 落 KV（Phase 2 先日志输出，Phase 3 接 KV）
-            extract_info = ""
-            if report.extract_manifest is not None:
-                _em = report.extract_manifest.metrics
-                extract_info = (
-                    f", 提取=块{_em.get('blocks_processed', 0)}"
-                    f"/新增{_em.get('created', 0)}/更新{_em.get('updated', 0)}"
-                )
+            analyst = report.analyst_manifest.metrics if report.analyst_manifest else {}
             logger.info(
-                f"[简单长期记忆] 整理周期完成: {session_id}, "
-                f"耗时 {report.duration_ms:.0f}ms, "
-                f"LLM 调用 {report.llm_stats.get('calls', 0)} 次{extract_info}"
+                "[简单长期记忆] 整理周期完成: dry_run=%s，%s，待处理行=%s，最老时间=%s，"
+                "巡检拒答=%s，合并拒答=%s，分析拒答=%s，清理=%s，新增提案=%s，更新提案=%s，"
+                "阶段错误=%s，模型调用=%s，模型错误=%s，操作失败=%s，耗时=%.0fms",
+                dry_run,
+                format_extract_counts(extract),
+                report.pending_rows if report.pending_rows is not None else "未知",
+                report.oldest_pending_at or "—",
+                inspection.get("inspection_upstream_refused", 0),
+                inspection.get("merge_upstream_refused", 0),
+                analyst.get("upstream_refused", 0),
+                report.purge_result.get("purged", 0),
+                extract.get("created", 0),
+                extract.get("updated", 0),
+                report.stage_errors,
+                self._llm.calls,
+                self._llm.errors,
+                report.failed_ops,
+                report.duration_ms,
             )
 
         return report
+
+    async def _inbox_backlog(self) -> tuple[int | None, str | None]:
+        inbox = self._memory_mgr.inbox
+        if inbox is None or not inbox.ready:
+            return None, None
+        return await inbox.backlog()
 
     @staticmethod
     def _test_manifest_summary(manifest: AgentManifest) -> dict[str, Any]:
@@ -425,6 +478,7 @@ class MaintenanceRunner:
         self._running = True
         started = datetime.now(timezone.utc)
         result: dict[str, Any] = {"stage": normalized, "dry_run": True}
+        refusals = RefusedCandidates(self._kv_get)
         self._reset_cycle_state()
         previous_cache_enabled = getattr(self._llm, "_cache_enabled", None)
         if previous_cache_enabled is not None:
@@ -441,18 +495,21 @@ class MaintenanceRunner:
                 result["extract"] = self._test_manifest_summary(
                     await self._run_extraction(dry_run=True)
                 )
+                backlog = await self._inbox_backlog()
+                result["pending_rows"], result["oldest_pending_at"] = backlog
             elif normalized == "organizer":
                 result["organizer"] = self._test_manifest_summary(
-                    await self._run_organizer()
+                    await self._run_organizer(refusals=refusals)
                 )
             elif normalized == "analyst":
                 result["analyst"] = self._test_manifest_summary(
-                    await self._run_analyst()
+                    await self._run_analyst(refusals=refusals)
                 )
             else:
-                organizer = await self._run_organizer()
+                organizer = await self._run_organizer(refusals=refusals)
                 analyst = await self._run_analyst(
-                    exclude_uris=self._organizer_merge_uris(organizer)
+                    refusals=refusals,
+                    exclude_uris=self._organizer_merge_uris(organizer),
                 )
                 verdicts = await self._run_reviewer(organizer, analyst)
                 result["organizer"] = self._test_manifest_summary(organizer)
@@ -630,10 +687,7 @@ class MaintenanceRunner:
                             (op, {**verdict, "reason": f"矛盾待人工裁决: {reason}"})
                         )
                         skipped += 1
-                        logger.info(
-                            f"[简单长期记忆] 矛盾操作 {i} 转人工裁决: "
-                            f"{op.get('old_uri')} vs {op.get('new_uri')}"
-                        )
+                        logger.info("[简单长期记忆] 矛盾操作 %s 转人工裁决", i)
                         continue
                     try:
                         success = await self._execute_operation(op)
@@ -677,7 +731,8 @@ class MaintenanceRunner:
             for op, _ in pending_items:
                 if self._op_signature(op) in persisted:
                     await self._extract_journal.acknowledge(op)
-            await self._settle_inbox_blocks()
+            if not await self._settle_inbox_blocks():
+                report.errors.append("extract: inbox settlement deferred")
 
             report.executed_ops = executed
             report.skipped_ops = skipped
@@ -707,7 +762,7 @@ class MaintenanceRunner:
     async def _run_extraction(self, *, dry_run: bool) -> AgentManifest:
         """提取阶段：Inbox 纯规则切块 → 闸门 → 整理师提取 create/update 操作。
 
-        闸门明确拒收的块标 skipped；判定失败或预算耗尽的块保留 pending 下周期；
+        低价值块标 skipped，上游拒绝单独隔离；技术不可用或预算不足的块保留待处理。
         已产出操作的块在操作最终执行完成后才由 _settle_inbox_blocks 标 processed。
         LLM 预算占每周期上限的 maintenance_extract_llm_budget_ratio（默认 60%），
         闸门与整理师共享提取预算，不再消耗任何分段判定调用。
@@ -720,8 +775,7 @@ class MaintenanceRunner:
             # 上一周期未完成的操作先走完审核与执行，本周期不再新提取
             manifest.parsed = True
             manifest.operations = journal.pending
-            manifest.metrics = journal.state.get("metrics", {})
-            manifest.notes = journal.state.get("notes", "")
+            manifest.metrics = {"journal_replayed": len(manifest.operations)}
             return manifest
 
         inbox = getattr(self._memory_mgr, "inbox", None)
@@ -732,141 +786,173 @@ class MaintenanceRunner:
 
         segment_max_chars = int(self._config.get("maintenance_segment_max_chars", 8000))
         collect_max_chars = min(max(64, segment_max_chars), GATE_CONTENT_MAX_CHARS)
-        collect = await inbox.collect_blocks(
-            gap_minutes=self._config.get("maintenance_segment_time_gap_minutes", 30),
-            max_chars=collect_max_chars,
-            min_user_chars=self._config.get("extraction_min_content_length", 150),
-            max_blocks=self._config.get("maintenance_extract_max_blocks_per_cycle", 20),
-            commit=not dry_run,
-        )
-        blocks = collect["blocks"]
-        collect_stats = collect["stats"]
-
-        gate = self._get_gate()
-        gate_outcomes = await gate.evaluate(
-            [
-                GateCandidate(candidate_id=block.key, content=block.text)
-                for block in blocks
-            ]
-        )
-        approved_blocks = [
-            block for block in blocks if gate_outcomes[block.key].approved
-        ]
-
-        max_calls = int(self._config.get("maintenance_max_llm_calls", 50))
-        ratio = float(self._config.get("maintenance_extract_llm_budget_ratio", 0.6))
-        extract_budget = max(0, int(max_calls * ratio))
-        curator_budget = max(0, extract_budget - self._llm.calls)
-
-        curator = CuratorAgent(
-            context=self._context,
-            memory_mgr=self._memory_mgr,
-            llm=self._llm,
-            config=self._config,
-        )
-        if approved_blocks:
-            cur_result = await curator.run(approved_blocks, curator_budget)
-        else:
-            cur_result = {
-                "create": [],
-                "update": [],
-                "notes": "",
+        with inbox.realtime.night_extraction() as processing_rows:
+            collect = await inbox.collect_blocks(
+                gap_minutes=self._config.get(
+                    "maintenance_segment_time_gap_minutes", 30
+                ),
+                max_chars=collect_max_chars,
+                min_user_chars=self._config.get("extraction_min_content_length", 150),
+                max_blocks=self._config.get(
+                    "maintenance_extract_max_blocks_per_cycle", 20
+                ),
+                commit=not dry_run,
+                processing_rows=processing_rows,
+            )
+            blocks = {block.key: block for block in collect["blocks"]}
+            metrics = manifest.metrics = {
+                "inbox": collect["stats"],
+                "blocks": len(blocks),
+                "gate_approved": 0,
+                "gate_rejected": 0,
+                "gate_upstream_refused": 0,
+                "gate_unavailable": 0,
+                "budget_deferred": 0,
                 "blocks_processed": 0,
                 "blocks_nothing": 0,
-                "llm_calls": 0,
-                "outcomes": [],
+                "curator_failed": 0,
+                "curator_unavailable": 0,
+                "curator_refused": 0,
+                "deferred_after_failure": 0,
+                "created": 0,
+                "updated": 0,
             }
-        curator_outcomes = {
-            block.key: outcome for block, outcome in cur_result.get("outcomes", [])
-        }
-
-        # 块级最终结局：gate 拒收 → skipped；gate 失败/预算耗尽 → 留 pending
-        skipped_rows: list[int] = []
-        processed_rows: list[int] = []
-        failed_rows: list[int] = []
-        op_block_rows: dict[str, list[int]] = {}
-        for block in blocks:
-            gate_outcome = gate_outcomes[block.key]
-            if gate_outcome.status == "rejected":
-                outcome = "skipped"
-            elif gate_outcome.status == "unavailable":
-                outcome = "deferred"
-            else:
-                outcome = curator_outcomes.get(block.key, "deferred")
-            if outcome == "skipped":
-                skipped_rows.extend(block.row_ids)
-            elif outcome == "nothing":
-                processed_rows.extend(block.row_ids)
-            elif outcome in ("created", "updated"):
-                op_block_rows[block.key] = block.row_ids
-            elif outcome == "failed":
-                failed_rows.extend(block.row_ids)
-
-        operations = list(cur_result.get("create", [])) + list(
-            cur_result.get("update", [])
-        )
-        gate_approved = len(approved_blocks)
-        gate_rejected = sum(1 for o in gate_outcomes.values() if o.status == "rejected")
-        gate_unavailable = len(blocks) - gate_approved - gate_rejected
-        manifest.parsed = True
-        manifest.notes = str(cur_result.get("notes", "") or "")
-        manifest.operations = operations
-        manifest.metrics = {
-            "inbox": collect_stats,
-            "blocks": len(blocks),
-            "gate_approved": gate_approved,
-            "gate_rejected": gate_rejected,
-            "gate_unavailable": gate_unavailable,
-            "blocks_processed": cur_result.get("blocks_processed", 0),
-            "blocks_nothing": cur_result.get("blocks_nothing", 0),
-            "created": len(cur_result.get("create", [])),
-            "updated": len(cur_result.get("update", [])),
-            "llm_calls": cur_result.get("llm_calls", 0),
-        }
-
-        if not dry_run:
-            if skipped_rows:
-                await inbox.mark_rows(skipped_rows, STATUS_SKIPPED)
-            if processed_rows:
-                await inbox.mark_rows(processed_rows, STATUS_PROCESSED)
-            if failed_rows:
-                await inbox.mark_failed(failed_rows)
-            if operations:
-                await journal.prepare(
-                    operations=operations,
-                    block_rows=op_block_rows,
-                    metrics=manifest.metrics,
-                    notes=manifest.notes,
+            op_block_rows: dict[str, list[int]] = {}
+            max_calls = int(self._config.get("maintenance_max_llm_calls", 50))
+            ratio = float(self._config.get("maintenance_extract_llm_budget_ratio", 0.6))
+            start_calls = self._llm.calls
+            total_limit = min(max_calls, start_calls + self._llm.remaining_calls)
+            with self._llm.call_ceiling(int(total_limit * ratio)):
+                await self._extract_batches(
+                    inbox, blocks, manifest, op_block_rows, dry_run
                 )
-                manifest.operations = journal.pending
-        logger.debug(
-            "[简单长期记忆] 提取阶段完成: blocks=%s, approved=%s, rejected=%s, "
-            "unavailable=%s, processed=%s, create=%s, update=%s, llm_calls=%s, "
-            "dry_run=%s",
-            len(blocks),
-            gate_approved,
-            gate_rejected,
-            gate_unavailable,
-            manifest.metrics["blocks_processed"],
-            manifest.metrics["created"],
-            manifest.metrics["updated"],
-            manifest.metrics["llm_calls"],
-            dry_run,
-        )
+        metrics["llm_calls"] = self._llm.calls - start_calls
+        if not dry_run and manifest.operations:
+            await journal.prepare(
+                manifest.operations, op_block_rows, metrics, manifest.notes
+            )
+            manifest.operations = journal.pending
+        manifest.parsed = True
         return manifest
 
-    def _get_gate(self) -> MemoryGate:
-        """后台闸门：懒加载并复用同一实例，Decision 未配置缓存跨提取调用有效。
+    async def _extract_batches(
+        self,
+        inbox: Any,
+        blocks: dict[str, ConversationBlock],
+        manifest: AgentManifest,
+        op_block_rows: dict[str, list[int]],
+        dry_run: bool,
+    ) -> None:
+        gate = self._get_gate()
+        curator = CuratorAgent(self._context, self._memory_mgr, self._llm, self._config)
+        metrics = manifest.metrics
+        updates: list[dict[str, Any]] = []
+        blocked_sessions: set[tuple[str, str]] = set()
+        candidates = [GateCandidate(key, block.text) for key, block in blocks.items()]
+        offset = 0
+        while offset < len(candidates):
+            remaining = self._llm.remaining_calls
+            if not remaining:
+                metrics["budget_deferred"] += len(candidates) - offset
+                break
+            # 通常给每个放行者留一次提取；只有最后一次额度时仍可判掉低价值块。
+            window = candidates[offset : offset + max(1, remaining - 1)]
+            planned = next(gate_batches(window))
+            offset += len(planned)
+            batch = []
+            for candidate in planned:
+                block = blocks[candidate.candidate_id]
+                if (block.umo, block.conversation_id) in blocked_sessions:
+                    metrics["deferred_after_failure"] += 1
+                else:
+                    batch.append(candidate)
+            if not batch:
+                continue
+            outcomes = await gate.evaluate(batch)
+            served = {key for key, outcome in outcomes.items() if not outcome.approved}
+            approved = []
+            terminal = {STATUS_UPSTREAM_REFUSED: [], STATUS_SKIPPED: []}
+            for candidate in batch:
+                block = blocks[candidate.candidate_id]
+                outcome = outcomes[candidate.candidate_id]
+                if outcome.reason == GATE_BUDGET_EXHAUSTED:
+                    metrics["budget_deferred"] += 1
+                    continue
+                if outcome.reason == GATE_DECISION_CONFIG_ERROR:
+                    manifest.error = GATE_DECISION_CONFIG_ERROR
+                metrics[f"gate_{outcome.status}"] += 1
+                if outcome.approved:
+                    approved.append(block)
+                elif outcome.status == "rejected":
+                    terminal[STATUS_SKIPPED].extend(block.row_ids)
+                elif outcome.status == "upstream_refused":
+                    terminal[STATUS_UPSTREAM_REFUSED].extend(block.row_ids)
+            if not dry_run:
+                for status, rows in terminal.items():
+                    if rows and not await inbox.mark_rows(rows, status):
+                        raise RuntimeError("inbox gate status write failed")
 
-        Decision 走 MaintenanceLLM 受控包装计入总预算；Chat 降级复用 maintenance_model_id。
-        """
+            for block in approved:
+                session = (block.umo, block.conversation_id)
+                if session in blocked_sessions:
+                    metrics["deferred_after_failure"] += 1
+                    continue
+                if not self._llm.remaining_calls:
+                    metrics["budget_deferred"] += 1
+                    continue
+                result = await curator.run([block], 1)
+                served.add(block.key)
+                if result["notes"]:
+                    notes = filter(None, (manifest.notes, result["notes"]))
+                    manifest.notes = "; ".join(notes)[:300]
+                outcome = result["outcomes"][0][1]
+                metrics["blocks_processed"] += result["blocks_processed"]
+                if outcome in ("created", "updated"):
+                    manifest.operations.extend(result["create"])
+                    updates.extend(result["update"])
+                    metrics["created"] += len(result["create"])
+                    metrics["updated"] += len(result["update"])
+                    op_block_rows[block.key] = block.row_ids
+                elif outcome == "nothing":
+                    metrics["blocks_nothing"] += 1
+                    if not dry_run and not await inbox.mark_rows(
+                        block.row_ids, STATUS_PROCESSED
+                    ):
+                        raise RuntimeError("inbox processed status write failed")
+                elif outcome == "upstream_refused":
+                    metrics["curator_refused"] += 1
+                    if not dry_run and not await inbox.mark_rows(
+                        block.row_ids, STATUS_UPSTREAM_REFUSED
+                    ):
+                        raise RuntimeError("inbox refusal write failed")
+                else:
+                    metrics[f"curator_{outcome}"] += 1
+                    blocked_sessions.add(session)
+                    if (
+                        outcome == "failed"
+                        and not dry_run
+                        and not await inbox.mark_failed(block.row_ids)
+                    ):
+                        raise RuntimeError("inbox failure status write failed")
+            if not dry_run:
+                attempts = [
+                    blocks[c.candidate_id]
+                    for c in batch
+                    if not served or c.candidate_id in served
+                ]
+                await inbox.record_attempts(attempts)
+        # 审核仍先接收新增提案，再接收更新提案。
+        manifest.operations.extend(updates)
+
+    def _get_gate(self) -> MemoryGate:
+        """后台提取和巡检共用闸门，Decision 与 Chat 降级都计入维护预算。"""
         gate = getattr(self, "_gate", None)
         if gate is None:
             gate = build_maintenance_gate(self._context, self._llm, self._config)
             self._gate = gate
         return gate
 
-    async def _settle_inbox_blocks(self) -> None:
+    async def _settle_inbox_blocks(self) -> bool:
         """把操作已全部完成的块对应缓冲行标 processed，全部成功后才清理日志。
 
         缓冲表不可用或任一行状态提交失败时保留日志，下周期重试；
@@ -874,25 +960,26 @@ class MaintenanceRunner:
         """
         journal = self._extract_journal
         if not journal.state:
-            return
+            return True
         settled = journal.settled_block_rows()
         if settled:
             inbox = getattr(self._memory_mgr, "inbox", None)
             if inbox is None:
                 logger.warning("[简单长期记忆] 缓冲表不可用，提取日志保留待下周期重试")
-                return
-            for block_key, row_ids in settled.items():
+                return False
+            for row_ids in settled.values():
                 if not await inbox.mark_rows(row_ids, STATUS_PROCESSED):
                     logger.warning(
-                        "[简单长期记忆] 缓冲行状态提交失败: block=%s, rows=%s，"
-                        "提取日志保留待下周期重试",
-                        block_key,
+                        "[简单长期记忆] 缓冲行状态提交失败: rows=%s，提取日志保留待下周期重试",
                         len(row_ids),
                     )
-                    return
+                    return False
         await journal.clear_if_finished()
+        return True
 
-    async def _run_organizer(self) -> AgentManifest:
+    async def _run_organizer(
+        self, *, refusals: RefusedCandidates | None = None
+    ) -> AgentManifest:
         """运行整理师：去重合并、单条巡检与质量精炼。"""
         manifest = AgentManifest(agent_type="organizer")
 
@@ -903,11 +990,13 @@ class MaintenanceRunner:
             config=self._config,
             gate=self._get_gate(),
             persona_provider=self._get_persona_provider(),
+            refusals=refusals or RefusedCandidates(self._kv_get, self._kv_put),
         )
 
         try:
             result = await organizer.run()
             manifest.parsed = True
+            manifest.error = result.get("error", "")
             # 将 organizer 的输出转换为 operations 格式
             for merge_op in result.get("merge", []):
                 manifest.operations.append(
@@ -947,18 +1036,27 @@ class MaintenanceRunner:
                     "inspected",
                     "inspection_kept",
                     "inspection_unavailable",
+                    "inspection_upstream_refused",
+                    "inspection_budget_deferred",
+                    "merge_upstream_refused",
+                    "refusal_skipped",
                 )
             }
             await self._attach_verification_ops(manifest, result)
             manifest.metrics.update(self._op_type_counts(manifest.operations))
             manifest.notes = result.get("notes", "")
         except Exception as e:
-            manifest.error = str(e)
-            logger.warning(f"[简单长期记忆] 整理师执行失败: {e}")
+            manifest.error = type(e).__name__
+            logger.warning("[简单长期记忆] 整理师执行失败: %s", manifest.error)
 
         return manifest
 
-    async def _run_analyst(self, exclude_uris: set[str] | None = None) -> AgentManifest:
+    async def _run_analyst(
+        self,
+        exclude_uris: set[str] | None = None,
+        *,
+        refusals: RefusedCandidates | None = None,
+    ) -> AgentManifest:
         """运行分析师：中文语义四分类与矛盾发现。
 
         exclude_uris 为整理师 merge 已消费的 URI，避免对同 URI 重复提案。
@@ -970,6 +1068,7 @@ class MaintenanceRunner:
             memory_mgr=self._memory_mgr,
             llm=self._llm,
             config=self._config,
+            refusals=refusals or RefusedCandidates(self._kv_get, self._kv_put),
         )
 
         try:
@@ -1017,14 +1116,19 @@ class MaintenanceRunner:
                     "llm_calls",
                     "decision_calls",
                     "chat_fallback_calls",
+                    "upstream_refused",
+                    "refusal_skipped",
                 )
             }
             await self._attach_verification_ops(manifest, result)
             manifest.metrics.update(self._op_type_counts(manifest.operations))
             manifest.notes = result.get("notes", "")
+        except DecisionProviderConfigError as exc:
+            manifest.error = f"decision_provider_id reason={exc.reason}"
+            logger.warning("[简单长期记忆] 分析师配置错误: %s", manifest.error)
         except Exception as e:
-            manifest.error = str(e)
-            logger.warning(f"[简单长期记忆] 分析师执行失败: {e}")
+            manifest.error = type(e).__name__
+            logger.warning("[简单长期记忆] 分析师执行失败: %s", manifest.error)
 
         return manifest
 
@@ -1099,11 +1203,8 @@ class MaintenanceRunner:
 
         # 源记录由审核员按操作逐条拉取（见 ReviewerAgent._get_op_source_data）
         self._last_review_unresolved = {}
-        try:
-            verdicts = await reviewer.review(proposed_changes)
-            self._last_review_unresolved = dict(reviewer.last_unresolved)
-        except Exception as e:
-            logger.warning(f"[简单长期记忆] 审核员执行失败: {e}")
+        verdicts = await reviewer.review(proposed_changes)
+        self._last_review_unresolved = dict(reviewer.last_unresolved)
         return verdicts
 
     # ─── 数据拉取辅助（Phase 3/4 完善）────────────────────
@@ -1366,7 +1467,7 @@ class MaintenanceRunner:
                 await self._send_review_notification(len(queue))
             return existing_sigs | stale_incoming_sigs
         except Exception as e:
-            logger.warning(f"[简单长期记忆] 写入待审队列失败: {e}")
+            logger.warning("[简单长期记忆] 写入待审队列失败: %s", type(e).__name__)
             return set()
 
     async def _send_review_notification(self, pending_count: int) -> None:
@@ -1389,7 +1490,7 @@ class MaintenanceRunner:
                 msg.use_markdown(False)
             await self._context.send_message(umo, msg)
         except Exception as e:
-            logger.debug(f"[简单长期记忆] 待审通知发送失败: {e}")
+            logger.debug("[简单长期记忆] 待审通知发送失败: %s", type(e).__name__)
 
     async def _execute_operation(self, op: dict[str, Any]) -> bool:
         """执行单个操作。"""
@@ -1441,10 +1542,7 @@ class MaintenanceRunner:
         scope = normalize_extracted_scope(raw_scope, session_type)
         if raw_scope == MemoryScope.GLOBAL:
             # 双保险：curator 解析已降级 global，执行侧再拦一次并留痕
-            logger.info(
-                "[简单长期记忆] create 操作请求 global scope，已降级 personal: umo=%s",
-                umo,
-            )
+            logger.info("[简单长期记忆] create 操作请求 global scope，已降级 personal")
 
         subjects = [str(s) for s in (op.get("subjects") or []) if s]
         subject = str(op.get("subject") or "") or (subjects[0] if subjects else "")
@@ -1463,7 +1561,7 @@ class MaintenanceRunner:
         # 非个人记忆可用会话 ID 构造维护事件，但不能据此创建个人 owner。
         sender_id = subject or parsed.session_id
         if not sender_id:
-            logger.warning("[简单长期记忆] create 操作缺少可归属的 sender: umo=%s", umo)
+            logger.warning("[简单长期记忆] create 操作缺少可归属的 sender")
             return False
         event = _MaintenanceEvent(umo=umo, sender_id=sender_id)
         is_personal = scope == MemoryScope.PERSONAL
@@ -1486,12 +1584,7 @@ class MaintenanceRunner:
                 extra_metadata=extra,
                 allowed_sender_ids=allowed_sender_ids,
             )
-            logger.debug(
-                "[简单长期记忆] create 写入完成: uri=%s, scope=%s, umo=%s",
-                uri,
-                scope,
-                umo,
-            )
+            logger.debug("[简单长期记忆] create 写入完成: success=%s", bool(uri))
             return bool(uri)
         except Exception as e:
             logger.warning(
@@ -1554,7 +1647,7 @@ class MaintenanceRunner:
         if not old_docs:
             if done:
                 return True
-            logger.warning(f"[简单长期记忆] update 找不到记忆: {uri}")
+            logger.warning("[简单长期记忆] update 找不到记忆")
             return False
 
         raw_meta = old_docs[0].get("metadata", {})
@@ -1594,11 +1687,7 @@ class MaintenanceRunner:
 
         resolved = await self._resolve_pending_uris([op])
         if resolved is not None and review_op_stale_reason(op, resolved):
-            logger.warning(
-                "[简单长期记忆] new_link 关联记忆已不存在或已废弃，跳过写入: %s -> %s",
-                source,
-                target,
-            )
+            logger.warning("[简单长期记忆] new_link 关联记忆已不存在或已废弃，跳过写入")
             return False
 
         # 写入关联表

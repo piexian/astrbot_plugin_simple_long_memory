@@ -18,8 +18,9 @@ import re
 import shlex
 import time
 import weakref
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
@@ -31,17 +32,22 @@ from astrbot.api.util import SessionController, SessionWaiter
 from astrbot.core.utils.session_waiter import FILTERS
 
 from .config_compat import build_flat_config_view, migrate_maintenance_config
+from .extraction_utils import parse_realtime_memories
+from .maintenance.decision_provider import UpstreamRefused, is_upstream_refusal
 from .maintenance.inbox import (
     INBOX_ASSISTANT_BRIEF_MAX_CHARS,
     INBOX_USER_TEXT_MAX_CHARS,
     InboxRecord,
 )
 from .maintenance.memory_gate import (
+    GATE_DECISION_CONFIG_ERROR,
     GateCandidate,
     GateOutcome,
     LlmGenerateJudge,
     MemoryGate,
 )
+from .maintenance.realtime_inbox import RealtimeBatch, RealtimeWindows
+from .maintenance.runner import _MaintenanceEvent, format_extract_counts
 from .maintenance.scheduler import MaintenanceScheduler
 from .memory_manager import (
     MemoryManager,
@@ -109,7 +115,7 @@ from .prompts import (
 )
 
 DEFAULT_RECALL_QUERY_OPTIMIZATION_TIMEOUT = 10
-DEFAULT_MAX_SESSION_SNAPSHOTS = 20
+REALTIME_PROMPT_MAX_CHARS = 20000
 
 # 命令轮次排除：本插件命令组与核心管理命令（核心会剥离唤醒前缀，两种形式等价）
 INBOX_COMMAND_TOKENS = frozenset({"memory", "reset"})
@@ -778,17 +784,20 @@ def _pop_pending_event_snapshot(plugin: Any, event: Any) -> dict[str, str] | Non
     return None
 
 
-def _make_event_ref(event: Any) -> Any:
+def _snapshot_time_suffix(value: Any) -> str:
+    if value in (None, ""):
+        return ""
     try:
-        return weakref.ref(event)
-    except TypeError:
-        return event
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(value)))
+    except (OverflowError, OSError, TypeError, ValueError):
+        return ""
+    return f" [消息时间: {stamp}]"
 
 
-def _resolve_event_ref(ref: Any) -> Any:
-    if isinstance(ref, weakref.ReferenceType):
-        return ref()
-    return ref
+def _snapshot_prefix(role: str, sender_id: str) -> str:
+    if role == "assistant":
+        return "[助手]: "
+    return f"[用户:{sender_id}]: " if sender_id else "[用户]: "
 
 
 def _collect_turn_messages(
@@ -873,14 +882,13 @@ def _is_inbox_command_event(event: Any) -> bool:
 
 
 def _build_inbox_user_text(
-    run_state: dict[str, Any] | None, turn_messages: list[tuple[str, str]]
+    initial: str, turn_messages: list[tuple[str, str]], group: bool
 ) -> str:
-    """初始用户文本 + Steering 追问按时间顺序拼接。"""
-    parts: list[str] = []
-    initial = str((run_state or {}).get("message_str", "") or "").strip()
-    if initial:
-        parts.append(initial)
-    parts.extend(text for role, text in turn_messages or [] if role == "user")
+    """群内追加输入不继承首条消息的作者标签。"""
+    parts = [initial.strip()] if initial.strip() else []
+    for role, text in turn_messages:
+        if role == "user":
+            parts.append(f"[用户]: {text}" if group else text)
     return "\n".join(parts)
 
 
@@ -987,14 +995,10 @@ def _next_review_selection(
 class MemoryPlugin(Star):
     """长期记忆插件"""
 
-    # 请求快照过期时间（秒）
-    SNAPSHOT_TTL = 300  # 5 分钟
-    SNAPSHOT_CLEANUP_INTERVAL = 60
     TTL_EXPIRE_INTERVAL = 3600  # TTL 过期扫描间隔（秒）
     CONSOLIDATION_INTERVAL = 7200  # 记忆巩固扫描间隔（秒）
     CONTACT_WRITE_INTERVAL = 60
     CONTACT_WRITE_CACHE_MAX = 10000
-    MAX_SESSION_SNAPSHOTS = DEFAULT_MAX_SESSION_SNAPSHOTS
     MAX_SNAPSHOT_CHARS = DEFAULT_MAX_SNAPSHOT_CHARS
     EXTRACTION_ASSISTANT_MAX_CHARS = 300  # 实时提取对话中助手回复的截断长度
 
@@ -1008,14 +1012,7 @@ class MemoryPlugin(Star):
         # 命令与审核卡片的待审裁决互斥锁，覆盖读队列→执行→写回
         self._review_lock = asyncio.Lock()
         self.memory_mgr: MemoryManager | None = None
-        # 实例级请求快照字典，按 session_key 键控，避免跨用户污染
-        # 结构: {session_key: {"snapshots": [...], "timestamp": float}}
-        # snapshots 是一个列表，累积多轮对话
-        self._request_snapshots: dict[str, dict[str, Any]] = {}
-        # 每个会话的对话计数器
-        self._session_counters: dict[str, int] = {}
         self._contact_write_times: dict[tuple[str, ...], float] = {}
-        self._last_snapshot_cleanup = 0.0
         self._last_ttl_expire = 0.0
         self._last_consolidation = 0.0
         self._background_tasks: set[asyncio.Task] = set()
@@ -1175,8 +1172,6 @@ class MemoryPlugin(Star):
         if self._scheduler:
             await self._scheduler.stop()
             self._scheduler = None
-        self._request_snapshots.clear()
-        self._session_counters.clear()
         self._agent_managed_events.clear()
         self._agent_managed_events_fallback.clear()
         self._agent_run_states.clear()
@@ -1258,179 +1253,62 @@ class MemoryPlugin(Star):
         except Exception:
             return None
 
-    # ==================== 请求快照管理 ====================
+    def _realtime_interval(self) -> int:
+        if not self.config.get("auto_memorize", True):
+            return 0
+        return _read_positive_int(self.config.get("extraction_interval", 20), 20)
 
-    def _get_session_key(self, event: AstrMessageEvent) -> str:
-        """获取会话唯一标识，用于请求-响应关联
-
-        使用 unified_msg_origin 作为会话键，确保同一会话的请求和响应正确匹配
-        """
-        return event.unified_msg_origin
-
-    def _accumulate_request_snapshot(
-        self, event: AstrMessageEvent, request: ProviderRequest
-    ) -> None:
-        """累积请求快照（在请求阶段调用）"""
-        if _read_positive_int(self.config.get("extraction_interval", 20), 20) <= 0:
-            self._discard_session_snapshots(event)
-            return
-
-        session_key = self._get_session_key(event)
-        current_time = time.time()
-
-        if session_key not in self._request_snapshots:
-            self._request_snapshots[session_key] = {
-                "snapshots": [],
-                "pending_prompt": None,
-                "timestamp": current_time,
-            }
-
-        prompt_text = (request.prompt or "")[: self.MAX_SNAPSHOT_CHARS]
-        sender_id = event.get_sender_id()
-
-        # 按事件保存待匹配请求，避免同会话重叠轮次互相覆盖或误清
-        _set_pending_event_snapshot(
-            self,
-            event,
-            {
-                "prompt": prompt_text,
-                "sender_id": sender_id,
-            },
-        )
-        self._request_snapshots[session_key]["pending_prompt"] = prompt_text
-        self._request_snapshots[session_key]["pending_sender_id"] = sender_id
-        self._request_snapshots[session_key]["pending_event_ref"] = _make_event_ref(
-            event
-        )
-        self._request_snapshots[session_key]["timestamp"] = current_time
-
-        self._cleanup_expired_snapshots(current_time)
-
-    def _complete_snapshot_with_response(
-        self,
-        event: AstrMessageEvent,
-        response_text: str,
-        *,
-        turn_messages: list[tuple[str, str]] | None = None,
-    ) -> None:
-        """用响应完成快照（在响应阶段调用）"""
-        session_key = self._get_session_key(event)
-        entry = self._request_snapshots.get(session_key)
-        pending = _pop_pending_event_snapshot(self, event)
-
-        if not entry:
-            return
-
-        pending_owner = _resolve_event_ref(entry.get("pending_event_ref"))
-        if pending is not None:
-            prompt_text = pending.get("prompt") or ""
-            sender_id = pending.get("sender_id", event.get_sender_id())
-            if pending_owner is None or pending_owner is event:
-                entry["pending_prompt"] = None
-                entry["pending_sender_id"] = ""
-                entry["pending_event_ref"] = None
-        else:
-            if pending_owner is not None and pending_owner is not event:
-                return
-            prompt_text = entry.get("pending_prompt") or ""
-            sender_id = entry.get("pending_sender_id", event.get_sender_id())
-            entry["pending_prompt"] = None
-            entry["pending_sender_id"] = ""
-            entry["pending_event_ref"] = None
-
-        if not prompt_text:
-            return
-
-        snapshot_timestamp = getattr(event, "created_at", None)
-        try:
-            snapshot_timestamp = float(snapshot_timestamp)
-        except (TypeError, ValueError):
-            snapshot_timestamp = time.time()
-        snapshot: dict[str, Any] = {
-            "prompt": prompt_text,
-            "response": response_text[: self.MAX_SNAPSHOT_CHARS],
-            "sender_id": sender_id,
-            "timestamp": snapshot_timestamp,
+    async def _turn_source(
+        self, event: AstrMessageEvent, request: ProviderRequest | None = None
+    ) -> dict:
+        """在请求开始时绑定对话，避免收口时已经切换到其他 cid。"""
+        cid = getattr(request.conversation, "cid", None) if request else None
+        if not cid:
+            cid = await self._get_current_conversation_id(event.unified_msg_origin)
+        prompt = (request.prompt if request else event.message_str) or ""
+        return {
+            "prompt": prompt[: self.MAX_SNAPSHOT_CHARS],
+            "sender_id": event.get_sender_id() or "",
+            "cid": cid,
+            "umo": event.unified_msg_origin,
         }
 
-        if turn_messages:
-            parsed_umo = UMOInfo.parse(event.unified_msg_origin)
-            keep_steered_sender = (
-                parsed_umo.is_valid and parsed_umo.session_type == "private"
-            )
-            ordered_messages: list[dict[str, str]] = [
-                {
-                    "role": "user",
-                    "text": prompt_text,
-                    "sender_id": str(sender_id or ""),
-                }
-            ]
-            remaining_user = max(0, self.MAX_SNAPSHOT_CHARS - len(prompt_text))
-            remaining_assistant = self.MAX_SNAPSHOT_CHARS
-            for role, text in turn_messages:
-                if role == "user":
-                    if remaining_user <= 0:
-                        continue
-                    clipped = text[:remaining_user]
-                    remaining_user -= len(clipped)
-                    ordered_messages.append(
-                        {
-                            "role": "user",
-                            "text": clipped,
-                            "sender_id": (
-                                str(sender_id or "") if keep_steered_sender else ""
-                            ),
-                        }
-                    )
-                elif role == "assistant":
-                    if remaining_assistant <= 0:
-                        continue
-                    clipped = text[:remaining_assistant]
-                    remaining_assistant -= len(clipped)
-                    ordered_messages.append({"role": "assistant", "text": clipped})
-            snapshot["messages"] = ordered_messages
-
-        entry["snapshots"].append(snapshot)
-        if len(entry["snapshots"]) > self.MAX_SESSION_SNAPSHOTS:
-            del entry["snapshots"][: -self.MAX_SESSION_SNAPSHOTS]
-
-    def _get_session_snapshot_count(self, event: AstrMessageEvent) -> int:
-        """获取会话的快照数量"""
-        session_key = self._get_session_key(event)
-        entry = self._request_snapshots.get(session_key)
-        if not entry:
-            return 0
-        return len(entry.get("snapshots", []))
-
-    def _get_and_clear_session_snapshots(
-        self, event: AstrMessageEvent
-    ) -> list[dict[str, Any]]:
-        """获取并清空会话的快照列表"""
-        session_key = self._get_session_key(event)
-        entry = self._request_snapshots.get(session_key)
-        if not entry:
-            return []
-
-        snapshots = entry.get("snapshots", [])
-        # 清空快照列表但保留会话条目
-        entry["snapshots"] = []
-        return snapshots
-
-    def _discard_session_snapshots(self, event: AstrMessageEvent) -> None:
-        """清理当前会话快照和计数器"""
-        _pop_pending_event_snapshot(self, event)
-        session_key = self._get_session_key(event)
-        self._request_snapshots.pop(session_key, None)
-        self._session_counters.pop(session_key, None)
-
-    def _increment_session_counter(self, event: AstrMessageEvent) -> int:
-        """递增会话对话计数器并返回当前值"""
-        key = self._get_session_key(event)
-        self._session_counters[key] = self._session_counters.get(key, 0) + 1
-        return self._session_counters[key]
+    def _turn_snapshot(
+        self,
+        event: AstrMessageEvent,
+        prompt: str,
+        sender_id: str,
+        turn_messages: list[tuple[str, str]],
+    ) -> dict:
+        """保留有序的可见消息；群聊追加输入没有独立的可信发送者。"""
+        private = UMOInfo.parse(event.unified_msg_origin).session_type == "private"
+        messages = []
+        remaining = dict.fromkeys(("user", "assistant"), self.MAX_SNAPSHOT_CHARS)
+        rendered_left = sum(remaining.values())
+        suffix = _snapshot_time_suffix(event.created_at)
+        for index, (role, value) in enumerate([("user", prompt), *turn_messages]):
+            speaker = sender_id if role == "user" and (index == 0 or private) else ""
+            framing = len(_snapshot_prefix(role, speaker)) + len(suffix) + 1
+            limit = min(remaining[role], rendered_left - framing)
+            if role == "assistant":
+                limit = min(limit, self.EXTRACTION_ASSISTANT_MAX_CHARS)
+            if not value or limit <= 0:
+                continue
+            text = value[:limit]
+            message = {"role": role, "text": text}
+            if role == "user":
+                message["sender_id"] = speaker
+            messages.append(message)
+            remaining[role] -= len(text)
+            rendered_left -= len(text) + framing
+        return {
+            "messages": messages,
+            "sender_id": sender_id,
+            "timestamp": event.created_at,
+        }
 
     async def _maybe_expire_stale_memories(self) -> None:
-        """节流触发 TTL 过期（P1.1）。仿 _cleanup_expired_snapshots 的间隔模式。"""
+        """按扫描间隔触发记忆 TTL 过期。"""
         now = time.time()
         if now - self._last_ttl_expire < self.TTL_EXPIRE_INTERVAL:
             return
@@ -1525,25 +1403,6 @@ class MemoryPlugin(Star):
             f"[简单长期记忆] 巩固 {len(candidates)} 条 → 1 条摘要，标记原文 {marked} 条"
         )
 
-    def _cleanup_expired_snapshots(self, current_time: float | None = None) -> None:
-        """清理过期的请求快照"""
-        current_time = current_time or time.time()
-        if current_time - self._last_snapshot_cleanup < self.SNAPSHOT_CLEANUP_INTERVAL:
-            return
-        self._last_snapshot_cleanup = current_time
-
-        expired_keys = [
-            key
-            for key, entry in self._request_snapshots.items()
-            if current_time - entry.get("timestamp", 0) > self.SNAPSHOT_TTL
-        ]
-        for key in expired_keys:
-            del self._request_snapshots[key]
-            self._session_counters.pop(key, None)
-        for key in list(self._session_counters):
-            if key not in self._request_snapshots:
-                self._session_counters.pop(key, None)
-
     # ==================== JSON 解析辅助 ====================
 
     def _strip_json_fence(self, text: str) -> str:
@@ -1561,51 +1420,27 @@ class MemoryPlugin(Star):
     ) -> str:
         """从快照列表构建带消息时间的对话文本。"""
         assistant_limit = self.EXTRACTION_ASSISTANT_MAX_CHARS
-
-        def _clip_assistant(text: str) -> str:
-            if len(text) <= assistant_limit:
-                return text
-            return text[:assistant_limit] + "…"
-
-        def _timestamp_suffix(value: Any) -> str:
-            if value in (None, ""):
-                return ""
-            try:
-                rendered = time.strftime(
-                    "%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(value))
-                )
-            except (OverflowError, OSError, TypeError, ValueError):
-                return ""
-            return f" [消息时间: {rendered}]"
-
         lines = []
         for snapshot in snapshots:
-            ordered_messages = snapshot.get("messages")
-            if isinstance(ordered_messages, list) and ordered_messages:
-                for item in ordered_messages:
-                    role = item.get("role", "")
-                    text = item.get("text", "")
-                    if not text:
-                        continue
-                    suffix = _timestamp_suffix(
-                        item.get("timestamp", snapshot.get("timestamp"))
-                    )
-                    if role == "user":
-                        sid = item.get("sender_id", "")
-                        sender_label = f"用户:{sid}" if sid else "用户"
-                        lines.append(f"[{sender_label}]: {text}{suffix}")
-                    elif role == "assistant":
-                        lines.append(f"[助手]: {_clip_assistant(text)}{suffix}")
-                continue
-            prompt = snapshot.get("prompt", "")
-            response = snapshot.get("response", "")
-            sender_id = snapshot.get("sender_id", "")
-            suffix = _timestamp_suffix(snapshot.get("timestamp"))
-            if prompt:
-                sender_label = f"用户:{sender_id}" if sender_id else "用户"
-                lines.append(f"[{sender_label}]: {prompt}{suffix}")
-            if response:
-                lines.append(f"[助手]: {_clip_assistant(response)}{suffix}")
+            messages = snapshot.get("messages") or [
+                {
+                    "role": "user",
+                    "text": snapshot.get("prompt"),
+                    "sender_id": snapshot.get("sender_id", ""),
+                },
+                {"role": "assistant", "text": snapshot.get("response")},
+            ]
+            for item in messages:
+                role, text = item["role"], item.get("text")
+                if role not in ("user", "assistant") or not text:
+                    continue
+                if role == "assistant" and len(text) > assistant_limit:
+                    text = text[:assistant_limit] + "…"
+                prefix = _snapshot_prefix(role, item.get("sender_id", ""))
+                suffix = _snapshot_time_suffix(
+                    item.get("timestamp", snapshot.get("timestamp"))
+                )
+                lines.append(f"{prefix}{text}{suffix}")
         return "\n".join(lines)
 
     @staticmethod
@@ -1652,12 +1487,16 @@ class MemoryPlugin(Star):
             keywords = json.loads(result)
             if isinstance(keywords, list) and keywords:
                 optimized = " ".join(str(k) for k in keywords[:5])
-                logger.debug(f"[简单长期记忆] 检索优化: {optimized}")
+                logger.debug(
+                    "[简单长期记忆] 检索优化: %s", _debug_content_summary(optimized)
+                )
                 return optimized
         except asyncio.TimeoutError:
             logger.debug("[简单长期记忆] 检索优化超时，使用原始查询")
         except Exception as e:
-            logger.debug(f"[简单长期记忆] 检索优化失败，使用原始查询: {e}")
+            logger.debug(
+                "[简单长期记忆] 检索优化失败，使用原始查询: %s", type(e).__name__
+            )
 
         return raw_query
 
@@ -1689,13 +1528,18 @@ class MemoryPlugin(Star):
 
     @filter.on_llm_request()
     async def inject_memories(self, event: AstrMessageEvent, request: ProviderRequest):
-        if not self.memory_mgr:
+        if not self.memory_mgr or getattr(event, "_is_maintenance_internal", False):
             return
-
+        is_wakeup = _is_wakeup_event(event)
+        if (
+            not is_wakeup
+            and (self._realtime_interval() or self._inbox_collection_active())
+            and not _is_agent_managed_event(self, event)
+        ):
+            source = await self._turn_source(event, request)
+            _set_pending_event_snapshot(self, event, source)
         if not self.config.get("auto_memorize", True):
             return
-
-        is_wakeup = _is_wakeup_event(event)
         if is_wakeup:
             if not _has_real_wakeup_sender(event):
                 return
@@ -1708,10 +1552,6 @@ class MemoryPlugin(Star):
             task.add_done_callback(self._background_tasks.discard)
 
         try:
-            # 累积请求快照（等待响应后完成；程序唤醒不参与自动提取）
-            if not is_wakeup:
-                self._accumulate_request_snapshot(event, request)
-
             # 构建召回查询
             contexts = _normalize_contexts(request.contexts)
             deadline = time.monotonic() + recall_timeout(self.config)
@@ -1723,7 +1563,7 @@ class MemoryPlugin(Star):
             logger.debug(
                 "[简单长期记忆] 自动注入查询已构建: contexts=%s, query=%s",
                 len(contexts),
-                _debug_content_summary(query, preview_limit=0),
+                _debug_content_summary(query),
             )
 
             # 池空短路：无活跃记忆时跳过查询优化与召回，避免空库白烧 LLM/embedding
@@ -1791,13 +1631,9 @@ class MemoryPlugin(Star):
         """标记由 Agent 生命周期收口的事件，避免子代理与 Steering 重复触发提取。"""
         if not self.memory_mgr:
             return
-        if not (
-            self.config.get("auto_memorize", True) or self._inbox_collection_active()
-        ):
+        if not (self._realtime_interval() or self._inbox_collection_active()):
             return
-        if _is_wakeup_event(event):
-            return
-        if getattr(event, "_is_maintenance_internal", False):
+        if _is_wakeup_event(event) or getattr(event, "_is_maintenance_internal", False):
             return
         _mark_agent_managed_event(self, event)
         if _is_subagent_run(run_context):
@@ -1805,6 +1641,9 @@ class MemoryPlugin(Star):
 
         raw_messages = getattr(run_context, "messages", None)
         messages = raw_messages if isinstance(raw_messages, list) else []
+        source = _pop_pending_event_snapshot(self, event) or await self._turn_source(
+            event
+        )
         _set_agent_run_state(
             self,
             event,
@@ -1812,6 +1651,7 @@ class MemoryPlugin(Star):
                 "start_len": len(messages),
                 "anchor": messages[-1] if messages else None,
                 "message_str": str(getattr(event, "message_str", "") or "").strip(),
+                "source": source,
             },
         )
 
@@ -1822,455 +1662,312 @@ class MemoryPlugin(Star):
         run_context: Any,
         response: LLMResponse | None = None,
     ):
-        """主 Agent 单轮收口：快照提取（auto_memorize）与缓冲表采集相互独立。"""
-        if not self.memory_mgr:
+        """只让主 Agent 的正常终态提交一次轮次。"""
+        if _is_subagent_run(run_context):
             return
-        inbox_active = self._inbox_collection_active()
-        if not (self.config.get("auto_memorize", True) or inbox_active):
-            return
-        if _is_wakeup_event(event) or _is_subagent_run(run_context):
-            return
-        if getattr(event, "_is_maintenance_internal", False):
-            _pop_agent_run_state(self, event)
-            return
-
-        _mark_agent_managed_event(self, event)
         run_state = _pop_agent_run_state(self, event)
-        end_reason = getattr(run_context, "run_end_reason", None)
-        resp_role = getattr(response, "role", None)
-        turn_messages = _collect_turn_messages(run_context, run_state)
-
-        final_text = ""
-        if resp_role != "err":
-            candidate = (
-                getattr(response, "completion_text", "")
-                or getattr(response, "result", "")
-                or ""
-            ).strip()
-            if not (
-                end_reason == "cancelled" and candidate == _ASTRBOT_INTERRUPTION_MESSAGE
-            ):
-                final_text = candidate
-
-        if final_text:
-            last_assistant = next(
-                (text for role, text in reversed(turn_messages) if role == "assistant"),
-                "",
-            )
-            if final_text != last_assistant:
-                turn_messages.append(("assistant", final_text))
-
-        assistant_replies = [
-            text for role, text in turn_messages if role == "assistant"
-        ]
-        assistant_output = "\n".join(assistant_replies)
-        if not assistant_output and (
-            end_reason in {"cancelled", "error"} or resp_role == "err"
-        ):
-            self._clear_pending_snapshot(event)
+        if run_state is None:
             return
-
-        inbox_row_id: int | None = None
-        if (
-            inbox_active
-            and end_reason not in {"cancelled", "error"}
-            and resp_role != "err"
-        ):
-            inbox_row_id = await self._append_inbox_turn(
-                # response 为空时回退到本轮已收集的助手回复，避免 brief 无故为空
-                event,
-                run_state,
-                turn_messages,
-                final_text or assistant_output,
-            )
-
-        # 实时提取只受 auto_memorize 控制；缓冲采集独立于该开关
-        extraction: dict[str, Any] = {"extraction_performed": False}
-        if self.config.get("auto_memorize", True):
-            extraction = await self._record_response_and_maybe_extract(
-                event, assistant_output, turn_messages=turn_messages
-            )
-        if (
-            inbox_row_id is not None
-            and extraction.get("extraction_performed")
-            and self.memory_mgr
-        ):
-            inbox = getattr(self.memory_mgr, "inbox", None)
-            if inbox is not None:
-                await inbox.mark_realtime_extracted(inbox_row_id)
-
-    def _clear_pending_snapshot(self, event: AstrMessageEvent) -> None:
-        """取消或报错且无有效回复时仅清除当前事件对应的待匹配请求。"""
-        _pop_pending_event_snapshot(self, event)
-        snapshots = getattr(self, "_request_snapshots", None)
-        if not isinstance(snapshots, dict):
+        if getattr(run_context, "run_end_reason", None) in {"cancelled", "error"}:
             return
-        entry = snapshots.get(self._get_session_key(event))
-        if not entry:
+        if response is not None and response.role != "assistant":
             return
-        pending_owner = _resolve_event_ref(entry.get("pending_event_ref"))
-        if pending_owner is None or pending_owner is event:
-            entry["pending_prompt"] = None
-            entry["pending_sender_id"] = ""
-            entry["pending_event_ref"] = None
+        messages = _collect_turn_messages(run_context, run_state)
+        final = (response.completion_text or "").strip() if response else ""
+        last_reply = next(
+            (text for role, text in reversed(messages) if role == "assistant"), ""
+        )
+        if final and final != last_reply:
+            messages.append(("assistant", final))
+        await self._finish_memory_turn(
+            event,
+            run_state["source"],
+            run_state["message_str"],
+            messages,
+            final or last_reply,
+        )
 
     def _inbox_collection_active(self) -> bool:
         """后台提取缓冲采集是否开启。"""
-        if not self.config.get("maintenance_enabled", False):
-            return False
-        inbox = getattr(self.memory_mgr, "inbox", None) if self.memory_mgr else None
-        return inbox is not None and inbox.ready
+        return bool(self.config.get("maintenance_enabled", False))
 
-    async def _get_current_conversation_id(self, umo: str) -> str:
+    async def _get_current_conversation_id(self, umo: str) -> str | None:
         """从真实 ConversationManager 读取当前会话 cid，不额外创建会话。"""
         manager = getattr(self.context, "conversation_manager", None)
         get_curr = getattr(manager, "get_curr_conversation_id", None)
         if not callable(get_curr):
-            return ""
+            return None
         try:
             cid = await get_curr(umo)
         except Exception as e:
             logger.debug(
                 "[简单长期记忆] 读取当前会话 cid 失败: error_type=%s", type(e).__name__
             )
-            return ""
+            return None
         return str(cid or "")
 
-    async def _append_inbox_turn(
+    async def _finish_memory_turn(
         self,
         event: AstrMessageEvent,
-        run_state: dict[str, Any] | None,
-        turn_messages: list[tuple[str, str]],
+        source: dict,
+        initial: str,
+        messages: list[tuple[str, str]],
         assistant_text: str,
-    ) -> int | None:
-        """把一轮正常收口的主轮次写入后台提取缓冲表，返回行 id。
-
-        sender_id 只取真实事件字段，不从正文推定；日志不输出对话正文。
-        """
-        inbox = getattr(self.memory_mgr, "inbox", None) if self.memory_mgr else None
-        if inbox is None or not inbox.ready:
-            return None
-        parsed_umo = UMOInfo.parse(event.unified_msg_origin)
-        if not parsed_umo.is_valid:
-            return None
-        initial_text = str((run_state or {}).get("message_str", "") or "").strip()
-        if _is_inbox_command_event(event) or _is_inbox_command_turn(initial_text):
-            return None
-        user_text = _build_inbox_user_text(run_state, turn_messages)
-        user_text = "\n".join(line.strip() for line in user_text.splitlines())
-        user_text = user_text[:INBOX_USER_TEXT_MAX_CHARS]
-        if len(user_text) < INBOX_MIN_USER_TEXT_CHARS:
-            return None
-        assistant_brief = (assistant_text or "").strip()[
-            :INBOX_ASSISTANT_BRIEF_MAX_CHARS
+    ) -> None:
+        interval = self._realtime_interval()
+        nightly = self._inbox_collection_active()
+        if not (interval or nightly) or not self.memory_mgr:
+            return
+        inbox = self.memory_mgr.inbox
+        if inbox is None or not await inbox.ensure_table():
+            return
+        umo = event.unified_msg_origin
+        parsed = UMOInfo.parse(umo)
+        cid = source["cid"]
+        if not parsed.is_valid or source["umo"] != umo or cid is None:
+            return
+        if _is_inbox_command_event(event) or _is_inbox_command_turn(initial):
+            return
+        prompt = source["prompt"] or initial
+        if _is_inbox_command_turn(prompt):
+            return
+        user_text = _build_inbox_user_text(initial or prompt, messages, parsed.is_group)
+        user_text = "\n".join(line.strip() for line in user_text.splitlines())[
+            :INBOX_USER_TEXT_MAX_CHARS
         ]
-        if (
+        brief = assistant_text.strip()[:INBOX_ASSISTANT_BRIEF_MAX_CHARS]
+        if len(user_text) < INBOX_MIN_USER_TEXT_CHARS or (
             len(user_text) < INBOX_LOW_INFO_USER_CHARS
-            and len(assistant_brief) > INBOX_LOW_INFO_ASSISTANT_CHARS
+            and len(brief) > INBOX_LOW_INFO_ASSISTANT_CHARS
         ):
-            # 用户输入极短而内容几乎全在助手输出：单向回显不入缓冲
-            return None
-        conversation_id = await self._get_current_conversation_id(
-            event.unified_msg_origin
+            return
+        sender = source["sender_id"] if prompt.strip() or not parsed.is_group else ""
+        snapshot = (
+            self._turn_snapshot(event, prompt, sender, messages) if interval else None
         )
         record = InboxRecord(
-            umo=event.unified_msg_origin,
-            platform_id=parsed_umo.platform_id,
-            session_type=parsed_umo.session_type,
-            session_id=parsed_umo.session_id,
-            conversation_id=conversation_id,
-            sender_id=event.get_sender_id(),
-            sender_name=event.get_sender_name(),
-            user_text=user_text,
-            assistant_brief=assistant_brief,
+            umo=umo,
+            platform_id=parsed.platform_id,
+            session_type=parsed.session_type,
+            session_id=parsed.session_id,
+            conversation_id=cid,
+            sender_id=sender,
+            sender_name=event.get_sender_name() if nightly else "",
+            user_text=user_text if nightly else "",
+            assistant_brief=brief if nightly else "",
+            created_at=datetime.fromtimestamp(
+                event.created_at, timezone.utc
+            ).isoformat(),
         )
-        return await inbox.append(record)
+        row_id = await inbox.append(record, snapshot=snapshot, nightly=nightly)
+        if row_id is None or not interval:
+            return
+        windows = inbox.realtime
+        async with windows.lock(umo, cid):
+            try:
+                keys = await windows.prepare(
+                    umo,
+                    cid,
+                    interval,
+                    lambda rows: self._split_realtime_window(parsed, rows),
+                )
+                for key in keys:
+                    batch = await windows.load(key)
+                    if batch is not None:
+                        await self._process_realtime_batch(event, windows, batch)
+            except Exception as exc:
+                logger.warning(
+                    "[简单长期记忆] 实时窗口进度更新失败: %s", type(exc).__name__
+                )
 
     def _plugin_gate(self) -> MemoryGate:
-        """插件级长生命周期闸门，保留 Decision 未配置的探测缓存。"""
+        """实时提取和工具写入复用同一个准入闸门。"""
         gate = getattr(self, "_memory_gate", None)
         if gate is None:
             gate = MemoryGate(
                 decision_service=getattr(self.context, "decision", None),
                 provider_manager=getattr(self.context, "provider_manager", None),
+                decision_provider_id=self.config.get("decision_provider_id"),
             )
             self._memory_gate = gate
         return gate
 
     @filter.on_llm_response()
     async def extract_memories(self, event: AstrMessageEvent, response: LLMResponse):
-        if not self.memory_mgr:
+        if (
+            not self.memory_mgr
+            or _is_wakeup_event(event)
+            or _is_agent_managed_event(self, event)
+            or getattr(event, "_is_maintenance_internal", False)
+        ):
             return
-
-        if not self.config.get("auto_memorize", True):
+        if response.is_chunk or response.tools_call_name or response.role == "tool":
             return
-
-        if _is_wakeup_event(event) or _is_agent_managed_event(self, event):
+        pending = _pop_pending_event_snapshot(self, event)
+        if pending is None or response.role != "assistant":
             return
-
-        assistant_output = (
-            getattr(response, "completion_text", "")
-            or getattr(response, "result", "")
-            or ""
+        final = (response.completion_text or "").strip()
+        await self._finish_memory_turn(
+            event, pending, event.message_str, [("assistant", final)], final
         )
-        await self._record_response_and_maybe_extract(event, assistant_output)
 
-    async def _record_response_and_maybe_extract(
-        self,
-        event: AstrMessageEvent,
-        assistant_output: str,
-        *,
-        turn_messages: list[tuple[str, str]] | None = None,
-    ) -> dict[str, Any]:
-        """按间隔提取记忆并返回明确结果，供调用方判断是否标记实时提取。"""
+    def _realtime_input(
+        self, parsed: UMOInfo, snapshots: list[dict]
+    ) -> tuple[str, list[str], str]:
+        senders = list(
+            dict.fromkeys(
+                item["sender_id"]
+                for snapshot in snapshots
+                for item in snapshot["messages"]
+                if item["role"] == "user" and item.get("sender_id")
+            )
+        )
+        conversation = self._build_conversation_from_snapshots(snapshots)
+        prompt = MEMORY_EXTRACTION_PROMPT.substitute(
+            platform_id=parsed.platform_id,
+            session_type=parsed.session_type,
+            session_id=parsed.session_id,
+            sender_id=snapshots[-1]["sender_id"],
+            known_sender_ids=json.dumps(senders, ensure_ascii=False),
+            conversation=conversation,
+        )
+        return prompt, senders, conversation
 
-        def _result(performed: bool = False, **extra: Any) -> dict[str, Any]:
-            base: dict[str, Any] = {
-                "extraction_performed": performed,
-                "stored": 0,
-                "gate_rejected": 0,
-                "gate_unavailable": 0,
-            }
-            base.update(extra)
-            return base
+    def _split_realtime_window(
+        self, parsed: UMOInfo, rows: list[tuple[int, dict]]
+    ) -> Iterator[list[int]]:
+        min_chars = self.config.get("extraction_min_content_length", 150)
+        if self._snapshot_user_text_length([s for _, s in rows]) < min_chars:
+            return
+        ids: list[int] = []
+        snapshots: list[dict] = []
+        for row_id, snapshot in rows:
+            snapshots.append(snapshot)
+            prompt_chars = len(self._realtime_input(parsed, snapshots)[0])
+            if ids and prompt_chars > REALTIME_PROMPT_MAX_CHARS:
+                yield ids
+                ids = []
+                snapshots = [snapshot]
+            ids.append(row_id)
+        yield ids
 
+    async def _process_realtime_batch(
+        self, event: AstrMessageEvent, windows: RealtimeWindows, batch: RealtimeBatch
+    ) -> None:
+        parsed = UMOInfo.parse(event.unified_msg_origin)
+        prompt, senders, conversation = self._realtime_input(parsed, batch.snapshots)
+        plan = batch.plan
+        if plan and plan.get("refused"):
+            await windows.settle(batch.key, refused=True)
+            return
         try:
-            extraction_interval = _read_positive_int(
-                self.config.get("extraction_interval", 20), 20
-            )
-            if extraction_interval <= 0:
-                self._discard_session_snapshots(event)
-                return _result()
-
-            # 用响应完成快照（仅在具备轮内有序消息时传关键字参数，兼容旧测试桩）
-            if turn_messages:
-                self._complete_snapshot_with_response(
-                    event, assistant_output, turn_messages=turn_messages
+            provider = None
+            if plan is None or plan["gate"]:
+                provider = await self._get_llm_provider_id(event, "extraction")
+                if not provider:
+                    raise RuntimeError("no extraction provider")
+            if plan is None:
+                memories = await self._extract_realtime_candidates(
+                    provider, prompt, parsed.session_type
                 )
-            else:
-                self._complete_snapshot_with_response(event, assistant_output)
-
-            # 递增会话对话计数器
-            current_count = self._increment_session_counter(event)
-
-            # 检查是否达到提取间隔
-            if current_count % extraction_interval != 0:
-                return _result()
-
-            # 先校验 UMO 再清空快照缓冲，无效 UMO 保留累积对话等下个间隔重试
-            parsed_umo = UMOInfo.parse(event.unified_msg_origin)
-            if not parsed_umo.is_valid:
-                logger.warning("[简单长期记忆] 自动提取跳过: invalid_umo")
-                return _result()
-
-            # 获取累积的快照列表
-            snapshots = self._get_and_clear_session_snapshots(event)
-            if not snapshots:
-                return _result()
-
-            # 构建对话文本（包含所有累积的对话）
-            conversation = self._build_conversation_from_snapshots(snapshots)
-
-            # 检查有效用户文本最小长度（不含角色标签与助手输出）
-            min_length = self.config.get("extraction_min_content_length", 150)
-            user_text_length = self._snapshot_user_text_length(snapshots)
-            if user_text_length < min_length:
-                logger.debug(
-                    f"[简单长期记忆] 有效用户文本长度 {user_text_length} < {min_length}，跳过提取"
+                plan = {
+                    "gate": [
+                        {**mem, "extraction_id": f"realtime:{batch.key}:{i}"}
+                        for i, mem in enumerate(memories)
+                    ],
+                    "store": [],
+                }
+                await windows.save_plan(batch.key, plan)
+            if candidates := plan["gate"]:
+                outcomes = await self._evaluate_store_gate(
+                    candidates, conversation, provider
                 )
-                return _result()
-
-            if not conversation:
-                return _result()
-
-            # 获取提取模型
-            provider_id = await self._get_llm_provider_id(event, "extraction")
-            if not provider_id:
-                logger.debug("[简单长期记忆] 未配置提取模型，跳过记忆提取")
-                return _result()
-
-            allowed_sender_ids = list(
-                dict.fromkeys(
-                    str(snapshot["sender_id"])
-                    for snapshot in snapshots
-                    if snapshot.get("sender_id")
-                )
+                if any(
+                    outcome.status == "upstream_refused"
+                    for outcome in outcomes.values()
+                ):
+                    raise UpstreamRefused
+                unavailable = []
+                for i, candidate in enumerate(candidates):
+                    outcome = outcomes.get(str(i))
+                    if outcome is None or outcome.status == "unavailable":
+                        unavailable.append(candidate)
+                    elif outcome.approved:
+                        plan["store"].append(candidate)
+                plan["gate"] = unavailable
+                await windows.save_plan(batch.key, plan)
+            source = _MaintenanceEvent(
+                event.unified_msg_origin, batch.snapshots[-1]["sender_id"]
             )
-
-            logger.debug(
-                "[简单长期记忆] 自动提取开始: snapshots=%s, conversation=%s, "
-                "interval=%s, counter=%s, provider_configured=%s",
-                len(snapshots),
-                _debug_content_summary(conversation, preview_limit=0),
-                extraction_interval,
-                current_count,
-                bool(provider_id),
-            )
-            extraction_started_at = time.monotonic()
-            # 调用 LLM 提取记忆
-            prompt = MEMORY_EXTRACTION_PROMPT.substitute(
-                platform_id=parsed_umo.platform_id,
-                session_type=parsed_umo.session_type,
-                session_id=parsed_umo.session_id,
-                sender_id=event.get_sender_id(),
-                known_sender_ids=json.dumps(allowed_sender_ids, ensure_ascii=False),
-                conversation=conversation,
-            )
-            try:
-                llm_response = await self.context.llm_generate(
-                    chat_provider_id=provider_id,
-                    prompt=prompt,
-                )
-                extraction_result = getattr(llm_response, "completion_text", "") or ""
-
-                logger.debug(
-                    "[简单长期记忆] 自动提取 LLM 完成: elapsed_ms=%s, result=%s",
-                    round((time.monotonic() - extraction_started_at) * 1000),
-                    _debug_content_summary(extraction_result, preview_limit=0),
-                )
-
-            except Exception as e:
-                logger.warning(f"[简单长期记忆] LLM 提取调用失败: {e}")
-                return _result()
-
-            # 解析提取结果
-            memories = self._parse_extracted_memories(
-                extraction_result, parsed_umo.session_type
-            )
-            logger.debug(
-                "[简单长期记忆] 自动提取解析完成: parsed=%s",
-                len(memories),
-            )
-            # LLM 已实际调用并返回：即使候选为空也算完成一次提取
-            extraction_done = _result(performed=True)
-            if not memories:
-                return extraction_done
-
-            # 准入闸门：解析后的候选在查重与写入之前批量判定
-            gate_outcomes = await self._evaluate_store_gate(
-                memories, conversation, provider_id
-            )
-
-            # 存储提取的记忆
-            stored_count = 0
-            skipped_empty_count = 0
-            skipped_duplicate_count = 0
-            store_failures = 0
-            for idx, mem in enumerate(memories):
-                outcome = gate_outcomes.get(str(idx))
-                if outcome is not None and outcome.status == "rejected":
-                    extraction_done["gate_rejected"] += 1
-                    continue
-                if outcome is None or outcome.status == "unavailable":
-                    # 判定失败 fail closed：本条不入库，不中断其余候选
-                    extraction_done["gate_unavailable"] += 1
-                    continue
-                memory_domain = mem.get("type", "fact")
-                scope = mem.get("scope", MemoryScope.PERSONAL)
-                content = mem.get("content", "")
-                subject = mem.get("subject", "")
-                subjects = mem.get("subjects", []) or ([subject] if subject else [])
-                if scope == MemoryScope.PERSONAL:
-                    try:
-                        subjects = validate_owner_ids(subjects, allowed_sender_ids)
-                    except ValueError:
-                        logger.warning(
-                            "[简单长期记忆] 自动提取拒绝个人记忆: untrusted_subject"
-                        )
-                        continue
-                else:
-                    subject = _current_speaker_subject(event, scope)
-                entities = mem.get("entities", [])
-                topics = mem.get("topics", [])
-                disclosure = mem.get("disclosure", "")
-                importance = mem.get("importance", 3)
-                owner_sender_ids = subjects if scope == MemoryScope.PERSONAL else []
-                owner_user_ids = [
-                    build_user_id(parsed_umo.platform_id, sender_id)
-                    for sender_id in owner_sender_ids
-                ]
-
-                if not content:
-                    skipped_empty_count += 1
-                    continue
-
-                domain = normalize_domain(memory_domain)
-
-                duplicate_uri = await self.memory_mgr.find_scoped_duplicate(
-                    content=content,
-                    memory_scope=scope,
-                    platform_id=parsed_umo.platform_id,
-                    session_id=parsed_umo.session_id,
-                    umo=event.unified_msg_origin,
-                    owner_user_id=owner_user_ids[0] if owner_user_ids else "",
-                    owner_user_ids=owner_user_ids,
-                )
-                if duplicate_uri:
-                    skipped_duplicate_count += 1
-                    logger.debug(
-                        f"[简单长期记忆] 自动提取查重命中，跳过写入: {duplicate_uri}"
-                    )
-                    continue
-                try:
-                    uri = await self.memory_mgr.store_memory(
-                        event=event,
-                        content=content,
-                        domain=domain,
-                        memory_type=MemoryType.NORMAL,
-                        disclosure=disclosure,
-                        importance=importance,
-                        memory_scope=scope,
-                        subject=subject,
-                        entities=entities,
-                        topics=topics,
-                        owner_sender_ids=owner_sender_ids,
-                        allowed_sender_ids=allowed_sender_ids,
-                    )
-                    stored_count += 1
-                    logger.debug(
-                        "[简单长期记忆] 自动提取写入完成: uri=%s, domain=%s, "
-                        "scope=%s, content=%s",
-                        uri,
-                        domain,
-                        scope,
-                        _debug_content_summary(content),
-                    )
-                except Exception as e:
-                    store_failures += 1
-                    logger.warning(
-                        "[简单长期记忆] 自动提取写入失败: domain=%s, scope=%s, "
-                        "content=%s, error_type=%s, error=%s",
-                        domain,
-                        scope,
-                        _debug_content_summary(content),
-                        type(e).__name__,
-                        e,
-                    )
-
-            extraction_done["stored"] = stored_count
-            logger.debug(
-                "[简单长期记忆] 自动提取完成: snapshots=%s, parsed=%s, "
-                "stored=%s, skipped_empty=%s, skipped_duplicate=%s, "
-                "gate_rejected=%s, gate_unavailable=%s, store_failures=%s, "
-                "elapsed_ms=%s",
-                len(snapshots),
-                len(memories),
-                stored_count,
-                skipped_empty_count,
-                skipped_duplicate_count,
-                extraction_done["gate_rejected"],
-                extraction_done["gate_unavailable"],
-                store_failures,
-                round((time.monotonic() - extraction_started_at) * 1000),
-            )
+            while plan["store"]:
+                await self._store_realtime_candidate(source, senders, plan["store"][0])
+                plan["store"].pop(0)
+                await windows.save_plan(batch.key, plan)
+            if plan["gate"]:
+                raise RuntimeError("gate unavailable")
+        except UpstreamRefused:
+            await windows.save_plan(batch.key, {"refused": True})
+            await windows.settle(batch.key, refused=True)
             logger.info(
-                f"[简单长期记忆] 已从 {len(snapshots)} 轮对话中存储 {stored_count} 条记忆（候选 {len(memories)} 条）"
+                "[简单长期记忆] 上游拒绝实时提取，已隔离 %s 轮", len(batch.snapshots)
             )
-            return extraction_done
+            return
+        except Exception as exc:
+            await windows.failed(batch.key)
+            logger.warning(
+                "[简单长期记忆] 实时提取未完成: turns=%s, error_type=%s",
+                len(batch.snapshots),
+                type(exc).__name__,
+            )
+            return
+        await windows.settle(batch.key)
 
-        except Exception as e:
-            logger.warning(f"[简单长期记忆] 提取记忆失败: {e}")
-            return _result()
+    async def _extract_realtime_candidates(
+        self, provider: str, prompt: str, session_type: str
+    ) -> list[dict]:
+        if len(prompt) > REALTIME_PROMPT_MAX_CHARS:
+            raise ValueError("realtime input exceeds character limit")
+        try:
+            response = await self.context.llm_generate(
+                chat_provider_id=provider, prompt=prompt
+            )
+        except Exception as exc:
+            if is_upstream_refusal(exc):
+                raise UpstreamRefused from None
+            raise
+        choices = getattr(response.raw_completion, "choices", ())
+        if any(getattr(choice.message, "refusal", None) for choice in choices):
+            raise UpstreamRefused
+        if response.role != "assistant":
+            raise ValueError("invalid extraction role")
+        return parse_realtime_memories(response.completion_text, session_type)
+
+    async def _store_realtime_candidate(
+        self, event: _MaintenanceEvent, senders: list[str], mem: dict
+    ) -> None:
+        scope = mem["scope"]
+        owners = []
+        if scope == MemoryScope.PERSONAL:
+            try:
+                owners = validate_owner_ids(mem["subjects"], senders)
+            except ValueError:
+                logger.warning("[简单长期记忆] 自动提取拒绝个人记忆: untrusted_subject")
+                return
+        await self.memory_mgr.store_memory(
+            event=event,
+            content=mem["content"],
+            domain=normalize_domain(mem["type"]),
+            disclosure=mem["disclosure"],
+            importance=mem["importance"],
+            memory_scope=scope,
+            subject=owners[0] if owners else _current_speaker_subject(event, scope),
+            entities=mem["entities"],
+            topics=mem["topics"],
+            owner_sender_ids=owners,
+            allowed_sender_ids=senders,
+            extra_metadata={"extraction_id": mem["extraction_id"]},
+            deduplicate=True,
+        )
 
     async def _evaluate_store_gate(
         self,
@@ -2333,6 +2030,10 @@ class MemoryPlugin(Star):
             return None
         if outcome is not None and outcome.status == "rejected":
             return f"Error: memory rejected by admission gate ({outcome.reason})"
+        if outcome is not None and outcome.status == "upstream_refused":
+            return "Error: memory admission refused by upstream provider"
+        if outcome is not None and outcome.reason == GATE_DECISION_CONFIG_ERROR:
+            return f"Error: {outcome.reason}; check the plugin's Decision provider ID"
         return "Error: memory gate temporarily unavailable, please retry later"
 
     # ==================== 用户命令 ====================
@@ -4244,8 +3945,12 @@ class MemoryPlugin(Star):
         try:
             result = await scheduler.runner.run_test_stage(stage)
         except Exception as e:
-            logger.exception("[简单长期记忆] 后台测试失败: stage=%s", stage)
-            return f"[后台整理测试: {stage}]\n  结果: 失败 ({e})\n  模式: dry-run，无持久化写入"
+            logger.warning(
+                "[简单长期记忆] 后台测试失败: stage=%s, error_type=%s",
+                stage,
+                type(e).__name__,
+            )
+            return f"[后台整理测试: {stage}]\n  结果: 失败 ({type(e).__name__})\n  模式: dry-run，无持久化写入"
 
         report = [f"[后台整理测试: {stage}]", "  模式: dry-run（不执行持久化写入）"]
         purge = result.get("purge")
@@ -4262,18 +3967,10 @@ class MemoryPlugin(Star):
             metrics = extract.get("metrics") or {}
             inbox_stats = metrics.get("inbox") or {}
             report.append(
-                "  extract: 解析 {parsed}，缓冲行 {rows}，产出块 {blocks}，"
-                "闸门通过 {approved}/拒绝 {rejected}/失败 {unavailable}，"
-                "新增 {created}，更新 {updated}".format(
-                    parsed="成功" if extract.get("parsed") else "失败",
-                    rows=inbox_stats.get("rows_fetched", 0),
-                    blocks=metrics.get("blocks", 0),
-                    approved=metrics.get("gate_approved", 0),
-                    rejected=metrics.get("gate_rejected", 0),
-                    unavailable=metrics.get("gate_unavailable", 0),
-                    created=metrics.get("created", 0),
-                    updated=metrics.get("updated", 0),
-                )
+                f"  extract: 解析 {'成功' if extract.get('parsed') else '失败'}，"
+                f"缓冲行 {inbox_stats.get('rows_fetched', 0)}，{format_extract_counts(metrics)}，"
+                f"待处理行={result.get('pending_rows')}，最老时间={result.get('oldest_pending_at') or '—'}，"
+                f"新增提案={metrics.get('created', 0)}，更新提案={metrics.get('updated', 0)}"
             )
         for name in ("organizer", "analyst"):
             manifest = result.get(name)
@@ -4295,9 +3992,11 @@ class MemoryPlugin(Star):
                 ]
                 if name == "organizer":
                     parts.append(
-                        "巡检 {inspected}，merge {merge}，archive {archive}，"
-                        "update {update}".format(
+                        "巡检 {inspected}，上游拒绝 {refused}，预算延期 {deferred}，"
+                        "merge {merge}，archive {archive}，update {update}".format(
                             inspected=metrics.get("inspected", 0),
+                            refused=metrics.get("inspection_upstream_refused", 0),
+                            deferred=metrics.get("inspection_budget_deferred", 0),
                             merge=metrics.get("op_merge", 0),
                             archive=metrics.get("op_archive", 0),
                             update=metrics.get("op_update", 0),
@@ -4305,8 +4004,9 @@ class MemoryPlugin(Star):
                     )
                 else:
                     parts.append(
-                        "link {link}，conflict {conflict}，merge {merge}".format(
+                        "link {link}，conflict {conflict}，merge {merge}，上游拒绝 {refused}".format(
                             link=metrics.get("op_new_link", 0),
+                            refused=metrics.get("upstream_refused", 0),
                             conflict=metrics.get("op_contradiction", 0),
                             merge=metrics.get("op_merge", 0),
                         )
@@ -4334,17 +4034,20 @@ class MemoryPlugin(Star):
             report.append(f"  reviewer: 裁决 {result['reviewer_verdicts_count']}")
         llm_stats = result.get("llm_stats") or {}
         report.append(
-            "  LLM: 调用 {calls}，缓存命中 {cache_hits}，错误 {errors}".format(
+            "  LLM: 调用 {calls}，缓存命中 {cache_hits}，模型错误 {errors}".format(
                 calls=llm_stats.get("calls", 0),
                 cache_hits=llm_stats.get("cache_hits", 0),
                 errors=llm_stats.get("errors", 0),
             )
         )
-        errors = result.get("errors") or []
-        conclusion = (
-            "完成（无阶段错误）" if not errors else f"完成（{len(errors)} 项阶段错误）"
-        )
-        report.append(f"  结论: {conclusion}")
+        stage_errors = result.get("stage_errors")
+        if stage_errors is None:
+            stage_errors = sum(
+                bool(value.get("error"))
+                for value in result.values()
+                if isinstance(value, dict)
+            )
+        report.append(f"  结论: 阶段错误 {stage_errors}")
         return "\n".join(report)
 
     # ==================== LLM 工具 ====================

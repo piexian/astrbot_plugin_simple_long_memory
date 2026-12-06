@@ -15,11 +15,15 @@
     },
     "extraction_interval": {
       "description": "记忆提取间隔（轮）",
-      "hint": "每 N 轮对话后触发一次记忆提取，对这 N 轮对话内容进行总结"
+      "hint": "同一会话累计 N 个有效轮次后提取，重载后接续；内容较长时分批提取。"
     },
     "extraction_provider_id": {
       "description": "记忆提取模型",
       "hint": "用于从对话中提取记忆的 LLM 模型（留空则使用会话主 LLM）"
+    },
+    "decision_provider_id": {
+      "description": "记忆判定提供商 ID",
+      "hint": "填写 AstrBot 中 Decision 类型提供商的实例 ID，不是上游模型名。留空使用全局 Decision 提供商；全局未配置时使用聊天模型判定。"
     },
     "summarization_provider_id": {
       "description": "记忆总结模型",

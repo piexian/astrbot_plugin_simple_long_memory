@@ -19,6 +19,7 @@ import math
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -189,17 +190,12 @@ def _clamp_importance(importance: int) -> int:
         return 3
 
 
-def _debug_content_summary(value: Any, preview_limit: int = 80) -> dict[str, Any]:
-    """返回用于 DEBUG 的脱敏内容摘要。"""
+def _debug_content_summary(value: Any) -> dict[str, Any]:
+    """日志只记录正文字符数和短哈希。"""
     text = str(value or "").replace("\x00", " ")
-    compact = " ".join(text.split())
-    preview = compact[: max(0, preview_limit)]
-    if preview_limit > 0 and len(compact) > preview_limit:
-        preview += "..."
     return {
         "content_len": len(text),
         "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
-        "preview": preview,
     }
 
 
@@ -218,7 +214,7 @@ def _debug_filter_summary(filters: dict[str, Any]) -> dict[str, Any]:
 
 
 def _debug_memory_summary(memory: dict[str, Any]) -> dict[str, Any]:
-    """返回实际召回或注入记忆的 URI 与正文预览。"""
+    """返回召回或注入记忆的元数据、正文字数和短哈希。"""
     metadata = _safe_parse_metadata(memory.get("metadata", {}))
     body = (
         metadata.get("memory_content")
@@ -1261,6 +1257,8 @@ class MemoryManager:
         owner_sender_ids: list[str] | None = None,
         extra_metadata: dict[str, Any] | None = None,
         allowed_sender_ids: list[str] | None = None,
+        *,
+        deduplicate: bool = False,
     ) -> str:
         """存储记忆到知识库
 
@@ -1272,6 +1270,7 @@ class MemoryManager:
             memory_type: 记忆类型
             disclosure: 触发召回条件描述
             importance: 重要性等级 (1-5)
+            deduplicate: 在恢复同一提取写入后，对新候选按作用域和归属查重
 
         Returns:
             存储的记忆 ID
@@ -1325,27 +1324,28 @@ class MemoryManager:
             await self.ensure_kb_ready()
 
         extraction_id = (extra_metadata or {}).get("extraction_id")
+        owner_user_ids = self._build_owner_user_ids(
+            parsed.platform_id, owner_sender_ids
+        )
         if extraction_id:
-            for item in self._pending_writes:
-                if item.get("extraction_id") == extraction_id:
-                    if self._kv_put:
-                        await self._kv_put(
-                            "rebuild_pending_writes", self._pending_writes
-                        )
-                    return item["uri"]
-            if self._kb_helper:
-                existing = await self.vec_db.document_storage.get_documents(
-                    metadata_filters={
-                        "extraction_id": extraction_id,
-                        "is_memory_record": True,
-                    },
-                    limit=1,
-                )
-                if existing:
-                    await self._ensure_extraction_vector(existing[0])
-                    return str(
-                        _safe_parse_metadata(existing[0].get("metadata", {}))["uri"]
-                    )
+            recovered = await self._resume_extraction_write(
+                extraction_id, event.unified_msg_origin, memory_scope, owner_user_ids
+            )
+            if recovered is not None:
+                return recovered
+        if deduplicate:
+            duplicate = await self.find_scoped_duplicate(
+                content=content,
+                memory_scope=memory_scope,
+                platform_id=parsed.platform_id,
+                session_id=parsed.session_id,
+                umo=event.unified_msg_origin,
+                owner_user_ids=owner_user_ids
+                if memory_scope == MemoryScope.PERSONAL
+                else [],
+            )
+            if duplicate:
+                return duplicate
 
         logger.debug(
             "[简单长期记忆] 存储开始: uri=%s, domain=%s, memory_type=%s, "
@@ -1364,9 +1364,6 @@ class MemoryManager:
             umo = event.unified_msg_origin
             parsed, owner_user_id, owner_session_id = self._event_scope_ids(
                 event, owner_sender_ids[0]
-            )
-            owner_user_ids = self._build_owner_user_ids(
-                parsed.platform_id, owner_sender_ids
             )
             item = {
                 "content": content,
@@ -1480,6 +1477,46 @@ class MemoryManager:
             kb_registered,
         )
         return uri
+
+    async def _resume_extraction_write(
+        self, extraction_id: str, umo: str, scope: str, owner_ids: list[str]
+    ) -> str | None:
+        """同一来源的提取记录在缓冲或向量索引持久化后才算写入成功。"""
+        metadata = next(
+            (
+                item
+                for item in self._pending_writes
+                if item.get("extraction_id") == extraction_id
+            ),
+            None,
+        )
+        document = None
+        if metadata is None:
+            if not self._kb_helper:
+                return None
+            matches = await self.vec_db.document_storage.get_documents(
+                metadata_filters={
+                    "extraction_id": extraction_id,
+                    "is_memory_record": True,
+                },
+                limit=1,
+            )
+            if not matches:
+                return None
+            document = matches[0]
+            metadata = _safe_parse_metadata(document.get("metadata", {}))
+
+        if metadata.get("umo") != umo or metadata.get("memory_scope") != scope:
+            raise ValueError("extraction source mismatch")
+        if scope == MemoryScope.PERSONAL:
+            owners = metadata.get("owner_user_ids") or [metadata.get("owner_user_id")]
+            if set(owners) != set(owner_ids):
+                raise ValueError("extraction owner mismatch")
+        if document is not None:
+            await self._ensure_extraction_vector(document)
+        elif self._kv_put:
+            await self._kv_put("rebuild_pending_writes", self._pending_writes)
+        return str(metadata["uri"])
 
     async def _ensure_extraction_vector(self, document: dict[str, Any]) -> None:
         # AstrBot commits the document before its vector; a retry can see either
@@ -1931,7 +1968,7 @@ class MemoryManager:
             "domain=%s, requested_top_k=%s, all_users=%s, scope=%s, bump=%s",
             trace_id,
             source,
-            _debug_content_summary(query, preview_limit=0),
+            _debug_content_summary(query),
             domain or "",
             top_k,
             all_users,
@@ -2081,20 +2118,19 @@ class MemoryManager:
                 trace_id,
             )
 
-        # 召回时注入关联记忆（单跳，最多 3 条，排除 contradicts/supersedes）
-        if self._link_manager and not memory_scope:
+        if self._link_manager and not memory_scope and len(memories) < top_k:
             linked_memories = await self._run_recall_channel(
                 self._inject_linked_memories(
-                    memories, event, all_users=all_users, trace_id=trace_id
+                    memories,
+                    event,
+                    all_users=all_users,
+                    trace_id=trace_id,
+                    limit=top_k - len(memories),
                 ),
                 deadline,
                 trace_id,
             )
-            if linked_memories:
-                memories.extend(linked_memories)
-                # 关联注入后截断到 top_k，避免超出调用方预期
-                if top_k and len(memories) > top_k:
-                    memories = memories[:top_k]
+            memories.extend(linked_memories)
         if not all_users:
             memories = [m for m in memories if self._is_memory_visible(event, m)]
         logger.debug(
@@ -2111,111 +2147,39 @@ class MemoryManager:
     async def _inject_linked_memories(
         self,
         memories: list[dict[str, Any]],
-        event: AstrMessageEvent | None = None,
+        event: AstrMessageEvent,
         all_users: bool = False,
         trace_id: str = "",
+        *,
+        limit: int = 3,
     ) -> list[dict[str, Any]]:
-        """注入关联记忆（单跳，最多 3 条，排除 contradicts/supersedes）。
-
-        规则：
-        - 只召回未 deprecated 的关联记忆
-        - 单跳（不递归），最多 3 条关联记忆
-        - 总注入 token 预算上限（关联记忆 + 主记忆合计不超过 max_length）
-        - contradicts/supersedes 关系不注入召回，仅用于后台分析
-        """
-        if not self._link_manager:
+        """从前五条主命中扩展一跳，最多补入三条可见记忆。"""
+        primary_uris = [m.get("metadata", {}).get("uri") or "" for m in memories]
+        seed_uris = [uri for uri in primary_uris[:5] if uri]
+        if not self._link_manager or not seed_uris or limit <= 0:
             return []
 
-        # 收集所有主记忆的 URI
-        main_uris = [
-            m.get("metadata", {}).get("uri")
-            for m in memories
-            if m.get("metadata", {}).get("uri")
-        ]
-        if not main_uris:
-            return []
-
-        # 查询每条主记忆的关联（单跳，出边 + 入边，只取可注入类型）
-        linked_uris: set[str] = set()
-        linked_relations: dict[str, set[str]] = {}
-        for uri in main_uris[:5]:  # 限制查询数量，避免过多 DB 查询
-            try:
-                # 出边：uri → target
-                out_links = await self._link_manager.get_links_for_uri(
-                    uri=uri,
-                    injectable_only=True,
-                    min_confidence=0.5,
-                    limit=3,
-                )
-                for link in out_links:
-                    target_uri = link.get("target_uri", "")
-                    if target_uri and target_uri not in main_uris:
-                        linked_uris.add(target_uri)
-                        linked_relations.setdefault(target_uri, set()).add(
-                            link.get("relation_type", "related")
-                        )
-                # 入边：source → uri（对称关系反向查询）
-                in_links = await self._link_manager.get_links_to_uri(
-                    uri=uri,
-                    injectable_only=True,
-                    min_confidence=0.5,
-                    limit=3,
-                )
-                for link in in_links:
-                    source_uri = link.get("source_uri", "")
-                    if source_uri and source_uri not in main_uris:
-                        linked_relations.setdefault(source_uri, set()).add(
-                            link.get("relation_type", "related")
-                        )
-                        linked_uris.add(source_uri)
-            except Exception as e:
-                logger.debug(f"[简单长期记忆] 查询关联失败: {uri}, {e}")
-        if not linked_uris:
-            logger.debug(
-                "[简单长期记忆] 关联注入无候选: trace_id=%s, primary_count=%s",
-                trace_id or "-",
-                len(main_uris),
-            )
-            return []
-
-        # 拉取关联记忆内容（限制数量）
-        linked_memories: list[dict[str, Any]] = []
-        max_linked = 3  # 最多 3 条关联记忆
-        for uri in list(linked_uris)[:max_linked]:
-            try:
-                # 通过 URI 查询记忆
-                mem = await self._get_memory_by_uri(uri)
-                if mem and not mem.get("metadata", {}).get("deprecated", False):
-                    # 验证可见性，确保关联记忆对当前用户可见（all_users 模式下跳过）
-                    if (
-                        event
-                        and not all_users
-                        and not self._is_memory_visible(event, mem)
-                    ):
-                        logger.debug(f"[简单长期记忆] 关联记忆不可见，跳过: {uri}")
-                        continue
-                    # 标记为关联记忆
-                    # 标记关联来源和关系，供注入格式明确区分身份
-                    linked_meta = mem.setdefault("metadata", {})
-                    linked_meta["_is_linked"] = True
-                    linked_meta["_linked_relation_types"] = sorted(
-                        linked_relations.get(uri, {"related"})
-                    )
-                    linked_meta["_linked_from_uris"] = main_uris[:5]
-                    linked_memories.append(mem)
-            except Exception as e:
-                logger.debug(f"[简单长期记忆] 拉取关联记忆失败: {uri}, {e}")
+        limit = min(3, limit)
+        linked: dict[str, dict[str, Any]] = {}
+        candidates = self._link_manager.iter_recall_neighbors(seed_uris, primary_uris)
+        async with aclosing(candidates):
+            async for memory in candidates:
+                uri = memory["metadata"]["uri"]
+                if uri in linked:
+                    continue
+                if not all_users and not self._is_memory_visible(event, memory):
+                    continue
+                linked[uri] = memory
+                if len(linked) == limit:
+                    break
 
         logger.debug(
-            "[简单长期记忆] 关联注入完成: trace_id=%s, primary_count=%s, "
-            "candidate_count=%s, injected=%s, memories=%s",
+            "[简单长期记忆] 关联注入完成: trace_id=%s, primary_count=%s, injected=%s",
             trace_id or "-",
-            len(main_uris),
-            len(linked_uris),
-            len(linked_memories),
-            [_debug_memory_summary(memory) for memory in linked_memories],
+            len(primary_uris),
+            len(linked),
         )
-        return linked_memories
+        return list(linked.values())
 
     async def _get_memory_by_uri(self, uri: str) -> dict[str, Any] | None:
         """通过 URI 查询单条记忆。
@@ -2836,6 +2800,9 @@ class MemoryManager:
                 summary = _debug_memory_summary(
                     {"text": doc.get("text", ""), "metadata": metadata}
                 )
+                body = str(metadata.get("memory_content") or doc.get("text") or "")
+                compact = " ".join(body.replace("\x00", " ").split())
+                summary["preview"] = compact[:80] + ("..." if len(compact) > 80 else "")
                 records.append(summary)
                 fingerprint_items.append(
                     {

@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from real_stack import (
+    EMBED_DIM,
     MemoryManager,
     RealStackTestCase,
     make_memory_meta,
@@ -580,3 +581,164 @@ class SharingReadTests(RealStackTestCase):
                 for filters in filters_list
             )
             self.assertEqual(metadata["uri"] in hits, local_hit, metadata["uri"])
+
+
+class LinkedRecallTests(RealStackTestCase):
+    async def asyncSetUp(self):
+        await self.start_stack(
+            with_decision=False,
+            config={"use_reranker": False, "recall_sparse_fusion": False},
+        )
+        self.event = real_message_event(umo=PRIVATE_UMO, sender_id="bob")
+        self.server.set_embedding_vectors(
+            {
+                "coffee": [1.0, 0.0] + [0.0] * (EMBED_DIM - 2),
+                "neighbor": [0.0, 1.0] + [0.0] * (EMBED_DIM - 2),
+            }
+        )
+
+    async def add_doc(self, name, *, primary=False, doc_id=None, **metadata):
+        domain = "facts" if primary else "context"
+        uri = f"{domain}://{name}"
+        await self.mgr.vec_db.insert(
+            f"coffee {name}" if primary else f"neighbor {name}",
+            _meta(uri, domain=domain, umo=PRIVATE_UMO, **metadata),
+            doc_id or name,
+        )
+        return uri
+
+    async def add_edges(self, edges):
+        for source, target, relation, score in edges:
+            self.assertTrue(
+                await self.mgr.link_manager.add_link(
+                    source, target, relation, confidence=score
+                )
+            )
+
+    async def recall(self, *, event=None, **options):
+        return await self.mgr.recall_memories(
+            event or self.event, "coffee", domain="facts", **options
+        )
+
+    @staticmethod
+    def uris(memories):
+        return [m["metadata"]["uri"] for m in memories]
+
+    async def test_both_directions_fill_slots_after_endpoint_checks(self):
+        root = await self.add_doc("root", primary=True)
+        missing = "context://missing"
+        stale = await self.add_doc("stale", deprecated=True)
+        foreign = await self.add_doc("private", owner="qq_alice")
+        ordinary = await self.add_doc("ordinary", is_memory_record=False)
+        await self.add_doc("a", doc_id="old-a", deprecated=True)
+        a, b, c, d = [await self.add_doc(name) for name in "abcd"]
+        excluded = await self.add_doc("excluded")
+
+        edges = []
+        for uri, score in ((missing, 1.0), (stale, 0.99), (foreign, 0.98)):
+            edges.extend([(root, uri, "related", score), (uri, root, "context", score)])
+        edges.extend(
+            [
+                (root, ordinary, "related", 0.97),
+                (root, b, "supports", 0.85),
+                (a, root, "context", 0.85),
+                (root, c, "related", 0.7),
+                (d, root, "related", 0.6),
+                (excluded, root, "contradicts", 1.0),
+                (root, excluded, "supersedes", 1.0),
+                (root, excluded, "related", 0.49),
+            ]
+        )
+        await self.add_edges(edges)
+
+        recalled = await self.recall(top_k=10)
+        self.assertEqual(self.uris(recalled), [root, a, b, c])
+        self.assertEqual(recalled[1]["doc_id"], "a")
+        self.assertEqual(recalled[1]["content"], "neighbor a")
+        self.assertEqual(recalled[1]["text"], "neighbor a")
+        admin = real_message_event(umo=PRIVATE_UMO, sender_id="bob", admin=True)
+        self.assertEqual(
+            self.uris(await self.recall(event=admin, all_users=True, top_k=10)),
+            [root, foreign, a, b],
+        )
+        self.assertEqual(await self.mgr.link_manager.count_links(), 14)
+
+    async def test_rank_and_provenance_merge_only_edges_from_first_five_hits(self):
+        roots = [
+            await self.add_doc(f"p{i}", primary=True, recall=6 - i) for i in range(6)
+        ]
+        shared, best, fifth, sixth, hop = [
+            await self.add_doc(name)
+            for name in ("shared", "best", "fifth", "sixth", "hop")
+        ]
+        await self.add_edges(
+            [
+                (roots[0], shared, "related", 0.55),
+                (shared, roots[1], "supports", 0.95),
+                (shared, roots[1], "related", 0.8),
+                (roots[2], shared, "context", 0.49),
+                (shared, roots[3], "supersedes", 1.0),
+                (best, roots[2], "context", 0.98),
+                (roots[4], fifth, "supports", 0.85),
+                (roots[5], sixth, "supports", 1.0),
+                (roots[0], roots[5], "related", 1.0),
+                (shared, hop, "related", 1.0),
+            ]
+        )
+
+        recalled = await self.recall(top_k=10)
+        self.assertEqual(self.uris(recalled), [*roots, best, shared, fifth])
+        self.assertFalse(any(m["metadata"].get("_is_linked") for m in recalled[:6]))
+        for memory, sources, relations in zip(
+            recalled[6:],
+            ([roots[2]], roots[:2], [roots[4]]),
+            (["context"], ["related", "supports"], ["supports"]),
+            strict=True,
+        ):
+            meta = memory["metadata"]
+            self.assertTrue(meta["_is_linked"])
+            self.assertCountEqual(meta["_linked_from_uris"], sources)
+            self.assertEqual(meta["_linked_relation_types"], relations)
+        self.assertEqual(self.uris(await self.recall(top_k=7)), [*roots, best])
+        self.assertEqual(self.uris(await self.recall(top_k=6)), roots)
+
+    async def test_threshold_scope_and_admin_visibility(self):
+        root = await self.add_doc("root", primary=True, scope="global")
+        visible = await self.add_doc("visible", scope="global")
+        foreign = await self.add_doc("foreign", owner="qq_alice")
+        excluded = await self.add_doc("excluded", scope="global")
+        await self.add_edges(
+            [
+                (root, visible, "supports", 0.5),
+                (foreign, root, "related", 0.8),
+                (root, excluded, "context", 0.499),
+                (root, excluded, "custom", 1.0),
+                (excluded, root, "contradicts", 1.0),
+                (root, excluded, "supersedes", 1.0),
+            ]
+        )
+
+        self.assertEqual(self.uris(await self.recall()), [root, visible])
+        admin = real_message_event(umo=PRIVATE_UMO, sender_id="bob", admin=True)
+        for all_users in (False, True):
+            scoped = await self.recall(
+                event=admin, all_users=all_users, memory_scope="global"
+            )
+            self.assertEqual(self.uris(scoped), [root])
+
+    async def test_long_private_prefix_does_not_exhaust_candidates(self):
+        root = await self.add_doc("root", primary=True)
+        private = [f"context://private-{i}" for i in range(72)]
+        await self.mgr.vec_db.insert_batch(
+            [f"neighbor {uri}" for uri in private],
+            [
+                _meta(uri, domain="context", umo=PRIVATE_UMO, owner="qq_alice")
+                for uri in private
+            ],
+            private,
+        )
+        visible = [await self.add_doc(name) for name in ("a", "b", "c")]
+        await self.add_edges([(uri, root, "context", 0.99) for uri in private])
+        await self.add_edges([(uri, root, "context", 0.5) for uri in reversed(visible)])
+
+        self.assertEqual(self.uris(await self.recall()), [root, *visible])

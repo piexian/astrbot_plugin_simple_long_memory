@@ -345,12 +345,9 @@ class MaintenanceScheduler:
             except asyncio.CancelledError:
                 logger.debug("[简单长期记忆] %s 调度循环收到取消", name)
                 raise
-            except Exception:
-                logger.exception(
-                    "[简单长期记忆] %s 调度循环异常: cron=%r, previous=%s",
-                    name,
-                    cron_expression,
-                    prev_run.isoformat() if prev_run else None,
+            except Exception as exc:
+                logger.warning(
+                    "[简单长期记忆] %s 调度循环异常: %s", name, type(exc).__name__
                 )
                 await asyncio.sleep(60)
 
@@ -378,8 +375,8 @@ class MaintenanceScheduler:
             )
             result = await self._memory_mgr.purge_deprecated(after_days=after_days)
             logger.debug(
-                "[简单长期记忆] purge 结果: result=%s, duration_ms=%.1f",
-                result,
+                "[简单长期记忆] purge 结果: purged=%s, duration_ms=%.1f",
+                result.get("purged", 0),
                 (time.monotonic() - started) * 1000,
             )
             if result["purged"] > 0:
@@ -389,9 +386,9 @@ class MaintenanceScheduler:
                     f"{result['links_cleaned']} 条关联"
                 )
             if result.get("errors"):
-                raise RuntimeError(f"purge 部分失败: {result['errors']}")
-        except Exception:
-            logger.exception("[简单长期记忆] 定时清理失败")
+                raise RuntimeError("purge 部分失败")
+        except Exception as exc:
+            logger.warning("[简单长期记忆] 定时清理失败: %s", type(exc).__name__)
             raise
         finally:
             self._running_tasks.discard("purge")
@@ -431,28 +428,20 @@ class MaintenanceScheduler:
                 return
 
             logger.debug(
-                "[简单长期记忆] 整理周期 handler 开始: kb=%s, window=%r",
-                getattr(self._memory_mgr, "current_kb_name", ""),
+                "[简单长期记忆] 整理周期 handler 开始: window=%r",
                 window,
             )
             report = await self._runner.run_cycle()
             logger.debug(
-                "[简单长期记忆] 整理周期完整报告: session=%s, report=%s, "
-                "duration_ms=%.1f",
-                report.session_id,
-                report.to_dict(),
+                "[简单长期记忆] 整理周期 handler 完成: duration_ms=%.1f",
                 (time.monotonic() - started) * 1000,
             )
-            logger.info(
-                f"[简单长期记忆] 整理周期完成: {report.session_id}, "
-                f"purge={report.purge_result.get('purged', 0)}, "
-                f"LLM 调用={report.llm_stats.get('calls', 0)}, "
-                f"错误={len(report.errors)}"
-            )
             if report.errors:
-                raise RuntimeError(f"整理周期部分失败: {report.errors}")
-        except Exception:
-            logger.exception("[简单长期记忆] 整理周期失败")
+                raise RuntimeError(
+                    f"整理周期部分失败: 阶段错误={report.stage_errors}, 操作失败={report.failed_ops}"
+                )
+        except Exception as exc:
+            logger.warning("[简单长期记忆] 整理周期失败: %s", type(exc).__name__)
             raise
         finally:
             self._running_tasks.discard("maintenance_cycle")

@@ -159,6 +159,22 @@ def validate_extracted_memories(
     return validated
 
 
+def parse_realtime_memories(text: str, session_type: str) -> list[dict[str, Any]]:
+    """只有合法候选数组（包括 []）才允许实时窗口提交进度。"""
+    data = json.loads(strip_json_fence(text))
+    if not isinstance(data, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("content"), str)
+        or not item["content"].strip()
+        for item in data
+    ):
+        raise ValueError("invalid extraction response")
+    memories = validate_extracted_memories(data, session_type)
+    if data and not memories:
+        raise ValueError("no valid extraction candidates")
+    return memories
+
+
 def parse_extracted_memories(
     text: str, session_type: str = "private"
 ) -> list[dict[str, Any]]:

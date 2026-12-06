@@ -131,6 +131,10 @@ class ReviewViewContractTests(unittest.TestCase):
                 "maintenance",
             ],
         )
+
+        advanced = {**defaults(schema), "show_advanced": True, "auto_memorize": False}
+        self.assertIn("decision_provider_id", shown(schema, advanced))
+
         group = schema["maintenance"]["items"]
         self.assertEqual(shown(group, defaults(group)), ["enabled"])
 

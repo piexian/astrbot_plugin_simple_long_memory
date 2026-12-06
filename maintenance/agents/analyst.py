@@ -7,8 +7,8 @@
 3. conflict 按 created_at/updated_at 定向后进入既有矛盾人工裁决
 
 分类优先走真实 Decision（choose 语义的 DecisionChoiceQuestion，经
-MaintenanceLLM 受控计数）；未配置或单次失败时走 maintenance_model_id
-的批量结构化 Chat JSON 降级。中文语义不再依赖空格分词重叠。
+MaintenanceLLM 受控计数）；未配置或技术失败时走批量 Chat JSON 降级。
+上游拒绝的候选对不转送 Chat，后续周期按内容指纹跳过。
 """
 
 from __future__ import annotations
@@ -19,9 +19,10 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.provider import DecisionChoiceAnswer, DecisionChoiceQuestion
 
+from ..decision_provider import DecisionSelection, UpstreamRefused
 from ..llm import MaintenanceLLM
-from ..memory_gate import _DECISION_PROVIDER_TYPE
 from ..prompts import ANALYST_CLASSIFY_PROMPT, build_prompt
+from ..refusals import RefusedCandidates
 from ..relations import (
     PAIR_VERDICTS,
     RELATION_TYPES,
@@ -50,11 +51,14 @@ class AnalystAgent:
         memory_mgr: Any,
         llm: MaintenanceLLM,
         config: dict[str, Any],
+        *,
+        refusals: RefusedCandidates | None = None,
     ) -> None:
         self._context = context
         self._memory_mgr = memory_mgr
         self._llm = llm
         self._config = config
+        self._refusals = refusals or RefusedCandidates()
         self._link_cosine_threshold = 0.7  # link 候选预筛阈值
         self._max_new_links = config.get("maintenance_analyst_max_new_links", 20)
         self._max_contradictions = config.get(
@@ -64,8 +68,7 @@ class AnalystAgent:
         self._verify_confidence_threshold = float(
             config.get("maintenance_verification_confidence_threshold", 0.6)
         )
-        # Decision provider 未配置时缓存不可用状态，本周期直接走 Chat 降级
-        self._decision_unavailable = False
+        self._decision = DecisionSelection(config.get("decision_provider_id"))
 
     async def run(
         self,
@@ -102,6 +105,8 @@ class AnalystAgent:
             "vector_missing": 0,
             "decision_calls": 0,
             "chat_fallback_calls": 0,
+            "upstream_refused": 0,
+            "refusal_skipped": 0,
             "verification_tasks": [],
         }
         excluded = set(exclude_uris or set())
@@ -124,6 +129,8 @@ class AnalystAgent:
             return manifest
 
         # 2. 两级预筛：余弦 >=0.7 且排除已连边（同 scope/owner 分组）
+        await self._refusals.load()
+        memories = [m for m in memories if not self._refusals.contains(m)]
         candidate_pairs = await self._screen_link_candidates(memories)
         manifest["candidates_screened"] = len(candidate_pairs)
         logger.debug(
@@ -135,7 +142,10 @@ class AnalystAgent:
         # 3. 逐对分类：Decision 优先，失败的对收集进 Chat 降级批量
         consumed_uris: set[str] = set()
         fallback_pairs: list[tuple[dict[str, Any], dict[str, Any], float]] = []
-        decision_ready = await self._decision_ready()
+        decision_ready = await self._decision.ready(
+            getattr(self._context, "decision", None),
+            getattr(self._context, "provider_manager", None),
+        )
         for mem_a, mem_b, cosine in candidate_pairs:
             if self._caps_reached(manifest):
                 break
@@ -146,10 +156,22 @@ class AnalystAgent:
                 continue
             if mem_a["uri"] in excluded or mem_b["uri"] in excluded:
                 continue
+            if self._refusals.contains(mem_a, mem_b):
+                manifest["refusal_skipped"] += 1
+                continue
             classification = None
             if decision_ready:
-                classification = await self._classify_by_decision(mem_a, mem_b, cosine)
                 manifest["decision_calls"] += 1
+                try:
+                    classification = await self._classify_by_decision(
+                        mem_a, mem_b, cosine
+                    )
+                except UpstreamRefused:
+                    await self._refusals.remember(
+                        [self._refusals.signature(mem_a, mem_b)]
+                    )
+                    manifest["upstream_refused"] += 1
+                    continue
             if classification is None:
                 fallback_pairs.append((mem_a, mem_b, cosine))
                 continue
@@ -162,8 +184,15 @@ class AnalystAgent:
             if self._caps_reached(manifest) or self._llm.remaining_calls <= 0:
                 break
             chunk = fallback_pairs[chunk_start : chunk_start + _CLASSIFY_CHUNK_SIZE]
-            classifications = await self._classify_by_chat(chunk)
             manifest["chat_fallback_calls"] += 1
+            try:
+                classifications = await self._classify_by_chat(chunk)
+            except UpstreamRefused:
+                await self._refusals.remember(
+                    [self._refusals.signature(a, b) for a, b, _ in chunk]
+                )
+                manifest["upstream_refused"] += len(chunk)
+                continue
             manifest["llm_calls"] = self._llm.calls
             for (mem_a, mem_b, _cosine), classification in zip(chunk, classifications):
                 if classification is None:
@@ -175,6 +204,7 @@ class AnalystAgent:
                 self._apply_classification(manifest, mem_a, mem_b, classification)
                 consumed_uris.update((mem_a["uri"], mem_b["uri"]))
 
+        manifest["llm_calls"] = self._llm.calls
         logger.debug(
             "[简单长期记忆] 分析师完成: candidates=%s, links=%s, contradictions=%s, "
             "merges=%s, decision=%s, chat_fallback=%s, llm_calls=%s",
@@ -258,31 +288,6 @@ class AnalystAgent:
         else:
             manifest["merges"].append(op)
 
-    async def _decision_ready(self) -> bool:
-        """Decision 路径是否可尝试；已确认未配置则本周期直接走 Chat 降级。"""
-        if self._decision_unavailable:
-            return False
-        provider_manager = getattr(self._context, "provider_manager", None)
-        decision_service = getattr(self._context, "decision", None)
-        if provider_manager is None or decision_service is None:
-            self._decision_unavailable = True
-            return False
-        try:
-            provider = await provider_manager.get_using_provider_async(
-                _DECISION_PROVIDER_TYPE
-            )
-        except Exception as e:
-            logger.debug(
-                "[简单长期记忆] 分析师探测 Decision provider 失败: error_type=%s",
-                type(e).__name__,
-            )
-            provider = None
-        if provider is None:
-            self._decision_unavailable = True
-            logger.debug("[简单长期记忆] 未配置 Decision provider，分类走 Chat 降级")
-            return False
-        return True
-
     async def _classify_by_decision(
         self, mem_a: dict[str, Any], mem_b: dict[str, Any], cosine: float
     ) -> dict[str, Any] | None:
@@ -318,7 +323,9 @@ class AnalystAgent:
             "memory_b": self._pair_state(mem_b),
             "cosine": round(float(cosine), 3),
         }
-        answers = await self._llm.ask_decisions(questions, state)
+        answers = await self._llm.ask_decisions(
+            questions, state, provider_id=self._decision.provider_id
+        )
         if not isinstance(answers, dict):
             return None
         relation = answers.get("relation")
@@ -479,7 +486,7 @@ class AnalystAgent:
                     break
                 offset += page_size
         except Exception as e:
-            logger.warning(f"[简单长期记忆] 拉取记忆列表失败: {e}")
+            logger.warning("[简单长期记忆] 拉取记忆列表失败: %s", type(e).__name__)
         return all_memories
 
     @staticmethod
@@ -559,7 +566,7 @@ class AnalystAgent:
         except ImportError:
             logger.warning("[简单长期记忆] numpy 不可用，跳过向量预筛")
         except Exception as e:
-            logger.warning(f"[简单长期记忆] 向量预筛失败: {e}")
+            logger.warning("[简单长期记忆] 向量预筛失败: %s", type(e).__name__)
 
         # 排除已有关联边的对（避免重复提议）
         link_mgr = getattr(self._memory_mgr, "_link_manager", None)

@@ -15,11 +15,15 @@
     },
     "extraction_interval": {
       "description": "Extraction Interval (turns)",
-      "hint": "Run memory extraction every N conversation turns and summarize those turns."
+      "hint": "Extract every N eligible turns in the same conversation. Progress survives reloads; long windows are processed in batches."
     },
     "extraction_provider_id": {
       "description": "Memory Extraction Model",
       "hint": "LLM used to extract memories from conversations. Leave empty to use the current chat model."
+    },
+    "decision_provider_id": {
+      "description": "Memory Decision Provider ID",
+      "hint": "Enter the AstrBot Decision provider instance ID, not the upstream model name. Leave blank to use the global Decision provider, or the chat model if no Decision provider is configured."
     },
     "summarization_provider_id": {
       "description": "Memory Summarization Model",

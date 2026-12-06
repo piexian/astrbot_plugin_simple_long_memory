@@ -67,7 +67,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # 读超时的客户端可能在脚本化应答完成前关闭连接。
+            return
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
@@ -115,12 +119,14 @@ class _Handler(BaseHTTPRequestHandler):
         elif path.endswith("/embeddings"):
             status, payload = server.next_embedding_response(request)
             self._reply(status, payload)
-        elif path.endswith("/decisions"):
-            answers = server.next_decision_answers(request)
-            if answers is None:
-                self._reply(500, {"error": "no scripted decision response"})
+        elif path.endswith(("/decisions", "/systemone")):
+            if path.endswith("/systemone") and (
+                "state" not in request or not isinstance(request.get("questions"), dict)
+            ):
+                self._reply(400, {"error": "expected state and named questions"})
                 return
-            self._reply(200, {"answers": answers})
+            status, payload = server.next_decision_response(path, request)
+            self._reply(status, payload)
         elif path.endswith("/rerank"):
             status, payload = server.next_rerank_response(request)
             self._reply(status, payload)
@@ -139,6 +145,7 @@ class LocalAstrBotServer(ThreadingHTTPServer):
         self._chat_contents: list[Any] = []
         self._default_chat_content = " {} "
         self._decision_factory = None
+        self._decision_errors: list[tuple[int, dict]] = []
         self._embedding_errors: list[tuple[int, str]] = []
         self._embedding_vectors: dict[str, list[float]] | None = None
         self._rerank_errors: list[tuple[int, str]] = []
@@ -179,16 +186,28 @@ class LocalAstrBotServer(ThreadingHTTPServer):
         self._default_chat_content = content
 
     # ---------- decisions ----------
-    def next_decision_answers(self, request):
+    def queue_decision_error(self, status: int, payload: dict) -> None:
+        self._decision_errors.append((status, payload))
+
+    def next_decision_response(self, path, request):
         self.request_log.append(
-            {"kind": "decisions", "questions": request.get("questions")}
+            {
+                "kind": path.rsplit("/", 1)[-1],
+                "path": path,
+                "model": request.get("model"),
+                "questions": request.get("questions"),
+                "state": request.get("state", request.get("input")),
+            }
         )
-        if self._decision_factory is None:
-            return None
-        return self._decision_factory(request)
+        if self._decision_errors:
+            return self._decision_errors.pop(0)
+        answers = self._decision_factory(request) if self._decision_factory else None
+        if answers is None:
+            return 500, {"error": "no scripted decision response"}
+        return 200, {"answers": answers}
 
     def set_decision_factory(self, factory):
-        """factory(request) -> [{"name": "qN", "type": "predicate", "probability": f}]"""
+        """按请求生成 OpenAI 应答列表或 System One 按题名索引的应答。"""
         self._decision_factory = factory
 
     # ---------- embeddings ----------
@@ -263,50 +282,56 @@ def decisions_by_request_choices(script):
 
     probabilities 覆盖该问题全部选项且和为 1，满足 Decision 契约校验。
     """
-    cursor = {"next": 0}
+    choices = iter(script)
+
+    def choice_answer(options):
+        choice, probability = next(choices, script[-1])
+        if choice not in options:
+            choice = options[0]
+        remainder = max(0.0, 1.0 - probability) / max(1, len(options) - 1)
+        return {
+            "type": "choice",
+            "choice": str(choice),
+            "confidence": min(1.0, probability),
+            "probabilities": {
+                option: probability if option == choice else remainder
+                for option in options
+            },
+        }
 
     def factory(request):
-        questions = request.get("questions") or []
+        questions = request["questions"]
+        if isinstance(questions, dict):
+            return {
+                head: choice_answer(list(question["criteria"]))
+                for head, question in questions.items()
+            }
         answers = []
         for index, question in enumerate(questions):
-            position = cursor["next"]
-            cursor["next"] += 1
-            choice, probability = (
-                script[position] if position < len(script) else script[-1]
+            answer = choice_answer(
+                [str(entry["value"]) for entry in question["choices"]]
             )
-            options = [
-                str(entry.get("value")) for entry in question.get("choices") or []
+            answer["name"] = question.get("name", f"q{index}")
+            answer["probabilities"] = [
+                {"value": option, "probability": p}
+                for option, p in answer["probabilities"].items()
             ]
-            if choice not in options:
-                choice = options[0]
-            remainder = max(0.0, 1.0 - probability) / max(1, len(options) - 1)
-            answers.append(
-                {
-                    "name": question.get("name", f"q{index}"),
-                    "type": "choice",
-                    "choice": str(choice),
-                    "confidence": min(1.0, probability),
-                    "probabilities": [
-                        {
-                            "value": option,
-                            "probability": probability
-                            if option == choice
-                            else remainder,
-                        }
-                        for option in options
-                    ],
-                }
-            )
+            answers.append(answer)
         return answers
 
     return factory
 
 
 def decisions_by_request_probability(probabilities):
-    """按请求问题顺序返回 predicate 概率；probabilities 长度需与问题数一致。"""
+    """按问题顺序返回 OpenAI predicate 或 System One noul 概率。"""
 
     def factory(request):
-        questions = request.get("questions") or []
+        questions = request["questions"]
+        if isinstance(questions, dict):
+            return {
+                head: {"type": "noul", "noul": probability}
+                for head, probability in zip(questions, probabilities, strict=True)
+            }
         answers = []
         for index, question in enumerate(questions):
             probability = (
@@ -326,6 +351,12 @@ def decisions_by_request_probability(probabilities):
     return factory
 
 
+def approve_gate_request(request):
+    """按本次 HTTP 请求里的四头候选数生成放行应答。"""
+    count = len(request["questions"]) // 4
+    return decisions_by_request_probability([0.95, 0.05, 0.05, 0.05] * count)(request)
+
+
 def start_server():
     server = LocalAstrBotServer()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -341,6 +372,10 @@ EMBEDDING_PROVIDER_ID = "test-embedding"
 
 DECISION_PROVIDER_ID = "test-decision"
 """本地脚本化 decision provider 的 ID。"""
+
+DEFAULT_DECISION_MODEL = "test-decision"
+PLUGIN_DECISION_PROVIDER_ID = "test-memory-decision"
+PLUGIN_DECISION_MODEL = "memory-predicate-v1"
 
 RERANK_PROVIDER_ID = "test-rerank"
 """本地脚本化 rerank provider 的 ID。"""
@@ -369,7 +404,7 @@ def provider_configs(base_url):
             "enable": True,
             "key": "test-key",
             "api_base": base_url,
-            "model": "test-decision",
+            "model": DEFAULT_DECISION_MODEL,
         },
         "embedding": {
             "id": EMBEDDING_PROVIDER_ID,
@@ -590,6 +625,16 @@ class RealStackTestCase(unittest.IsolatedAsyncioTestCase):
             self.plugin = MemoryPlugin(self.context, dict(self.config))
             self.plugin.memory_mgr = self.mgr
         return self
+
+    async def load_plugin_decision_provider(self):
+        """加载模型名与实例 ID 不同的本地 System One 判定提供商。"""
+        config = provider_configs(self.server.base_url)["decision"]
+        config.update(
+            type="system_one_decision",
+            id=PLUGIN_DECISION_PROVIDER_ID,
+            model=PLUGIN_DECISION_MODEL,
+        )
+        await self.context.provider_manager.load_provider(config)
 
     async def active_docs(self, limit: int = 100) -> list[dict]:
         docs = await self.mgr.vec_db.document_storage.get_documents(

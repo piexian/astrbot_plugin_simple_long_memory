@@ -15,11 +15,20 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
+
+from .decision_provider import (
+    DecisionProviderConfigError,
+    UpstreamRefused,
+    ask_decision,
+    is_upstream_refusal,
+)
 
 
 @dataclass
@@ -74,8 +83,6 @@ class MaintenanceLLM:
             except Exception:
                 cache_dir = Path("data") / "llm_cache"
         self._cache_dir = Path(cache_dir)
-        if cache_enabled:
-            self._cache_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def available(self) -> bool:
@@ -94,9 +101,23 @@ class MaintenanceLLM:
     def errors(self) -> int:
         return self._errors
 
+    def record_invalid_output(self) -> None:
+        """每个未满足输出契约的模型响应计一次错误。"""
+        self._errors += 1
+
     @property
     def remaining_calls(self) -> int:
         return max(0, self._max_calls_per_cycle - self._calls)
+
+    @contextmanager
+    def call_ceiling(self, ceiling: int) -> Iterator[None]:
+        """阶段内所有模型入口共用较小的调用上限，退出后恢复周期上限。"""
+        previous = self._max_calls_per_cycle
+        self._max_calls_per_cycle = min(previous, max(0, ceiling))
+        try:
+            yield
+        finally:
+            self._max_calls_per_cycle = previous
 
     def reset_cycle_stats(self) -> None:
         """每个整理周期开始时重置统计。"""
@@ -156,11 +177,12 @@ class MaintenanceLLM:
         if not self._cache_enabled:
             return
         try:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
             self._cache_path(key).write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
             )
         except Exception as e:
-            logger.debug(f"[简单长期记忆] LLM 缓存写入失败: {e}")
+            logger.debug("[简单长期记忆] LLM 缓存写入失败: %s", type(e).__name__)
 
     # ─── JSON 解析 ──────────────────────────────────────────
 
@@ -289,7 +311,12 @@ class MaintenanceLLM:
 
     # ─── 核心调用 ───────────────────────────────────────────
     async def _chat(
-        self, system_prompt: str, user_prompt: str, model_id: str = ""
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model_id: str = "",
+        *,
+        raise_on_refusal: bool = False,
     ) -> str | None:
         """调用 LLM，返回原始文本。失败返回 None。"""
         if self._calls >= self._max_calls_per_cycle:
@@ -299,6 +326,7 @@ class MaintenanceLLM:
             return None
         provider_id = self._resolve_model_id(model_id)
         if not provider_id:
+            self._errors += 1
             logger.debug(
                 "[简单长期记忆] 未配置整理模型且无可用默认 provider，跳过 LLM 调用"
             )
@@ -307,9 +335,7 @@ class MaintenanceLLM:
         # 在调用前计数，确保失败也计入限额
         self._calls += 1
         logger.debug(
-            "[简单长期记忆] LLM 调用开始: provider=%s, call=%s/%s, "
-            "system_chars=%s, prompt_chars=%s",
-            provider_id,
+            "[简单长期记忆] LLM 调用开始: call=%s/%s, system_chars=%s, prompt_chars=%s",
             self._calls,
             self._max_calls_per_cycle,
             len(system_prompt),
@@ -321,6 +347,7 @@ class MaintenanceLLM:
                 self._context.llm_generate(
                     chat_provider_id=provider_id,
                     prompt=f"{system_prompt}\n\n{user_prompt}",
+                    request_max_retries=1,
                 ),
                 timeout=timeout,
             )
@@ -331,15 +358,22 @@ class MaintenanceLLM:
             return None
         except Exception as e:
             self._errors += 1
-            logger.warning(f"[简单长期记忆] LLM 调用失败: {e}")
+            if raise_on_refusal and is_upstream_refusal(e):
+                raise UpstreamRefused from None
+            logger.warning("[简单长期记忆] LLM 调用失败: %s", type(e).__name__)
             return None
 
     # ─── 任务接口 ───────────────────────────────────────────
 
     async def ask_decisions(
-        self, questions: Any, state: Any, *, timeout_seconds: int = 30
+        self,
+        questions: Any,
+        state: Any,
+        *,
+        provider_id: str | None = None,
+        timeout_seconds: int = 30,
     ) -> Any:
-        """受控 Decision 问答：计入周期预算，超预算或失败返回 None。
+        """受控 Decision 问答：配置错误和上游拒绝原样传递，技术失败返回 None。
 
         与 _chat 相同的硬约束：调用前计数（失败也计入限额）、超时与
         错误统计；不落磁盘缓存，日志不记录问题与状态内容。
@@ -351,16 +385,21 @@ class MaintenanceLLM:
             )
             return None
         decision_service = getattr(self._context, "decision", None)
-        ask = getattr(decision_service, "ask", None)
-        if not callable(ask):
+        if decision_service is None:
+            if provider_id:
+                raise DecisionProviderConfigError("service_unavailable")
             logger.debug("[简单长期记忆] 上下文无 Decision 服务，跳过 Decision 问答")
             return None
         # 在调用前计数，确保失败也计入限额
         self._calls += 1
         try:
             return await asyncio.wait_for(
-                ask(questions, state), timeout=timeout_seconds
+                ask_decision(decision_service, questions, state, provider_id),
+                timeout=timeout_seconds,
             )
+        except (DecisionProviderConfigError, UpstreamRefused):
+            self._errors += 1
+            raise
         except TimeoutError:
             self._errors += 1
             logger.warning("[简单长期记忆] Decision 问答超时")
@@ -377,10 +416,16 @@ class MaintenanceLLM:
 
         预算计数由 _chat 内部完成，此处不重复计数。
         """
-        raw = await self._chat(system_prompt, user_prompt, model_id)
+        raw = await self._chat(
+            system_prompt, user_prompt, model_id, raise_on_refusal=True
+        )
         if raw is None:
             return None
-        return self._parse_json(raw)
+        parsed = self._parse_json(raw)
+        if not isinstance(parsed, dict):
+            self.record_invalid_output()
+            return None
+        return parsed
 
     async def judge_relation(
         self,
@@ -419,7 +464,7 @@ class MaintenanceLLM:
             f"（向量余弦 {cosine:.3f}）\n"
             "只回 JSON。"
         )
-        raw = await self._chat(system, user, model_id)
+        raw = await self._chat(system, user, model_id, raise_on_refusal=True)
         if raw is None:
             return LLMVerdict(verdict=None, reason="LLM unavailable")
 
