@@ -116,10 +116,12 @@ async def _seed_turn(
     cid="c1",
     umo="qq:private:u1",
     minutes_ago=60,
+    created_at: datetime | None = None,
 ):
-    """写入一行真实缓冲记录（时间取相对当前，供清理与切块断言使用）。"""
+    """写入一条真实缓冲记录，默认按 minutes_ago 回推时间。"""
     parsed = UMOInfo.parse(umo)
-    created_at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    if created_at is None:
+        created_at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
     record = InboxRecord(
         umo=umo,
         platform_id=parsed.platform_id or "qq",
@@ -531,9 +533,15 @@ class BoundedExtractionTests(_ExtractionCase):
             await _seed_turn(
                 self.inbox, cid=f"s{i:02d}", text="聊" * (1750 if i < 2 else 180)
             )
-        row = (await self.inbox.export_all())[0]
-        backlog = [{**row, "conversation_id": f"tail-{i}"} for i in range(521)]
-        self.assertEqual(await self.inbox.import_all(backlog), 521)
+        tail_created_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        for i in range(521):
+            row_id = await _seed_turn(
+                self.inbox,
+                cid=f"tail-{i}",
+                text="聊" * 1750,
+                created_at=tail_created_at,
+            )
+            self.assertIsNotNone(row_id)
         self.server.queue_chat(_reply(memories=[_proposal("用户每周游泳")]))
         report = await self.night(maintenance_max_llm_calls=60).run_cycle()
         self.assertEqual(report.errors, [])
@@ -544,7 +552,7 @@ class BoundedExtractionTests(_ExtractionCase):
         self.assertEqual(metrics["inbox"]["rows_fetched"], 541)
         self.assertEqual(await self.counts(), {"processed": 20, "pending": 521})
         self.assertEqual(report.pending_rows, 521)
-        self.assertEqual(report.oldest_pending_at, row["created_at"])
+        self.assertEqual(report.oldest_pending_at, tail_created_at.isoformat())
         self.assertEqual(len(await self.active_docs()), 1)
         self.assertFalse(await self.journal())
         sizes, remaining = [], 0
