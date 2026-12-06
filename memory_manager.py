@@ -19,6 +19,7 @@ import math
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -2117,20 +2118,19 @@ class MemoryManager:
                 trace_id,
             )
 
-        # 召回时注入关联记忆（单跳，最多 3 条，排除 contradicts/supersedes）
-        if self._link_manager and not memory_scope:
+        if self._link_manager and not memory_scope and len(memories) < top_k:
             linked_memories = await self._run_recall_channel(
                 self._inject_linked_memories(
-                    memories, event, all_users=all_users, trace_id=trace_id
+                    memories,
+                    event,
+                    all_users=all_users,
+                    trace_id=trace_id,
+                    limit=top_k - len(memories),
                 ),
                 deadline,
                 trace_id,
             )
-            if linked_memories:
-                memories.extend(linked_memories)
-                # 关联注入后截断到 top_k，避免超出调用方预期
-                if top_k and len(memories) > top_k:
-                    memories = memories[:top_k]
+            memories.extend(linked_memories)
         if not all_users:
             memories = [m for m in memories if self._is_memory_visible(event, m)]
         logger.debug(
@@ -2147,111 +2147,39 @@ class MemoryManager:
     async def _inject_linked_memories(
         self,
         memories: list[dict[str, Any]],
-        event: AstrMessageEvent | None = None,
+        event: AstrMessageEvent,
         all_users: bool = False,
         trace_id: str = "",
+        *,
+        limit: int = 3,
     ) -> list[dict[str, Any]]:
-        """注入关联记忆（单跳，最多 3 条，排除 contradicts/supersedes）。
-
-        规则：
-        - 只召回未 deprecated 的关联记忆
-        - 单跳（不递归），最多 3 条关联记忆
-        - 总注入 token 预算上限（关联记忆 + 主记忆合计不超过 max_length）
-        - contradicts/supersedes 关系不注入召回，仅用于后台分析
-        """
-        if not self._link_manager:
+        """从前五条主命中扩展一跳，最多补入三条可见记忆。"""
+        primary_uris = [m.get("metadata", {}).get("uri") or "" for m in memories]
+        seed_uris = [uri for uri in primary_uris[:5] if uri]
+        if not self._link_manager or not seed_uris or limit <= 0:
             return []
 
-        # 收集所有主记忆的 URI
-        main_uris = [
-            m.get("metadata", {}).get("uri")
-            for m in memories
-            if m.get("metadata", {}).get("uri")
-        ]
-        if not main_uris:
-            return []
-
-        # 查询每条主记忆的关联（单跳，出边 + 入边，只取可注入类型）
-        linked_uris: set[str] = set()
-        linked_relations: dict[str, set[str]] = {}
-        for uri in main_uris[:5]:  # 限制查询数量，避免过多 DB 查询
-            try:
-                # 出边：uri → target
-                out_links = await self._link_manager.get_links_for_uri(
-                    uri=uri,
-                    injectable_only=True,
-                    min_confidence=0.5,
-                    limit=3,
-                )
-                for link in out_links:
-                    target_uri = link.get("target_uri", "")
-                    if target_uri and target_uri not in main_uris:
-                        linked_uris.add(target_uri)
-                        linked_relations.setdefault(target_uri, set()).add(
-                            link.get("relation_type", "related")
-                        )
-                # 入边：source → uri（对称关系反向查询）
-                in_links = await self._link_manager.get_links_to_uri(
-                    uri=uri,
-                    injectable_only=True,
-                    min_confidence=0.5,
-                    limit=3,
-                )
-                for link in in_links:
-                    source_uri = link.get("source_uri", "")
-                    if source_uri and source_uri not in main_uris:
-                        linked_relations.setdefault(source_uri, set()).add(
-                            link.get("relation_type", "related")
-                        )
-                        linked_uris.add(source_uri)
-            except Exception as e:
-                logger.debug(f"[简单长期记忆] 查询关联失败: {uri}, {e}")
-        if not linked_uris:
-            logger.debug(
-                "[简单长期记忆] 关联注入无候选: trace_id=%s, primary_count=%s",
-                trace_id or "-",
-                len(main_uris),
-            )
-            return []
-
-        # 拉取关联记忆内容（限制数量）
-        linked_memories: list[dict[str, Any]] = []
-        max_linked = 3  # 最多 3 条关联记忆
-        for uri in list(linked_uris)[:max_linked]:
-            try:
-                # 通过 URI 查询记忆
-                mem = await self._get_memory_by_uri(uri)
-                if mem and not mem.get("metadata", {}).get("deprecated", False):
-                    # 验证可见性，确保关联记忆对当前用户可见（all_users 模式下跳过）
-                    if (
-                        event
-                        and not all_users
-                        and not self._is_memory_visible(event, mem)
-                    ):
-                        logger.debug(f"[简单长期记忆] 关联记忆不可见，跳过: {uri}")
-                        continue
-                    # 标记为关联记忆
-                    # 标记关联来源和关系，供注入格式明确区分身份
-                    linked_meta = mem.setdefault("metadata", {})
-                    linked_meta["_is_linked"] = True
-                    linked_meta["_linked_relation_types"] = sorted(
-                        linked_relations.get(uri, {"related"})
-                    )
-                    linked_meta["_linked_from_uris"] = main_uris[:5]
-                    linked_memories.append(mem)
-            except Exception as e:
-                logger.debug(f"[简单长期记忆] 拉取关联记忆失败: {uri}, {e}")
+        limit = min(3, limit)
+        linked: dict[str, dict[str, Any]] = {}
+        candidates = self._link_manager.iter_recall_neighbors(seed_uris, primary_uris)
+        async with aclosing(candidates):
+            async for memory in candidates:
+                uri = memory["metadata"]["uri"]
+                if uri in linked:
+                    continue
+                if not all_users and not self._is_memory_visible(event, memory):
+                    continue
+                linked[uri] = memory
+                if len(linked) == limit:
+                    break
 
         logger.debug(
-            "[简单长期记忆] 关联注入完成: trace_id=%s, primary_count=%s, "
-            "candidate_count=%s, injected=%s, memories=%s",
+            "[简单长期记忆] 关联注入完成: trace_id=%s, primary_count=%s, injected=%s",
             trace_id or "-",
-            len(main_uris),
-            len(linked_uris),
-            len(linked_memories),
-            [_debug_memory_summary(memory) for memory in linked_memories],
+            len(primary_uris),
+            len(linked),
         )
-        return linked_memories
+        return list(linked.values())
 
     async def _get_memory_by_uri(self, uri: str) -> dict[str, Any] | None:
         """通过 URI 查询单条记忆。
