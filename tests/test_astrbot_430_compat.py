@@ -31,6 +31,7 @@ from maintenance.scheduler import MaintenanceScheduler
 SECOND_CHAT_PROVIDER_ID = "test-chat-secondary"
 PLUGIN_CONFIG = {
     "auto_memorize": True,
+    "maintenance_enabled": True,
     "extraction_interval": 1,
     "extraction_min_content_length": 1,
     "extraction_provider_id": CHAT_PROVIDER_ID,
@@ -145,8 +146,7 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
         self.assertEqual(request.extra_user_content_parts, [])
         self.assertEqual(await self._contact_rows(), [])
         self.assertEqual(self._chat_prompts(), [])
-        self.assertEqual(self.plugin._request_snapshots, {})
-        self.assertEqual(self.plugin._session_counters, {})
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
 
     async def test_430_real_agent_wakeup_without_source_skips_injection(self):
         """AstrBot 4.30 (#10965) 无 source_event 的真实唤醒事件不应把 session_id 当作用户。"""
@@ -206,12 +206,19 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
         wakeup.event_kind = "agent_wakeup"
         request = ProviderRequest(prompt="子代理任务完成了")
 
+        before = await self.doc_meta("preferences://coffee")
         await self.plugin.inject_memories(wakeup, request)
+        run = self._run_context(wakeup, [_user(request.prompt)])
+        response = LLMResponse(role="assistant", completion_text="唤醒回复")
+        await self.plugin.on_agent_begin(wakeup, run)
+        await self.plugin.extract_memories(wakeup, response)
+        await self.plugin.on_agent_done(wakeup, run, response)
 
         injected = "\n".join(part.text for part in request.extra_user_content_parts)
         self.assertIn("喜欢手冲咖啡", injected)
         self.assertEqual(await self._contact_rows(), [])
-        self.assertEqual(self.plugin._request_snapshots, {})
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
+        self.assertEqual(await self.doc_meta("preferences://coffee"), before)
         self.assertEqual(self._chat_prompts(), [])
 
     async def test_subagent_runs_do_not_corrupt_main_snapshot(self):
@@ -227,12 +234,10 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
 
         await self.plugin.on_agent_begin(event, main_context)
         await self.plugin.on_agent_begin(event, sub_context)
-        await self.plugin.on_agent_done(
-            event,
-            sub_context,
-            LLMResponse(role="assistant", completion_text="子代理输出"),
-        )
-        self.assertEqual(self.plugin._session_counters, {})
+        sub_response = LLMResponse(role="assistant", completion_text="子代理输出")
+        await self.plugin.extract_memories(event, sub_response)
+        await self.plugin.on_agent_done(event, sub_context, sub_response)
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
         self.assertEqual(self._chat_prompts(), [])
 
         main_messages.append(
@@ -244,17 +249,19 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
                 ],
             )
         )
-        await self.plugin.on_agent_done(
-            event,
-            main_context,
-            LLMResponse(role="assistant", completion_text="主回复：推荐耶加雪菲"),
-        )
+        response = LLMResponse(role="assistant", completion_text="主回复：推荐耶加雪菲")
+        await self.plugin.extract_memories(event, response)
+        await self.plugin.on_agent_done(event, main_context, response)
 
         prompts = self._chat_prompts()
-        self.assertEqual(self.plugin._session_counters[event.unified_msg_origin], 1)
+        (row,) = await self.mgr.inbox.export_all()
+        self.assertEqual(row["umo"], event.unified_msg_origin)
+        self.assertEqual(row["assistant_brief"], response.completion_text)
+        self.assertEqual(row["realtime_extracted"], 1)
         self.assertEqual(len(prompts), 1)
         self.assertIn("帮我查一下咖啡豆", prompts[0])
         self.assertIn("主回复：推荐耶加雪菲", prompts[0])
+        self.assertNotIn("子代理内部任务", prompts[0])
         self.assertNotIn("子代理输出", prompts[0])
         self.assertNotIn("隐藏思考", prompts[0])
 
@@ -354,31 +361,34 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
         )
 
     async def test_overlapping_turns_isolate_pending_snapshots(self):
-        event_a = real_message_event(umo="webchat:GroupMessage:g1", sender_id="u1")
-        event_b = real_message_event(umo="webchat:GroupMessage:g1", sender_id="u2")
-        self.plugin._accumulate_request_snapshot(
-            event_a, ProviderRequest(prompt="请求 A")
-        )
-        self.plugin._accumulate_request_snapshot(
-            event_b, ProviderRequest(prompt="请求 B")
-        )
+        umo = "webchat:GroupMessage:g1"
+        event_a = real_message_event(umo=umo, sender_id="u1", message_str="请求 A")
+        event_b = real_message_event(umo=umo, sender_id="u2", message_str="请求 B")
+        await self.plugin.inject_memories(event_a, ProviderRequest(prompt="请求 A"))
+        run_a = self._run_context(event_a, [_user("请求 A")])
+        await self.plugin.on_agent_begin(event_a, run_a)
+        await self.plugin.inject_memories(event_b, ProviderRequest(prompt="请求 B"))
 
-        # 取消 A 不应清除仍在进行的 B 的待匹配请求
-        self.plugin._clear_pending_snapshot(event_a)
+        run_a.run_end_reason = "cancelled"
+        cancelled = LLMResponse(role="assistant", completion_text="回复 A")
+        await self.plugin.extract_memories(event_a, cancelled)
+        await self.plugin.on_agent_done(event_a, run_a, cancelled)
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
+        self.assertEqual(self._chat_prompts(), [])
+
+        response = LLMResponse(role="assistant", completion_text="回复 B")
+        await self.plugin.extract_memories(event_b, response)
+        (row,) = await self.mgr.inbox.export_all()
+        self.assertEqual((row["umo"], row["sender_id"]), (umo, "u2"))
         self.assertEqual(
-            self.plugin._request_snapshots["webchat:GroupMessage:g1"]["pending_prompt"],
-            "请求 B",
+            (row["user_text"], row["assistant_brief"]), ("请求 B", "回复 B")
         )
-
-        self.plugin._complete_snapshot_with_response(event_b, "回复 B")
-        snapshots = self.plugin._request_snapshots["webchat:GroupMessage:g1"][
-            "snapshots"
-        ]
-
-        self.assertEqual(
-            [(s["prompt"], s["response"], s["sender_id"]) for s in snapshots],
-            [("请求 B", "回复 B", "u2")],
-        )
+        self.assertEqual(row["realtime_extracted"], 1)
+        (prompt,) = self._chat_prompts()
+        self.assertIn("[用户:u2]: 请求 B", prompt)
+        self.assertIn("[助手]: 回复 B", prompt)
+        self.assertNotIn("请求 A", prompt)
+        self.assertNotIn("回复 A", prompt)
 
     def test_unweakrefable_event_tracking_uses_object_identity(self):
         class _SlottedEvent:

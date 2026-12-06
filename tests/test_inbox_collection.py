@@ -20,6 +20,7 @@ from real_stack import (
     RealStackTestCase,
     real_message_event,
 )
+from sqlalchemy import text as sa_text
 
 from maintenance.inbox import INBOX_MAX_RETRIES, InboxRecord
 
@@ -275,7 +276,7 @@ class RealtimeExtractionMarkTests(_RealChainCase):
     async def _turn_with_request(self, message_str):
         event = real_message_event(message_str=message_str)
         request = ProviderRequest(prompt=message_str)
-        self.plugin._accumulate_request_snapshot(event, request)
+        await self.plugin.inject_memories(event, request)
         messages = [Message(role="user", content=message_str)]
         await self._turn(event, messages)
         return event
@@ -346,7 +347,16 @@ class InboxAggregationTests(_RealChainCase):
         row_id = await self.inbox.append(_inbox_row(created_at, brief=brief, **fields))
         self.assertIsNotNone(row_id)
         if realtime:
-            self.assertTrue(await self.inbox.mark_realtime_extracted(row_id))
+            async with (
+                self.mgr.vec_db.document_storage.get_session() as session,
+                session.begin(),
+            ):
+                await session.execute(
+                    sa_text(
+                        "UPDATE maintenance_inbox SET realtime_extracted = 1 WHERE id = :id"
+                    ),
+                    {"id": row_id},
+                )
         return row_id
 
     async def _collect(self, **overrides):

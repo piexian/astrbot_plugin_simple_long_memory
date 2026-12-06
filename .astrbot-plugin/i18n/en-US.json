@@ -15,7 +15,7 @@
     },
     "extraction_interval": {
       "description": "Extraction Interval (turns)",
-      "hint": "Run memory extraction every N conversation turns and summarize those turns."
+      "hint": "Extract every N eligible turns in the same conversation. Progress survives reloads; long windows are processed in batches."
     },
     "extraction_provider_id": {
       "description": "Memory Extraction Model",

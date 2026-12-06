@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from astrbot.api.provider import DecisionBooleanQuestion, ProviderRequest
+from astrbot.api.provider import DecisionBooleanQuestion, LLMResponse, ProviderRequest
 from real_stack import (
     CHAT_PROVIDER_ID,
     DEFAULT_DECISION_MODEL,
@@ -282,14 +282,13 @@ class PluginDecisionProviderTests(RealStackTestCase):
         self.server.set_decision_factory(
             decisions_by_request_probability(_REJECTED_PROBABILITIES)
         )
-        self.plugin._accumulate_request_snapshot(
+        await self.plugin.inject_memories(
             event, ProviderRequest(prompt=event.message_str)
         )
-        extraction = await self.plugin._record_response_and_maybe_extract(
-            event, "记住了"
+        await self.plugin.extract_memories(
+            event, LLMResponse(role="assistant", completion_text="记住了")
         )
-        self.assertEqual(extraction["gate_rejected"], 1)
-        self.assertEqual(extraction["stored"], 0)
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
         self.assertEqual(len(await self.active_docs()), 1)
 
         await self.context.decision.ask(
@@ -330,11 +329,13 @@ class PluginDecisionProviderTests(RealStackTestCase):
             json.dumps([{"content": "用户每周三游泳", "subject": "tester"}])
         )
         self.server.queue_decision_error(400, {})
-        self.plugin._accumulate_request_snapshot(
+        await self.plugin.inject_memories(
             event, ProviderRequest(prompt=event.message_str)
         )
-        result = await self.plugin._record_response_and_maybe_extract(event, "记住了")
-        self.assertEqual((result["gate_upstream_refused"], result["stored"]), (1, 0))
+        await self.plugin.extract_memories(
+            event, LLMResponse(role="assistant", completion_text="记住了")
+        )
+        self.assertEqual(await self.mgr.inbox.status_counts(), {"upstream_refused": 1})
         self.assertEqual(await self.active_docs(), [])
         kinds = [r["kind"] for r in self.server.request_log]
         self.assertEqual(kinds, ["decisions", "chat", "decisions"])

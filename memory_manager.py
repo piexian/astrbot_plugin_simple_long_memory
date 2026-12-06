@@ -189,17 +189,12 @@ def _clamp_importance(importance: int) -> int:
         return 3
 
 
-def _debug_content_summary(value: Any, preview_limit: int = 80) -> dict[str, Any]:
-    """返回用于 DEBUG 的脱敏内容摘要。"""
+def _debug_content_summary(value: Any) -> dict[str, Any]:
+    """日志只记录正文字符数和短哈希。"""
     text = str(value or "").replace("\x00", " ")
-    compact = " ".join(text.split())
-    preview = compact[: max(0, preview_limit)]
-    if preview_limit > 0 and len(compact) > preview_limit:
-        preview += "..."
     return {
         "content_len": len(text),
         "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
-        "preview": preview,
     }
 
 
@@ -218,7 +213,7 @@ def _debug_filter_summary(filters: dict[str, Any]) -> dict[str, Any]:
 
 
 def _debug_memory_summary(memory: dict[str, Any]) -> dict[str, Any]:
-    """返回实际召回或注入记忆的 URI 与正文预览。"""
+    """返回召回或注入记忆的元数据、正文字数和短哈希。"""
     metadata = _safe_parse_metadata(memory.get("metadata", {}))
     body = (
         metadata.get("memory_content")
@@ -1261,6 +1256,8 @@ class MemoryManager:
         owner_sender_ids: list[str] | None = None,
         extra_metadata: dict[str, Any] | None = None,
         allowed_sender_ids: list[str] | None = None,
+        *,
+        deduplicate: bool = False,
     ) -> str:
         """存储记忆到知识库
 
@@ -1272,6 +1269,7 @@ class MemoryManager:
             memory_type: 记忆类型
             disclosure: 触发召回条件描述
             importance: 重要性等级 (1-5)
+            deduplicate: 在恢复同一提取写入后，对新候选按作用域和归属查重
 
         Returns:
             存储的记忆 ID
@@ -1325,27 +1323,28 @@ class MemoryManager:
             await self.ensure_kb_ready()
 
         extraction_id = (extra_metadata or {}).get("extraction_id")
+        owner_user_ids = self._build_owner_user_ids(
+            parsed.platform_id, owner_sender_ids
+        )
         if extraction_id:
-            for item in self._pending_writes:
-                if item.get("extraction_id") == extraction_id:
-                    if self._kv_put:
-                        await self._kv_put(
-                            "rebuild_pending_writes", self._pending_writes
-                        )
-                    return item["uri"]
-            if self._kb_helper:
-                existing = await self.vec_db.document_storage.get_documents(
-                    metadata_filters={
-                        "extraction_id": extraction_id,
-                        "is_memory_record": True,
-                    },
-                    limit=1,
-                )
-                if existing:
-                    await self._ensure_extraction_vector(existing[0])
-                    return str(
-                        _safe_parse_metadata(existing[0].get("metadata", {}))["uri"]
-                    )
+            recovered = await self._resume_extraction_write(
+                extraction_id, event.unified_msg_origin, memory_scope, owner_user_ids
+            )
+            if recovered is not None:
+                return recovered
+        if deduplicate:
+            duplicate = await self.find_scoped_duplicate(
+                content=content,
+                memory_scope=memory_scope,
+                platform_id=parsed.platform_id,
+                session_id=parsed.session_id,
+                umo=event.unified_msg_origin,
+                owner_user_ids=owner_user_ids
+                if memory_scope == MemoryScope.PERSONAL
+                else [],
+            )
+            if duplicate:
+                return duplicate
 
         logger.debug(
             "[简单长期记忆] 存储开始: uri=%s, domain=%s, memory_type=%s, "
@@ -1364,9 +1363,6 @@ class MemoryManager:
             umo = event.unified_msg_origin
             parsed, owner_user_id, owner_session_id = self._event_scope_ids(
                 event, owner_sender_ids[0]
-            )
-            owner_user_ids = self._build_owner_user_ids(
-                parsed.platform_id, owner_sender_ids
             )
             item = {
                 "content": content,
@@ -1480,6 +1476,46 @@ class MemoryManager:
             kb_registered,
         )
         return uri
+
+    async def _resume_extraction_write(
+        self, extraction_id: str, umo: str, scope: str, owner_ids: list[str]
+    ) -> str | None:
+        """同一来源的提取记录在缓冲或向量索引持久化后才算写入成功。"""
+        metadata = next(
+            (
+                item
+                for item in self._pending_writes
+                if item.get("extraction_id") == extraction_id
+            ),
+            None,
+        )
+        document = None
+        if metadata is None:
+            if not self._kb_helper:
+                return None
+            matches = await self.vec_db.document_storage.get_documents(
+                metadata_filters={
+                    "extraction_id": extraction_id,
+                    "is_memory_record": True,
+                },
+                limit=1,
+            )
+            if not matches:
+                return None
+            document = matches[0]
+            metadata = _safe_parse_metadata(document.get("metadata", {}))
+
+        if metadata.get("umo") != umo or metadata.get("memory_scope") != scope:
+            raise ValueError("extraction source mismatch")
+        if scope == MemoryScope.PERSONAL:
+            owners = metadata.get("owner_user_ids") or [metadata.get("owner_user_id")]
+            if set(owners) != set(owner_ids):
+                raise ValueError("extraction owner mismatch")
+        if document is not None:
+            await self._ensure_extraction_vector(document)
+        elif self._kv_put:
+            await self._kv_put("rebuild_pending_writes", self._pending_writes)
+        return str(metadata["uri"])
 
     async def _ensure_extraction_vector(self, document: dict[str, Any]) -> None:
         # AstrBot commits the document before its vector; a retry can see either
@@ -1931,7 +1967,7 @@ class MemoryManager:
             "domain=%s, requested_top_k=%s, all_users=%s, scope=%s, bump=%s",
             trace_id,
             source,
-            _debug_content_summary(query, preview_limit=0),
+            _debug_content_summary(query),
             domain or "",
             top_k,
             all_users,
@@ -2836,6 +2872,9 @@ class MemoryManager:
                 summary = _debug_memory_summary(
                     {"text": doc.get("text", ""), "metadata": metadata}
                 )
+                body = str(metadata.get("memory_content") or doc.get("text") or "")
+                compact = " ".join(body.replace("\x00", " ").split())
+                summary["preview"] = compact[:80] + ("..." if len(compact) > 80 else "")
                 records.append(summary)
                 fingerprint_items.append(
                     {

@@ -51,7 +51,7 @@ def _doc_meta(doc):
     return json.loads(metadata) if isinstance(metadata, str) else metadata
 
 
-def _gate_payload(candidate_id, *, durable=0.95, risk=0.05):
+def _gate_payload(*candidate_ids, durable=0.95, risk=0.05):
     return json.dumps(
         {
             "results": [
@@ -62,6 +62,7 @@ def _gate_payload(candidate_id, *, durable=0.95, risk=0.05):
                     "emotion_or_grudge": risk,
                     "ephemeral_or_system_noise": risk,
                 }
+                for candidate_id in candidate_ids
             ]
         },
         ensure_ascii=False,
@@ -274,8 +275,8 @@ class RealtimeIdentityTests(RealStackTestCase):
             with_plugin=True,
         )
 
-    def turn(self, event, prompt):
-        self.plugin._accumulate_request_snapshot(event, ProviderRequest(prompt=prompt))
+    async def turn(self, event, prompt):
+        await self.plugin.inject_memories(event, ProviderRequest(prompt=prompt))
 
     async def test_snapshot_allowlist_is_forwarded_to_store(self):
         bob_event = real_message_event(umo=GROUP_UMO, sender_id="bob", group_id="g1")
@@ -283,14 +284,16 @@ class RealtimeIdentityTests(RealStackTestCase):
             umo=GROUP_UMO, sender_id="alice", group_id="g1"
         )
 
-        self.turn(bob_event, "我最近喜欢喝手冲咖啡")
+        await self.turn(bob_event, "我最近喜欢喝手冲咖啡")
         await self.plugin.extract_memories(
             bob_event, LLMResponse(role="assistant", completion_text="记住了")
         )
         self.assertEqual(await self.active_docs(), [])
-        self.assertEqual(self.plugin._get_session_snapshot_count(bob_event), 1)
+        rows = await self.mgr.inbox.export_all()
+        self.assertEqual([row["sender_id"] for row in rows], ["bob"])
+        self.assertFalse(rows[0]["realtime_extracted"])
 
-        self.turn(alice_event, "我也想知道他的口味")
+        await self.turn(alice_event, "我也想知道他的口味")
         self.server.queue_chat(
             json.dumps(
                 [
@@ -300,14 +303,13 @@ class RealtimeIdentityTests(RealStackTestCase):
                 ensure_ascii=False,
             )
         )
-        self.server.queue_chat(_gate_payload("0"))
-        self.server.queue_chat(_gate_payload("1"))
+        self.server.queue_chat(_gate_payload("0", "1"))
 
         await self.plugin.extract_memories(
             alice_event, LLMResponse(role="assistant", completion_text="收到")
         )
 
-        self.assertEqual(self.plugin._get_session_snapshot_count(alice_event), 0)
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
         docs = await self.active_docs()
         self.assertEqual(len(docs), 1)
         meta = _doc_meta(docs[0])
@@ -325,13 +327,14 @@ class RealtimeIdentityTests(RealStackTestCase):
         )
         self.assertIn('trusted_sender_ids: ["bob", "alice"]', extraction_prompt)
 
-    async def test_invalid_umo_keeps_snapshot_buffer_intact(self):
+    async def test_invalid_umo_never_enters_the_window(self):
         event = real_message_event(umo=":GroupMessage:g1", sender_id="alice")
-        self.turn(event, "我最近喜欢喝手冲咖啡")
+        await self.turn(event, "我最近喜欢喝手冲咖啡")
 
         await self.plugin.extract_memories(
             event, LLMResponse(role="assistant", completion_text="收到")
         )
 
         self.assertEqual(await self.active_docs(), [])
-        self.assertEqual(self.plugin._get_session_snapshot_count(event), 1)
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
+        self.assertEqual(self.server.request_log, [])

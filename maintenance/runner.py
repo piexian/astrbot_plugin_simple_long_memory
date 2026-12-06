@@ -786,38 +786,46 @@ class MaintenanceRunner:
 
         segment_max_chars = int(self._config.get("maintenance_segment_max_chars", 8000))
         collect_max_chars = min(max(64, segment_max_chars), GATE_CONTENT_MAX_CHARS)
-        collect = await inbox.collect_blocks(
-            gap_minutes=self._config.get("maintenance_segment_time_gap_minutes", 30),
-            max_chars=collect_max_chars,
-            min_user_chars=self._config.get("extraction_min_content_length", 150),
-            max_blocks=self._config.get("maintenance_extract_max_blocks_per_cycle", 20),
-            commit=not dry_run,
-        )
-        blocks = {block.key: block for block in collect["blocks"]}
-        metrics = manifest.metrics = {
-            "inbox": collect["stats"],
-            "blocks": len(blocks),
-            "gate_approved": 0,
-            "gate_rejected": 0,
-            "gate_upstream_refused": 0,
-            "gate_unavailable": 0,
-            "budget_deferred": 0,
-            "blocks_processed": 0,
-            "blocks_nothing": 0,
-            "curator_failed": 0,
-            "curator_unavailable": 0,
-            "curator_refused": 0,
-            "deferred_after_failure": 0,
-            "created": 0,
-            "updated": 0,
-        }
-        op_block_rows: dict[str, list[int]] = {}
-        max_calls = int(self._config.get("maintenance_max_llm_calls", 50))
-        ratio = float(self._config.get("maintenance_extract_llm_budget_ratio", 0.6))
-        start_calls = self._llm.calls
-        total_limit = min(max_calls, start_calls + self._llm.remaining_calls)
-        with self._llm.call_ceiling(int(total_limit * ratio)):
-            await self._extract_batches(inbox, blocks, manifest, op_block_rows, dry_run)
+        with inbox.realtime.night_extraction() as processing_rows:
+            collect = await inbox.collect_blocks(
+                gap_minutes=self._config.get(
+                    "maintenance_segment_time_gap_minutes", 30
+                ),
+                max_chars=collect_max_chars,
+                min_user_chars=self._config.get("extraction_min_content_length", 150),
+                max_blocks=self._config.get(
+                    "maintenance_extract_max_blocks_per_cycle", 20
+                ),
+                commit=not dry_run,
+                processing_rows=processing_rows,
+            )
+            blocks = {block.key: block for block in collect["blocks"]}
+            metrics = manifest.metrics = {
+                "inbox": collect["stats"],
+                "blocks": len(blocks),
+                "gate_approved": 0,
+                "gate_rejected": 0,
+                "gate_upstream_refused": 0,
+                "gate_unavailable": 0,
+                "budget_deferred": 0,
+                "blocks_processed": 0,
+                "blocks_nothing": 0,
+                "curator_failed": 0,
+                "curator_unavailable": 0,
+                "curator_refused": 0,
+                "deferred_after_failure": 0,
+                "created": 0,
+                "updated": 0,
+            }
+            op_block_rows: dict[str, list[int]] = {}
+            max_calls = int(self._config.get("maintenance_max_llm_calls", 50))
+            ratio = float(self._config.get("maintenance_extract_llm_budget_ratio", 0.6))
+            start_calls = self._llm.calls
+            total_limit = min(max_calls, start_calls + self._llm.remaining_calls)
+            with self._llm.call_ceiling(int(total_limit * ratio)):
+                await self._extract_batches(
+                    inbox, blocks, manifest, op_block_rows, dry_run
+                )
         metrics["llm_calls"] = self._llm.calls - start_calls
         if not dry_run and manifest.operations:
             await journal.prepare(

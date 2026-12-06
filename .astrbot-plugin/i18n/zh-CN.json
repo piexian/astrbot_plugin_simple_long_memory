@@ -15,7 +15,7 @@
     },
     "extraction_interval": {
       "description": "记忆提取间隔（轮）",
-      "hint": "每 N 轮对话后触发一次记忆提取，对这 N 轮对话内容进行总结"
+      "hint": "同一会话累计 N 个有效轮次后提取，重载后接续；内容较长时分批提取。"
     },
     "extraction_provider_id": {
       "description": "记忆提取模型",
