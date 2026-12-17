@@ -64,6 +64,25 @@ KVGetFn = Callable[[str, Any], Any]
 KVDeleteFn = Callable[[str], Any]
 
 
+class MemoryRebuildingError(RuntimeError):
+    """记忆重建进行中，拒绝需要立即一致性的管理写入。"""
+
+
+def _current_platform_raw_id(platform_id: str, raw_id: str, target_label: str) -> str:
+    """仅接受当前平台原始 ID 或完整当前平台前缀，拒绝完整 UMO 与空主体。"""
+    if not platform_id:
+        raise ValueError("当前事件缺少平台实例，无法按当前平台解析")
+    hint = f"仅支持当前平台实例（{platform_id}）的原始 ID 或 {platform_id}_<ID> 格式"
+    if ":" in raw_id:
+        raise ValueError(f"无效的{target_label}：{hint}，不能传完整 UMO")
+    prefix = f"{platform_id}_"
+    if raw_id.startswith(prefix):
+        raw_id = raw_id[len(prefix) :]
+    if not raw_id:
+        raise ValueError(f"无效的{target_label}：{hint}，前缀后不能为空")
+    return raw_id
+
+
 _MANAGED_SCOPES = frozenset(
     {
         MemoryScope.GLOBAL,
@@ -1608,15 +1627,11 @@ class MemoryManager:
     @asynccontextmanager
     async def _direct_write_guard(self) -> AsyncIterator[None]:
         """登记直写计数并与重建互斥；重建进行中直接拒绝写入。"""
-        while True:
-            async with self._pending_writes_lock:
-                if self._rebuilding:
-                    raise RuntimeError("记忆重建进行中，请稍后重试")
-                if not self._rebuild_lock.locked():
-                    self._active_direct_writes += 1
-                    self._direct_writes_idle.clear()
-                    break
-            await self._rebuild_finished.wait()
+        async with self._pending_writes_lock:
+            if self.is_rebuilding:
+                raise MemoryRebuildingError("记忆重建进行中，请稍后重试")
+            self._active_direct_writes += 1
+            self._direct_writes_idle.clear()
         try:
             yield
         finally:
@@ -1889,7 +1904,12 @@ class MemoryManager:
         )
 
     def _resolve_admin_write_event(
-        self, event: AstrMessageEvent, memory_scope: str, owner_id: str = ""
+        self,
+        event: AstrMessageEvent,
+        memory_scope: str,
+        owner_id: str = "",
+        *,
+        old_meta: dict[str, Any] | None = None,
     ) -> tuple[AstrMessageEvent, str | None]:
         """解析管理员写入目标事件，不修改原事件；未指定归属时保持原会话与 UMO。"""
         from .maintenance.runner import _MaintenanceEvent
@@ -1898,6 +1918,44 @@ class MemoryManager:
         parsed = UMOInfo.parse(umo)
         raw_kind = umo.split(":", 2)[1] if ":" in umo else "FriendMessage"
         owner_id = owner_id.strip()
+        if (
+            old_meta is not None
+            and not owner_id
+            and old_meta.get("memory_scope") != MemoryScope.GLOBAL
+        ):
+            old_umo = str(old_meta.get("umo") or "")
+            old_parsed = UMOInfo.parse(old_umo)
+            if not old_parsed.is_valid:
+                return event, "原记忆会话归属缺失或无效，请显式指定目标归属"
+            platform_id = old_parsed.platform_id
+            old_platform_id = str(old_meta.get("platform_id") or "")
+            if old_platform_id and old_platform_id != platform_id:
+                return event, "原记忆平台归属不一致，请显式指定目标归属"
+            if memory_scope == MemoryScope.GROUP and not old_parsed.is_group:
+                if not parsed.is_group:
+                    return event, "group 作用域需要当前处于群聊或指定群 ID"
+                return event, None
+            owner_user_id = str(
+                old_meta.get("owner_user_id") or old_meta.get("user_id") or ""
+            )
+            sender_id = str(old_meta.get("sender_id") or "")
+            prefix = f"{platform_id}_"
+            if owner_user_id:
+                if not owner_user_id.startswith(prefix):
+                    return event, "原记忆用户归属不一致，请显式指定目标归属"
+                target_sender = owner_user_id[len(prefix) :]
+                if sender_id and sender_id != target_sender:
+                    return event, "原记忆用户归属不一致，请显式指定目标归属"
+            else:
+                target_sender = sender_id
+            if not target_sender:
+                return event, "原记忆用户归属缺失或无效，请显式指定目标归属"
+            old_session_id = str(old_meta.get("owner_session_id") or "")
+            if old_session_id and old_session_id != build_session_id(
+                platform_id, old_parsed.session_id
+            ):
+                return event, "原记忆会话归属不一致，请显式指定目标归属"
+            return _MaintenanceEvent(old_umo, target_sender), None
         if memory_scope == MemoryScope.GLOBAL:
             if owner_id:
                 return event, "global 作用域不能指定归属"
@@ -1907,12 +1965,12 @@ class MemoryManager:
                 return event, "group 作用域需要当前处于群聊或指定群 ID"
             return event, None
         if memory_scope == MemoryScope.PERSONAL:
-            target_sender = owner_id
-            prefix = f"{parsed.platform_id}_"
-            if target_sender.startswith(prefix):
-                target_sender = target_sender[len(prefix) :]
-            if not target_sender or ":" in target_sender:
-                return event, "无效的个人归属 ID"
+            try:
+                target_sender = _current_platform_raw_id(
+                    parsed.platform_id, owner_id, "个人归属 ID"
+                )
+            except ValueError as exc:
+                return event, str(exc)
             target_umo = (
                 umo
                 if parsed.is_group
@@ -1920,12 +1978,12 @@ class MemoryManager:
             )
             return _MaintenanceEvent(target_umo, target_sender), None
         if memory_scope == MemoryScope.GROUP:
-            prefix = f"{parsed.platform_id}_"
-            session_id = (
-                owner_id[len(prefix) :] if owner_id.startswith(prefix) else owner_id
-            )
-            if not session_id or ":" in session_id:
-                return event, "无效的群归属 ID"
+            try:
+                session_id = _current_platform_raw_id(
+                    parsed.platform_id, owner_id, "群归属 ID"
+                )
+            except ValueError as exc:
+                return event, str(exc)
             kind = raw_kind if parsed.is_group else "GroupMessage"
             return (
                 _MaintenanceEvent(
@@ -1944,27 +2002,52 @@ class MemoryManager:
         target_event: AstrMessageEvent,
         memory_scope: str,
         old_meta: dict[str, Any],
+        *,
+        preserve_owners: bool = False,
     ) -> tuple[dict[str, Any], str | None]:
         """用 _build_memory_metadata 生成切换作用域后的标准归属与会话字段。"""
-        if not UMOInfo.parse(target_event.unified_msg_origin).is_valid:
+        parsed = UMOInfo.parse(target_event.unified_msg_origin)
+        if not parsed.is_valid:
             return {}, "无效的目标会话"
-        if (
-            memory_scope == MemoryScope.GROUP
-            and not UMOInfo.parse(target_event.unified_msg_origin).is_group
-        ):
+        if memory_scope == MemoryScope.GROUP and not parsed.is_group:
             return {}, "转为 group 作用域需要当前处于群聊或指定群目标"
         is_global = memory_scope == MemoryScope.GLOBAL
+        raw_owner_ids = old_meta.get("owner_user_ids")
+        keep_owners = (
+            preserve_owners
+            and old_meta.get("memory_scope") != MemoryScope.GLOBAL
+            and target_event.unified_msg_origin == old_meta.get("umo")
+            and build_user_id(parsed.platform_id, target_event.get_sender_id())
+            == str(old_meta.get("owner_user_id") or old_meta.get("user_id") or "")
+            and isinstance(raw_owner_ids, list)
+            and bool(raw_owner_ids)
+        )
+        old_owner_ids = (
+            list(dict.fromkeys(str(uid) for uid in raw_owner_ids))
+            if keep_owners
+            else []
+        )
+        speaker_id = (
+            str(old_meta["speaker_id"])
+            if keep_owners and old_meta.get("speaker_id")
+            else None
+        )
         built = self._build_memory_metadata(
             target_event,
             memory_scope=memory_scope,
             visibility=(
                 MemoryVisibility.GROUP
-                if is_global or memory_scope == MemoryScope.GROUP
+                if is_global
+                or memory_scope == MemoryScope.GROUP
+                or (memory_scope == MemoryScope.PERSONAL and len(old_owner_ids) > 1)
                 else ""
             ),
             subject="global" if is_global else "",
+            **({"speaker_id": speaker_id} if speaker_id else {}),
         )
         updates = {key: built[key] for key in sorted(_SCOPE_METADATA_FIELDS)}
+        if keep_owners:
+            updates["owner_user_ids"] = old_owner_ids
         if is_global:
             updates.update(
                 {
@@ -1988,7 +2071,7 @@ class MemoryManager:
         owner_id: str = "",
     ) -> tuple[str | None, str | None]:
         """新增记忆：普通用户仅本人 personal；管理员可按作用域与归属代写。"""
-        if self._rebuilding:
+        if self.is_rebuilding:
             return None, "记忆重建进行中，请稍后重试"
         is_admin = event.is_admin()
         if memory_scope not in _MANAGED_SCOPES:
@@ -2061,7 +2144,7 @@ class MemoryManager:
         gate: Callable[[str, str], Awaitable[str | None]] | None = None,
     ) -> tuple[str | None, str | None]:
         """原地编辑记忆：普通用户仅本人 personal 且须先过 gate，管理员保持 URI 与关联。"""
-        if self._rebuilding:
+        if self.is_rebuilding:
             return None, "记忆重建进行中，请稍后重试"
         is_admin = event.is_admin()
         if not is_admin and (
@@ -2099,12 +2182,15 @@ class MemoryManager:
             memory_scope != old_meta.get("memory_scope") or owner_id
         ):
             target_event, err = self._resolve_admin_write_event(
-                event, memory_scope, owner_id
+                event, memory_scope, owner_id, old_meta=old_meta
             )
             if err:
                 return None, err
             scope_updates, err = self._scope_metadata_updates(
-                target_event, memory_scope, old_meta
+                target_event,
+                memory_scope,
+                old_meta,
+                preserve_owners=not owner_id.strip(),
             )
             if err:
                 return None, err
@@ -2160,7 +2246,7 @@ class MemoryManager:
         self, event: AstrMessageEvent, uri: str
     ) -> tuple[bool, str | None]:
         """恢复尚未物理清理的废弃记忆：普通用户限本人 personal，不重嵌入。"""
-        if self._rebuilding:
+        if self.is_rebuilding:
             return False, "记忆重建进行中，请稍后重试"
         uri = str(uri or "").strip()
         if not uri:
@@ -3292,7 +3378,7 @@ class MemoryManager:
         uri = str(uri or "").strip()
         if not uri:
             return 0
-        async with self._uri_lock(uri):
+        async with self._direct_write_guard(), self._uri_lock(uri):
             vec_db = await self.ensure_kb_ready()
             docs = await vec_db.document_storage.get_documents(
                 metadata_filters={
@@ -3461,7 +3547,7 @@ class MemoryManager:
         self, uri: str, memory_scope: str, owner_id: str, expected_fingerprint: str
     ) -> dict[str, Any]:
         """按 URI、scope 和归属精确删除管理员选定的记忆，复核与删除共用 URI 锁。"""
-        async with self._uri_lock(uri):
+        async with self._direct_write_guard(), self._uri_lock(uri):
             preview = await self.preview_admin_memory_removal(
                 uri, memory_scope, owner_id
             )

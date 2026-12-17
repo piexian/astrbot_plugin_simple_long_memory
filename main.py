@@ -60,6 +60,8 @@ from .maintenance.runner import (
 from .maintenance.scheduler import MaintenanceScheduler
 from .memory_manager import (
     MemoryManager,
+    MemoryRebuildingError,
+    _current_platform_raw_id,
     _debug_content_summary,
     _debug_memory_summary,
     normalize_domain,
@@ -688,14 +690,10 @@ def _format_option_args(options: dict[str, Any]) -> str:
 
 
 def _normalize_query_user_id(event: AstrMessageEvent, raw_user: str) -> str:
-    """把平台原始 ID 规范为当前平台归属 ID，已带当前平台前缀时保持不变。"""
+    """把当前平台原始 ID 规范为归属 ID；仅识别完整当前前缀，不跨实例路由。"""
     platform_id = event.get_platform_id()
-    prefix = f"{platform_id}_"
-    return (
-        raw_user
-        if raw_user.startswith(prefix)
-        else build_user_id(platform_id, raw_user)
-    )
+    raw_id = _current_platform_raw_id(platform_id, raw_user, "用户 ID")
+    return build_user_id(platform_id, raw_id)
 
 
 def _parse_memory_query_args(
@@ -732,7 +730,12 @@ def _parse_memory_query_args(
             return {}, f"无效域: {options['--domain']}（合法值: {valid}）"
         filters["domain"] = domain
     if "--user" in options:
-        filters["owner_user_id"] = _normalize_query_user_id(event, options["--user"])
+        try:
+            filters["owner_user_id"] = _normalize_query_user_id(
+                event, options["--user"]
+            )
+        except ValueError as exc:
+            return {}, str(exc)
     if options.get("--deprecated"):
         filters["deprecated"] = True
     return (
@@ -3441,6 +3444,8 @@ class MemoryPlugin(Star):
                 pruned_overflow += 1
                 continue
             kept_overflow.append(entry)
+        if pruned_overflow:
+            overflow[:] = kept_overflow
 
         if pruned_queue or pruned_overflow:
             logger.info(
@@ -4913,6 +4918,12 @@ class MemoryPlugin(Star):
                     f"Error: importance must be between 0.0 and 1.0, got '{importance}'"
                 )
             importance_val = 1 + int(weight * 4 + 0.5)
+        content, err = _strict_str(content, "content")
+        if err:
+            return err
+        disclosure, err = _strict_str(disclosure, "disclosure")
+        if err:
+            return err
 
         uri = uri.strip()
         records = await self.memory_mgr.get_memories_by_uris(
@@ -5011,7 +5022,10 @@ class MemoryPlugin(Star):
                 return None, f"Error: invalid domain '{domain}'. Valid domains: {valid}"
             filters["domain"] = domain_value
         if user_id:
-            filters["owner_user_id"] = _normalize_query_user_id(event, user_id)
+            try:
+                filters["owner_user_id"] = _normalize_query_user_id(event, user_id)
+            except ValueError as exc:
+                return None, f"Error: {exc}"
         return filters, None
 
     @staticmethod
@@ -5384,6 +5398,8 @@ class MemoryPlugin(Star):
             owner_value = self._canonical_admin_owner_id(event, scope_value, owner_id)
         except ValueError as exc:
             return f"Error: {exc}"
+        if self.memory_mgr.is_rebuilding:
+            return "Error: 记忆重建进行中，请稍后重试"
         preview = await self.memory_mgr.preview_admin_memory_removal(
             uri, scope_value, owner_value
         )
@@ -5401,9 +5417,12 @@ class MemoryPlugin(Star):
                 expected_code,
                 owner_field,
             )
-        outcome = await self.memory_mgr.forget_admin_memory_by_target(
-            uri, scope_value, owner_value, preview["fingerprint"]
-        )
+        try:
+            outcome = await self.memory_mgr.forget_admin_memory_by_target(
+                uri, scope_value, owner_value, preview["fingerprint"]
+            )
+        except MemoryRebuildingError:
+            return "Error: 记忆重建进行中，请稍后重试"
         if outcome["status"] == "changed":
             current = outcome["preview"]
             current_code = _confirmation_code("remove-admin", current["fingerprint"])
@@ -5481,7 +5500,10 @@ class MemoryPlugin(Star):
         uri = (uri or "").strip() if isinstance(uri, str) else ""
         if not uri:
             return f"Memory not found or not permitted: {uri}"
-        deleted = await self.memory_mgr.forget_owned_memory(event, uri)
+        try:
+            deleted = await self.memory_mgr.forget_owned_memory(event, uri)
+        except MemoryRebuildingError:
+            return "Error: 记忆重建进行中，请稍后重试"
         if deleted == 0:
             return f"Memory not found or not permitted: {uri}"
         return f"Memory deleted: {uri} ({deleted} record(s))"

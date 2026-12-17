@@ -490,6 +490,10 @@ class MemoryCommandTests(_PluginCase):
             await self.cmd("cmd_run", _event(message_str="memory run purge")),
             ["该操作需要管理员权限"],
         )
+        zero_purge = await self.plugin._scheduler.runner.run_cycle(
+            stage="purge", purge_after_days=0
+        )
+        self.assertEqual(zero_purge.purge_result["purged"], 0)
         ran = await self.cmd("cmd_run", _event(**admin, message_str="memory run purge"))
         self.assertIn("purge: 清理 1", ran[0])
         docs = await self.mgr.vec_db.document_storage.get_documents(
@@ -1468,6 +1472,22 @@ class UserMemoryToolTests(_PluginCase):
         self.assertTrue(result.startswith("Memory updated: "))
         new_uri = result.split(" -> ", 1)[1]
         self.assertEqual((await self.doc_meta(new_uri))["importance"], 3)
+        self.assertEqual(
+            await self.plugin.tool_update(member, new_uri, disclosure="   "),
+            "Error: disclosure is required",
+        )
+        await self.assert_memory_uri(new_uri)
+        admin.message_str = f"memory edit {new_uri} --scope conversation"
+        self.assertEqual(await self.cmd("cmd_edit", admin), [f"已更新记忆: {new_uri}"])
+        switched_meta = await self.doc_meta(new_uri)
+        self.assertEqual(
+            (
+                switched_meta["memory_scope"],
+                switched_meta["owner_user_id"],
+                switched_meta["umo"],
+            ),
+            ("conversation", "qq_u1", "qq:FriendMessage:u1"),
+        )
         self.assertEqual(
             await self.cmd(
                 "cmd_edit",

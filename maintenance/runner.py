@@ -338,8 +338,10 @@ class MaintenanceRunner:
                 )
             # ── 阶段 0: purge（纯逻辑，无 LLM）──
             if run_purge:
-                purge_days = purge_after_days or self._config.get(
-                    "auto_purge_after_days", 7
+                purge_days = (
+                    self._config.get("auto_purge_after_days", 7)
+                    if purge_after_days is None
+                    else purge_after_days
                 )
                 try:
                     purge_result = await self._memory_mgr.purge_deprecated(
