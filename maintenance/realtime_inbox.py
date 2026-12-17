@@ -153,6 +153,24 @@ class RealtimeWindows:
             )
             return list(keys)
 
+    async def pending_batches(self) -> list[tuple[str, str, str]]:
+        """按最早行顺序返回未结算且未耗尽重试的残留批次，不读取消息正文。"""
+        storage = (await self._vec_db()).document_storage
+        async with self._write_lock, storage.get_session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT umo, conversation_id, realtime_batch FROM maintenance_inbox "
+                        "WHERE realtime_snapshot IS NOT NULL "
+                        "AND realtime_batch IS NOT NULL AND realtime_attempts < :cap "
+                        "AND status != 'upstream_refused' "
+                        "GROUP BY umo, conversation_id, realtime_batch ORDER BY MIN(id)"
+                    ),
+                    {"cap": self._max_attempts},
+                )
+            ).all()
+        return [(row.umo, row.conversation_id, row.realtime_batch) for row in rows]
+
     async def load(self, key: str) -> RealtimeBatch | None:
         while True:
             storage = (await self._vec_db()).document_storage

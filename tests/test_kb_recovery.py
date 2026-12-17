@@ -185,6 +185,72 @@ class KBRecoveryTests(RealStackTestCase):
         )
         self.assertEqual([item["uri"] for item in persisted], ["facts://concurrent"])
 
+    async def test_rebuild_waits_inflight_write_and_rejects_reentry(self):
+        vec_db = self.mgr.vec_db
+        real_insert = vec_db.insert
+        real_verify = self.mgr._verify_rebuild_integrity
+        real_idle_wait = self.mgr._direct_writes_idle.wait
+        write_started, release_write = asyncio.Event(), asyncio.Event()
+        verify_started, release_verify = asyncio.Event(), asyncio.Event()
+        rebuild_draining = asyncio.Event()
+
+        async def gated_insert(*args, **kwargs):
+            if not release_write.is_set():
+                write_started.set()
+                await release_write.wait()
+            return await real_insert(*args, **kwargs)
+
+        async def gated_verify(*args, **kwargs):
+            verify_started.set()
+            await release_verify.wait()
+            return await real_verify(*args, **kwargs)
+
+        async def gated_idle_wait():
+            rebuild_draining.set()
+            return await real_idle_wait()
+
+        vec_db.insert = gated_insert
+        self.mgr._verify_rebuild_integrity = gated_verify
+        self.mgr._direct_writes_idle.wait = gated_idle_wait
+        self.addCleanup(setattr, vec_db, "insert", real_insert)
+        self.addCleanup(setattr, self.mgr, "_verify_rebuild_integrity", real_verify)
+        self.addCleanup(setattr, self.mgr._direct_writes_idle, "wait", real_idle_wait)
+        self.addCleanup(release_write.set)
+        self.addCleanup(release_verify.set)
+
+        write_task = asyncio.create_task(
+            self.mgr.store_memory(
+                _event(), "用户喜欢喝绿茶", "preference", uri="facts://green-tea"
+            )
+        )
+        await asyncio.wait_for(write_started.wait(), timeout=2)
+        rebuild_task = asyncio.create_task(self.mgr.rebuild_memories())
+        await asyncio.wait_for(rebuild_draining.wait(), timeout=2)
+        with self.assertRaisesRegex(RuntimeError, "重建/迁移正在进行中"):
+            await asyncio.wait_for(self.mgr.rebuild_memories(), timeout=2)
+        self.assertFalse(rebuild_task.done())
+
+        release_write.set()
+        await asyncio.wait_for(verify_started.wait(), timeout=2)
+        self.assertTrue(self.mgr.is_rebuilding)
+        with self.assertRaisesRegex(RuntimeError, "重建/迁移正在进行中"):
+            await asyncio.wait_for(self.mgr.rebuild_memories(), timeout=2)
+        self.assertTrue(self.mgr.is_rebuilding)
+
+        late_task = asyncio.create_task(
+            self.mgr.store_memory(
+                _event(), "用户常驻上海", "facts", uri="facts://shanghai"
+            )
+        )
+        release_verify.set()
+        result = await asyncio.wait_for(rebuild_task, timeout=5)
+        await asyncio.wait_for(asyncio.gather(write_task, late_task), timeout=5)
+
+        self.assertFalse(self.mgr.is_rebuilding)
+        self.assertEqual((result["total"], result["verification"]["actual"]), (1, 1))
+        for uri in ("facts://coffee", "facts://green-tea", "facts://shanghai"):
+            self.assertTrue((await self.doc_meta(uri))["is_memory_record"])
+
 
 if __name__ == "__main__":
     unittest.main()

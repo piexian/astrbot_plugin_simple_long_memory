@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.db.vec_db.faiss_impl.document_storage import DocumentStorage
 from real_stack import (
     RealStackTestCase,
@@ -374,26 +375,37 @@ class PendingWriteRecoveryTests(_KvPluginCase):
 class PluginTerminateTests(_KvPluginCase):
     async def test_terminate_cancels_running_background_tasks_and_clears_state(self):
         await self.start_kv_stack()
+        self.plugin.config.update(
+            extraction_interval=1, extraction_min_content_length=1
+        )
+        event = real_message_event(message_str="用户喜欢喝手冲咖啡")
+        umo = event.unified_msg_origin
+        cid = await self.context.conversation_manager.new_conversation(umo)
+        await self.plugin.inject_memories(
+            event, ProviderRequest(prompt=event.message_str)
+        )
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
+        self.assertTrue(self.plugin._contact_write_times)
+
         started = asyncio.Event()
-        cancelled = asyncio.Event()
+        lock = self.mgr.inbox.realtime.lock(umo, cid)
+        async with lock:
+            original_acquire = lock.acquire
 
-        async def long_running():
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
+            async def observe_acquire():
+                started.set()
+                return await original_acquire()
 
-        task = asyncio.create_task(long_running())
-        self.plugin._background_tasks.add(task)
-        task.add_done_callback(self.plugin._background_tasks.discard)
-        self.plugin._contact_write_times[("qq", "u1")] = 1.0
-        await asyncio.wait_for(started.wait(), 2)
+            lock.acquire = observe_acquire
+            self.addCleanup(setattr, lock, "acquire", original_acquire)
+            await self.plugin.extract_memories(
+                event, LLMResponse(role="assistant", completion_text="收到")
+            )
+            (task,) = tuple(self.plugin._background_tasks)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await self.plugin.terminate()
 
-        await self.plugin.terminate()
-
-        self.assertTrue(task.cancelled() and cancelled.is_set())
+        self.assertTrue(task.cancelled())
         self.assertEqual(
             (self.plugin._background_tasks, self.plugin._contact_write_times),
             (set(), {}),

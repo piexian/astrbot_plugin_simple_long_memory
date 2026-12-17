@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import unittest
 
 from astrbot.api.provider import ProviderRequest
@@ -276,7 +277,11 @@ class RerankShortCircuitTests(RealStackTestCase):
         await self._start(
             [
                 ("doc-1", "记忆一 高相似", _own_meta("facts://m1")),
-                ("doc-2", "记忆二 次高", _own_meta("facts://m2", disclosure="咖啡")),
+                (
+                    "doc-2",
+                    "记忆二 次高",
+                    _own_meta("facts://m2", disclosure="咖啡", importance=1),
+                ),
                 ("doc-3", "记忆三 低相似", _own_meta("facts://m3", importance=5)),
             ]
         )
@@ -288,6 +293,32 @@ class RerankShortCircuitTests(RealStackTestCase):
             [m["metadata"]["uri"] for m in memories], ["facts://m2", "facts://m3"]
         )
         self.assertEqual(self._rerank_requests(), [])
+
+    async def test_rerank_atomic_scores_and_partial_relevance(self):
+        await self._start([])
+        candidates = [
+            {"text": str(i), "rrf_score": 1 / (61 + i), "similarity": 0.9 - i * 0.3}
+            for i in range(3)
+        ]
+        self.server.set_rerank_handler(
+            lambda request: [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 1, "relevance_score": "invalid"},
+            ]
+        )
+        await self.mgr._apply_reranker(
+            "coffee", candidates, deadline=time.monotonic() + 3, trace_id="test"
+        )
+        self.assertFalse(any("rerank_score" in item for item in candidates))
+
+        self.server.set_rerank_handler(
+            lambda request: [{"index": 2, "relevance_score": 0.8}]
+        )
+        await self.mgr._apply_reranker(
+            "coffee", candidates, deadline=time.monotonic() + 3, trace_id="test"
+        )
+        self.assertEqual(self.mgr._normalized_relevance(candidates), [0.0, 0.0, 1.0])
+        self.assertEqual(len(self._rerank_requests()), 2)
 
 
 class RecallResilienceTests(RealStackTestCase):
@@ -345,6 +376,34 @@ class RecallResilienceTests(RealStackTestCase):
             sorted(memory["metadata"]["uri"] for memory in memories),
             ["facts://coffee", "facts://global-hit"],
         )
+
+    async def test_shared_personal_ranks_token_overlap_before_signal(self):
+        self.mgr.config["recall_weight_importance"] = 2.0
+        shared = {
+            "visibility": "group",
+            "platform_id": "qq",
+            "owner_user_ids": [OWNER_USER_ID, "qq_u2"],
+        }
+        for doc_id, content, importance in (
+            ("strong", "I like coffee tea", 1),
+            ("mid", "I like coffee", 5),
+            ("weak", "I like cola", 5),
+        ):
+            await self.mgr.vec_db.insert(
+                content,
+                _own_meta(f"facts://{doc_id}", **shared, importance=importance),
+                f"doc-{doc_id}",
+            )
+
+        shared_docs = await self.mgr._retrieve_shared_personal(
+            _group_event(), "coffee tea", 3, None
+        )
+
+        self.assertEqual(
+            [(m["metadata"]["uri"], m["similarity"]) for m in shared_docs],
+            [("facts://strong", 1.0), ("facts://mid", 0.5)],
+        )
+        self.assertEqual(shared_docs[0]["rrf_score"], 1 / 61)
 
 
 class SharedVectorDenseTests(RealStackTestCase):
