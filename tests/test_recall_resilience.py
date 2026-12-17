@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 import unittest
+from unittest.mock import patch
 
 from astrbot.api.provider import ProviderRequest
 from real_stack import (
@@ -435,6 +436,42 @@ class RecallResilienceTests(RealStackTestCase):
         self.assertEqual(
             (dense_first[0]["metadata"]["uri"], sparse_first[0]["metadata"]["uri"]),
             ("facts://semantic", "facts://literal"),
+        )
+
+    async def test_linked_memories_respect_limit_and_min_confidence(self):
+        await self._seed()
+        for doc_id, confidence in (("equal", 0.75), ("below", 0.749)):
+            uri = f"context://{doc_id}"
+            await self.mgr.vec_db.insert(
+                "咖啡的上下文", _own_meta(uri, domain="context"), doc_id
+            )
+            self.assertTrue(
+                await self.mgr.link_manager.add_link(
+                    "facts://coffee", uri, "context", confidence=confidence
+                )
+            )
+
+        event = _private_event()
+        self.mgr.config["linked_memories_max"] = 0
+        with patch.object(
+            self.mgr,
+            "_inject_linked_memories",
+            wraps=self.mgr._inject_linked_memories,
+        ) as inject_spy:
+            disabled = await self.mgr.recall_memories(
+                event, "咖啡", domain="facts", top_k=1
+            )
+        inject_spy.assert_not_called()
+        self.assertEqual([m["metadata"]["uri"] for m in disabled], ["facts://coffee"])
+
+        self.mgr.config["linked_memories_max"] = 2
+        self.mgr.config["linked_min_confidence"] = 0.75
+        recalled = await self.mgr.recall_memories(
+            event, "咖啡", domain="facts", top_k=1
+        )
+        self.assertEqual(
+            [m["metadata"]["uri"] for m in recalled],
+            ["facts://coffee", "context://equal"],
         )
 
 

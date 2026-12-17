@@ -2420,8 +2420,13 @@ class MemoryManager:
 
         # P0.3 稀疏检索（FTS5）
         sparse_enabled = bool(self.config.get("recall_sparse_fusion", True))
+        dense_weight = (
+            _read_ratio(self.config.get("recall_dense_weight"), 0.9)
+            if sparse_enabled
+            else 1.0
+        )
         sparse_memories: list[dict[str, Any]] = []
-        if sparse_enabled:
+        if sparse_enabled and dense_weight < 1.0:
             sparse_memories = await self._sparse_retrieve(
                 query, top_k, filters, trace_id=trace_id, vec_db=vec_db
             )
@@ -2432,11 +2437,6 @@ class MemoryManager:
         )
 
         # 固定 dense/sparse/disclosure 三路，空通道不偏移权重；关闭稀疏时忽略隐藏权重
-        dense_weight = (
-            _read_ratio(self.config.get("recall_dense_weight"), 0.9)
-            if sparse_enabled
-            else 1.0
-        )
         memories = self._rrf_fuse(
             dense_memories,
             sparse_memories,

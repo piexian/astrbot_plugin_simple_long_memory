@@ -18,6 +18,8 @@ from real_stack import (
     real_message_event,
 )
 
+from config_compat import build_flat_config_view
+
 UMOInfo = plugin_main.UMOInfo
 
 GROUP_UMO = "qq:GroupMessage:g1"
@@ -52,7 +54,7 @@ def _group_event(umo=GROUP_UMO, sender="bob"):
 
 
 class SharingConfigTests(RealStackTestCase):
-    async def test_legacy_key_and_new_defaults_are_preserved(self):
+    async def test_sharing_schema_defaults_and_nested_global_memory(self):
         root = Path(__file__).resolve().parents[1]
         schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
         sharing = schema["sharing"]
@@ -65,14 +67,27 @@ class SharingConfigTests(RealStackTestCase):
         self.assertIs(items["global_memory"]["default"], True)
         self.assertIs(items["share_group_across_groups"]["default"], False)
 
-        await self.start_stack(with_decision=False, config={"global_memory": False})
+        await self.start_stack(
+            with_decision=False,
+            config=build_flat_config_view({"sharing": {"global_memory": False}}),
+        )
 
         group_event = _group_event()
-        await self.mgr.store_memory(group_event, "喜欢咖啡", "facts")
+        uri = await self.mgr.store_memory(
+            group_event, "喜欢咖啡", "facts", memory_scope="personal"
+        )
         docs = await self.active_docs()
         self.assertEqual(len(docs), 1)
 
+        same_group = await self.mgr.recall_memories(group_event, "咖啡", top_k=5)
+        self.assertEqual([m["metadata"]["uri"] for m in same_group], [uri])
         self.assertTrue(self.mgr._is_memory_visible(group_event, docs[0]))
+
+        other_group = await self.mgr.recall_memories(
+            _group_event(OTHER_GROUP_UMO), "咖啡", top_k=5
+        )
+        self.assertEqual(other_group, [])
+
         stranger = real_message_event(umo="qq:private:u9", sender_id="u9")
         self.assertFalse(self.mgr._is_memory_visible(stranger, docs[0]))
 

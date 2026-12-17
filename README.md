@@ -34,6 +34,8 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 > - 旧 `global_memory=false` → `sharing.global_memory=false`（否则默认开启按人跨会话共享）
 > - 旧 `memory_ttl_days=0` → `extraction.memory_ttl_days=0`（否则恢复为 30 天过期）
 > - 旧 `maintenance.auto_purge_enabled=false` → `maintenance.purge.auto_purge_enabled=false`（否则恢复为 `true`）
+>
+> 本版移除了启动时补齐历史库元数据（`chunk_index` 和 `deprecated_at`）的逻辑，从早期版本升级时，建议先升级到上一版并启动一次，再升级到本版。
 
 **基础项**
 
