@@ -743,3 +743,35 @@ class LinkedRecallTests(RealStackTestCase):
         await self.add_edges([(uri, root, "context", 0.5) for uri in reversed(visible)])
 
         self.assertEqual(self.uris(await self.recall()), [root, *visible[:2]])
+
+    async def test_tool_domain_filter_applies_to_linked_neighbors(self):
+        root = await self.add_doc("root", primary=True)
+        context_uris = [await self.add_doc(name) for name in ("c1", "c2")]
+        facts_uris = ["facts://low-a", "facts://low-b"]
+        await self.mgr.vec_db.insert_batch(
+            ["neighbor low-a", "neighbor low-b"],
+            [_meta(uri, domain="facts", umo=PRIVATE_UMO) for uri in facts_uris],
+            ["low-a", "low-b"],
+        )
+        await self.add_edges(
+            [
+                (root, context_uris[0], "related", 0.99),
+                (root, context_uris[1], "related", 0.98),
+                (root, facts_uris[0], "related", 0.8),
+                (root, facts_uris[1], "related", 0.7),
+            ]
+        )
+        recalled = await self.mgr.recall_memories(
+            self.event, "coffee", domain="facts", top_k=1, source="tool_recall"
+        )
+        self.assertEqual(self.uris(recalled), [root, *facts_uris])
+        admin = real_message_event(umo=PRIVATE_UMO, sender_id="bob", admin=True)
+        admin_recalled = await self.mgr.recall_memories(
+            admin,
+            "coffee",
+            domain="facts",
+            top_k=1,
+            all_users=True,
+            source="tool_search_admin",
+        )
+        self.assertEqual(self.uris(admin_recalled), [root, *facts_uris])

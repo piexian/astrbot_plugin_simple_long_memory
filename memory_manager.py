@@ -2293,6 +2293,9 @@ class MemoryManager:
             )
 
         if self._link_manager and not memory_scope and memories:
+            linked_domain = (
+                domain if source in ("tool_recall", "tool_search_admin") else None
+            )
             linked_memories = await self._run_recall_channel(
                 self._inject_linked_memories(
                     memories,
@@ -2300,6 +2303,7 @@ class MemoryManager:
                     all_users=all_users,
                     trace_id=trace_id,
                     limit=2,
+                    domain=linked_domain,
                 ),
                 deadline,
                 trace_id,
@@ -2326,8 +2330,9 @@ class MemoryManager:
         trace_id: str = "",
         *,
         limit: int = 3,
+        domain: str | None = None,
     ) -> list[dict[str, Any]]:
-        """从前五条主命中扩展一跳，最多补入三条可见记忆。"""
+        """从前五条主命中扩展一跳，最多补入三条可见记忆，可选按域过滤。"""
         primary_uris = [m.get("metadata", {}).get("uri") or "" for m in memories]
         seed_uris = [uri for uri in primary_uris[:5] if uri]
         if not self._link_manager or not seed_uris or limit <= 0:
@@ -2340,6 +2345,8 @@ class MemoryManager:
             async for memory in candidates:
                 uri = memory["metadata"]["uri"]
                 if uri in linked:
+                    continue
+                if domain and memory["metadata"].get("domain") != domain:
                     continue
                 if not all_users and not self._is_memory_visible(event, memory):
                     continue
