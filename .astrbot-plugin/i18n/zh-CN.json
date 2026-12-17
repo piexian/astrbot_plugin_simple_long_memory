@@ -25,10 +25,6 @@
       "description": "记忆判定提供商 ID",
       "hint": "填写 AstrBot 中 Decision 类型提供商的实例 ID，不是上游模型名。留空使用全局 Decision 提供商；全局未配置时使用聊天模型判定。"
     },
-    "summarization_provider_id": {
-      "description": "记忆总结模型",
-      "hint": "用于记忆合并、压缩等总结操作的 LLM 模型（留空则使用会话主 LLM）"
-    },
     "global_memory": {
       "description": "按人跨会话共享",
       "hint": "同一平台实例内，个人记忆跟随本人跨群聊和私聊召回，并允许注入跨会话接触摘要；关闭后仅本会话可见且不注入接触摘要。保留旧配置键，不控制群公共记忆或 global 记忆"
@@ -108,22 +104,6 @@
     "memory_ttl_days": {
       "description": "记忆生命周期（天）",
       "hint": "超过此天数的低频记忆将被压缩为印象"
-    },
-    "memory_consolidation_enabled": {
-      "description": "启用记忆巩固",
-      "hint": "定期将低频老旧记忆交由 LLM 压缩为摘要印象，原文标记为已废弃。需配置总结模型"
-    },
-    "consolidation_min_age_days": {
-      "description": "巩固最小年龄（天）",
-      "hint": "仅巩固创建超过此天数的记忆"
-    },
-    "consolidation_max_recall": {
-      "description": "巩固召回频次上限",
-      "hint": "仅巩固历史召回次数不超过此值的低频记忆（避免压缩高频使用中的记忆）"
-    },
-    "consolidation_batch_size": {
-      "description": "巩固批量大小",
-      "hint": "每次巩固任务处理的记忆条数上限"
     },
     "maintenance": {
       "description": "后台记忆整理",

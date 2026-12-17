@@ -21,7 +21,7 @@ import weakref
 from collections.abc import AsyncGenerator, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.agents import TextPart
@@ -33,6 +33,9 @@ from astrbot.core.utils.session_waiter import FILTERS
 
 from .config_compat import build_flat_config_view, migrate_maintenance_config
 from .extraction_utils import parse_realtime_memories
+from .extraction_utils import (
+    strip_json_fence as _strip_json_fence_text,
+)
 from .maintenance.decision_provider import UpstreamRefused, is_upstream_refusal
 from .maintenance.inbox import (
     INBOX_ASSISTANT_BRIEF_MAX_CHARS,
@@ -65,6 +68,16 @@ from .memory_protocol import (
     format_memory_for_user,
     validate_owner_ids,
 )
+from .prompts import (
+    ALLOWED_MEMORY_TYPES,
+    MEMORY_EXTRACTION_PROMPT,
+    RECALL_QUERY_PROMPT,
+    VALID_TOOL_DOMAINS,
+    VALID_TOOL_SCOPES,
+)
+from .prompts import (
+    sanitize_memory_content as _sanitize_memory_content,
+)
 from .recall_utils import bound_query, query_max_chars, recall_timeout
 from .review_views import (
     REVIEW_DETAIL_VIEW_NAME,
@@ -77,41 +90,6 @@ from .review_views import (
     review_item_summary,
     review_op_has_active_memory,
     review_op_stale_reason,
-)
-
-if TYPE_CHECKING:
-    from .memory_manager import MemoryManager
-
-# 提取解析共享逻辑已抽至 extraction_utils（maintenance.agents.curator 共用），
-# 以下同名别名仅为兼容外部引用而保留（re-export），本文件内不再直接使用
-from .extraction_utils import (
-    normalize_extracted_scope as _normalize_extracted_scope,  # noqa: F401
-)
-from .extraction_utils import (
-    normalize_subject_id as _normalize_subject_id,  # noqa: F401
-)
-from .extraction_utils import (
-    normalize_subject_ids as _normalize_subject_ids,  # noqa: F401
-)
-from .extraction_utils import (
-    parse_extracted_memories as _shared_parse_extracted_memories,
-)
-from .extraction_utils import (
-    sanitize_string_list as _sanitize_string_list,  # noqa: F401
-)
-from .extraction_utils import (
-    strip_json_fence as _strip_json_fence_text,
-)
-from .prompts import (
-    ALLOWED_MEMORY_TYPES,
-    MEMORY_CONSOLIDATION_PROMPT,
-    MEMORY_EXTRACTION_PROMPT,
-    RECALL_QUERY_PROMPT,
-    VALID_TOOL_DOMAINS,
-    VALID_TOOL_SCOPES,
-)
-from .prompts import (
-    sanitize_memory_content as _sanitize_memory_content,
 )
 
 DEFAULT_RECALL_QUERY_OPTIMIZATION_TIMEOUT = 10
@@ -996,7 +974,6 @@ class MemoryPlugin(Star):
     """长期记忆插件"""
 
     TTL_EXPIRE_INTERVAL = 3600  # TTL 过期扫描间隔（秒）
-    CONSOLIDATION_INTERVAL = 7200  # 记忆巩固扫描间隔（秒）
     CONTACT_WRITE_INTERVAL = 60
     CONTACT_WRITE_CACHE_MAX = 10000
     MAX_SNAPSHOT_CHARS = DEFAULT_MAX_SNAPSHOT_CHARS
@@ -1014,7 +991,6 @@ class MemoryPlugin(Star):
         self.memory_mgr: MemoryManager | None = None
         self._contact_write_times: dict[tuple[str, ...], float] = {}
         self._last_ttl_expire = 0.0
-        self._last_consolidation = 0.0
         self._background_tasks: set[asyncio.Task] = set()
         self._confirmation_waiters: set[SessionWaiter] = set()
         # 原始 AstrBotConfig，用于把迁移结果写回插件配置
@@ -1244,21 +1220,10 @@ class MemoryPlugin(Star):
         return "/"
 
     async def _get_llm_provider_id(
-        self, event: AstrMessageEvent | _MaintenanceEvent, provider_type: str
+        self, event: AstrMessageEvent | _MaintenanceEvent
     ) -> str | None:
-        """获取 LLM Provider ID
-
-        优先使用配置中指定的 Provider，否则使用会话主 LLM
-
-        Args:
-            event: 消息事件
-            provider_type: 'extraction' 或 'summarization'
-
-        Returns:
-            Provider ID 或 None
-        """
-        config_key = f"{provider_type}_provider_id"
-        provider_id = self.config.get(config_key, "")
+        """获取 LLM Provider ID，优先使用配置的提取模型，否则使用会话主 LLM。"""
+        provider_id = self.config.get("extraction_provider_id", "")
 
         if provider_id:
             return provider_id
@@ -1344,94 +1309,11 @@ class MemoryPlugin(Star):
         except Exception as e:
             logger.debug(f"[简单长期记忆] TTL 过期任务失败: {e}")
 
-    async def _maybe_consolidate_memories(self, event: AstrMessageEvent) -> None:
-        """节流触发记忆巩固（P1.2）：低频老记忆 → LLM 总结 → 摘要记忆 + 原文标记。"""
-        now = time.time()
-        if now - self._last_consolidation < self.CONSOLIDATION_INTERVAL:
-            return
-        self._last_consolidation = now
-        mgr = self.memory_mgr
-        if not mgr or not mgr.is_kb_connected:
-            return
-        if not self.config.get("memory_consolidation_enabled", True):
-            return
-        # 开启新版后台整理时禁用旧巩固路径。
-        if self.config.get("maintenance_enabled", False):
-            return
-        min_age_days = _read_positive_int(
-            self.config.get("consolidation_min_age_days", 14), 14
-        )
-        max_recall = _read_positive_int(
-            self.config.get("consolidation_max_recall", 1), 1
-        )
-        limit = _read_positive_int(self.config.get("consolidation_batch_size", 30), 30)
-        try:
-            candidates = await mgr.fetch_consolidation_candidates(
-                event, min_age_days, max_recall, limit
-            )
-        except Exception as e:
-            logger.debug(f"[简单长期记忆] 读取巩固候选失败: {e}")
-            return
-        if not candidates:
-            return
-        provider_id = await self._get_llm_provider_id(event, "summarization")
-        if not provider_id:
-            provider_id = await self._get_llm_provider_id(event, "extraction")
-        if not provider_id:
-            return
-        joined = "\n".join(
-            f"- {c.get('text', '').strip()}" for c in candidates if c.get("text")
-        )
-        if not joined.strip():
-            return
-        try:
-            prompt = MEMORY_CONSOLIDATION_PROMPT.substitute(memories=joined)
-            llm_response = await self.context.llm_generate(
-                chat_provider_id=provider_id, prompt=prompt
-            )
-            summary = (getattr(llm_response, "completion_text", "") or "").strip()
-        except Exception as e:
-            logger.debug(f"[简单长期记忆] 巩固 LLM 调用失败: {e}")
-            return
-        if not summary:
-            return
-        source_uris = [
-            c.get("metadata", {}).get("uri")
-            for c in candidates
-            if c.get("metadata", {}).get("uri")
-        ]
-        # 先写摘要再标记源（避免 store 失败后源已 deprecated 但无替代）
-        try:
-            await mgr.store_memory(
-                event=event,
-                content=summary,
-                domain="context",
-                memory_type=MemoryType.NORMAL,
-                disclosure="由历史低频记忆巩固而来",
-                importance=4,
-                memory_scope=MemoryScope.PERSONAL,
-            )
-        except Exception as e:
-            logger.warning(f"[简单长期记忆] 巩固摘要写入失败，保留原文: {e}")
-            return
-        marked = await mgr.mark_consolidated(source_uris)
-        if marked <= 0:
-            logger.debug("[简单长期记忆] 巩固：原文标记 0 条（摘要已写入）")
-        logger.info(
-            f"[简单长期记忆] 巩固 {len(candidates)} 条 → 1 条摘要，标记原文 {marked} 条"
-        )
-
     # ==================== JSON 解析辅助 ====================
 
     def _strip_json_fence(self, text: str) -> str:
         """移除 markdown JSON 围栏"""
         return _strip_json_fence_text(text)
-
-    def _parse_extracted_memories(
-        self, text: str, session_type: str = "private"
-    ) -> list[dict[str, Any]]:
-        """解析 LLM 返回的记忆 JSON，带校验和上限"""
-        return _shared_parse_extracted_memories(text, session_type)
 
     def _build_conversation_from_snapshots(
         self, snapshots: list[dict[str, Any]]
@@ -1481,7 +1363,7 @@ class MemoryPlugin(Star):
         self, event: AstrMessageEvent, raw_query: str
     ) -> str:
         """调用 LLM 从对话上下文中提炼检索关键词"""
-        provider_id = await self._get_llm_provider_id(event, "extraction")
+        provider_id = await self._get_llm_provider_id(event)
         if not provider_id:
             return raw_query
 
@@ -1563,11 +1445,7 @@ class MemoryPlugin(Star):
                 return
         else:
             await self._maybe_observe_contact(event)
-            # P1 生命周期维护（节流；expire 轻量同步，consolidate 含 LLM 调用后台化以免阻塞用户首轮）
             await self._maybe_expire_stale_memories()
-            task = asyncio.create_task(self._maybe_consolidate_memories(event))
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
 
         try:
             # 构建召回查询
@@ -1946,7 +1824,7 @@ class MemoryPlugin(Star):
         try:
             provider = None
             if plan is None or plan["gate"]:
-                provider = await self._get_llm_provider_id(event, "extraction")
+                provider = await self._get_llm_provider_id(event)
                 if not provider:
                     raise RuntimeError("no extraction provider")
             if plan is None:
@@ -2092,7 +1970,7 @@ class MemoryPlugin(Star):
         self, event: AstrMessageEvent, content: str
     ) -> str | None:
         """memory_store 与 memory_update 工具的准入闸门；返回错误文案或 None（放行）。"""
-        provider_id = await self._get_llm_provider_id(event, "extraction")
+        provider_id = await self._get_llm_provider_id(event)
         outcome: GateOutcome | None = None
         try:
             gate = self._plugin_gate()

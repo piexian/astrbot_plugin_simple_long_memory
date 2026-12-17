@@ -36,7 +36,6 @@ PLUGIN_CONFIG = {
     "extraction_interval": 1,
     "extraction_min_content_length": 1,
     "extraction_provider_id": CHAT_PROVIDER_ID,
-    "memory_consolidation_enabled": False,
 }
 COFFEE_MEMORY = (
     "doc-coffee",

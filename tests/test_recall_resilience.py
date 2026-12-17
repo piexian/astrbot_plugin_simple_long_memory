@@ -158,7 +158,6 @@ class NonEmptyPoolTests(RealStackTestCase):
             config={
                 "optimize_recall_query": True,
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "memory_consolidation_enabled": False,
                 "recall_sparse_fusion": False,
                 "max_memories_per_inject": 3,
             },
@@ -527,7 +526,7 @@ class ScopeFanOutTests(RealStackTestCase):
             entry for entry in self.server.request_log if entry["kind"] == "embeddings"
         ]
 
-    async def test_six_scope_channels_share_one_embedding_and_keep_isolation(self):
+    async def test_scope_channels_share_one_embedding_and_keep_isolation(self):
         before = len(self._embedding_requests())
 
         memories = await self.mgr.recall_memories(_group_event(), "咖啡", top_k=10)
@@ -539,7 +538,6 @@ class ScopeFanOutTests(RealStackTestCase):
             sorted(memory["metadata"]["uri"] for memory in memories),
             [
                 "facts://conversation",
-                "facts://cross-fact",
                 "facts://cross-facts",
                 "facts://global",
                 "facts://group-own",

@@ -121,7 +121,6 @@ class ReviewViewContractTests(unittest.TestCase):
                 "auto_memorize",
                 "extraction_interval",
                 "extraction_provider_id",
-                "summarization_provider_id",
                 "global_memory",
                 "share_contacts_across_bots",
                 "share_group_across_groups",

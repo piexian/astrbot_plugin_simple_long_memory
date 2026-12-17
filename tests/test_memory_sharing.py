@@ -233,15 +233,12 @@ class SharingPolicyTests(RealStackTestCase):
 
         recall_filters = mgr._build_recall_filters(event, True)
         cross = [f for f in recall_filters if f.get("platform_id") == "qq"]
-        self.assertEqual({f["domain"] for f in cross}, {"fact", "facts"})
+        self.assertEqual({f["domain"] for f in cross}, {"facts"})
         self.assertTrue(all("owner_session_id" not in f for f in cross))
 
-        # 显式 domain 参数保持精确语义：fact 只查 fact，facts 只查 facts
+        # 显式 domain 参数保持精确语义：单数 fact 不跨群，facts 只查 facts
         fact_filters = mgr._build_recall_filters(event, True, domain="fact")
-        self.assertEqual(
-            {f["domain"] for f in fact_filters if f.get("platform_id") == "qq"},
-            {"fact"},
-        )
+        self.assertEqual([f for f in fact_filters if f.get("platform_id") == "qq"], [])
         facts_filters = mgr._build_recall_filters(event, True, domain="facts")
         self.assertEqual(
             {f["domain"] for f in facts_filters if f.get("platform_id") == "qq"},
@@ -541,21 +538,20 @@ class SharingReadTests(RealStackTestCase):
         event = _group_event(OTHER_GROUP_UMO)
         filters_list = self.mgr._build_recall_filters(event, True)
         hits = await run_filters(filters_list)
-        # 本群记忆不受限，跨群 fact/facts 新旧别名均可召回
+        # 本群记忆不受限，跨群仅 facts 域可召回，单数 fact 旧别名不跨群
         self.assertEqual(
             set(hits),
             {
                 "facts://own-pref",
                 "facts://own-fact",
                 "facts://other-fact",
-                "facts://other-fact-legacy",
             },
         )
         self.assertEqual(
             await run_filters(
                 self.mgr._build_recall_filters(event, True, domain="fact")
             ),
-            {"facts://other-fact-legacy": 1},
+            {},
         )
         self.assertEqual(
             set(

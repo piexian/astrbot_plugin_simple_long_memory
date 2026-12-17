@@ -25,10 +25,6 @@
       "description": "Memory Decision Provider ID",
       "hint": "Enter the AstrBot Decision provider instance ID, not the upstream model name. Leave blank to use the global Decision provider, or the chat model if no Decision provider is configured."
     },
-    "summarization_provider_id": {
-      "description": "Memory Summarization Model",
-      "hint": "LLM used for future memory merging and compression. Leave empty to use the current chat model."
-    },
     "global_memory": {
       "description": "Per-Person Cross-Session Sharing",
       "hint": "Within the same platform instance, personal memories follow their owners across groups and DMs and allow injecting cross-session contact summaries. Disable to restrict them to their original session without contact summaries. Does not control group or global memories."
@@ -108,22 +104,6 @@
     "memory_ttl_days": {
       "description": "Memory TTL (days)",
       "hint": "Low-frequency memories older than this many days may be compressed into impressions."
-    },
-    "memory_consolidation_enabled": {
-      "description": "Enable Memory Consolidation",
-      "hint": "Periodically compress low-frequency old memories into summary impressions via LLM; originals are marked deprecated. Requires a summarization model."
-    },
-    "consolidation_min_age_days": {
-      "description": "Consolidation Min Age (days)",
-      "hint": "Only consolidate memories older than this many days"
-    },
-    "consolidation_max_recall": {
-      "description": "Consolidation Max Recall Count",
-      "hint": "Only consolidate low-frequency memories with recall count at or below this (avoids compressing frequently-used memories)"
-    },
-    "consolidation_batch_size": {
-      "description": "Consolidation Batch Size",
-      "hint": "Maximum number of memories processed per consolidation run"
     },
     "maintenance": {
       "description": "Background Memory Maintenance",

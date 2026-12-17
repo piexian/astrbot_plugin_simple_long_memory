@@ -57,7 +57,6 @@ class ReviewerAgent:
     async def review(
         self,
         proposed_changes: list[dict[str, Any]],
-        original_data: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """逐条复核操作建议，返回 verdicts。
 
@@ -66,7 +65,6 @@ class ReviewerAgent:
 
         Args:
             proposed_changes: 待审核的操作列表
-            original_data: 兼容旧调用的占位参数，已不使用（源数据按操作逐条拉取）
 
         Returns:
             [
@@ -217,9 +215,6 @@ class ReviewerAgent:
         prompt = build_prompt(
             default_template=DEFAULT_REVIEWER_PROMPT,
             variables=variables,
-            prompt_override=self._config.get(
-                "maintenance_reviewer_prompt_override", ""
-            ),
             prompt_extra=self._config.get("maintenance_reviewer_prompt_extra", ""),
         )
         raw = await self._llm._chat(

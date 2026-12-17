@@ -258,21 +258,12 @@ $candidates
 def build_prompt(
     default_template: str,
     variables: dict[str, Any],
-    prompt_override: str = "",
     prompt_extra: str = "",
 ) -> str:
-    """组装最终 prompt。
+    """组装最终 prompt，使用 string.Template 的 safe_substitute。"""
+    template_str = default_template
+    if prompt_extra:
+        template_str += "\n\n## 额外指引\n" + prompt_extra
 
-    优先级：prompt_override > default_template + prompt_extra。
-    使用 string.Template 的 safe_substitute，未提供的变量保留原样不报错。
-    """
-    if prompt_override:
-        template_str = prompt_override
-    else:
-        template_str = default_template
-        if prompt_extra:
-            template_str += "\n\n## 额外指引\n" + prompt_extra
-
-    # 将所有值转为字符串
     str_vars = {k: str(v) for k, v in variables.items()}
     return Template(template_str).safe_substitute(str_vars)

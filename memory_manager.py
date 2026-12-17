@@ -513,8 +513,6 @@ class MemoryManager:
             )
         self._kb_helper = self._kb_health.helper
         logger.info(f"[简单长期记忆] 已连接知识库: {self._kb_name}")
-        await self._migrate_patch_chunk_index()
-        await self._migrate_patch_deprecated_at()
 
         # 通过闭包动态读取当前 vec_db，核心替换 helper 或关闭连接后自动恢复
         async def _current_vec_db():
@@ -538,71 +536,6 @@ class MemoryManager:
         if removed:
             logger.info(f"[简单长期记忆] 已清理 {removed} 条孤儿关联")
         return removed
-
-    async def _migrate_patch_chunk_index(self) -> None:
-        """迁移补丁：为缺少 chunk_index 字段的旧记忆条目写入默认值 0。
-
-        旧版插件直接写入 vec_db 时未设置 chunk_index，导致 AstrBot 知识库检索
-        界面调用稀疏检索时抛出 KeyError: 'chunk_index'。
-        通过 SQLite json_set 原地修改 metadata，无需重新嵌入向量。
-        覆盖范围：有 is_memory_record 标记的新版记录 + 有 uri 但无标记的更早记录。
-        """
-        try:
-            doc_storage = self.vec_db.document_storage
-            async with doc_storage.get_session() as session, session.begin():
-                from sqlalchemy import text as sa_text
-
-                result = await session.execute(
-                    sa_text(
-                        "UPDATE documents "
-                        "SET metadata = json_set(metadata, '$.chunk_index', 0) "
-                        "WHERE json_extract(metadata, '$.chunk_index') IS NULL "
-                        "  AND (json_extract(metadata, '$.is_memory_record') = 1 "
-                        "       OR json_extract(metadata, '$.uri') IS NOT NULL)"
-                    )
-                )
-                patched = result.rowcount
-                if patched:
-                    logger.info(
-                        f"[简单长期记忆] 迁移补丁：已为 {patched} 条旧记忆补写 chunk_index=0"
-                    )
-        except Exception as e:
-            logger.warning(f"[简单长期记忆] 迁移补丁执行失败（不影响功能）: {e}")
-
-    async def _migrate_patch_deprecated_at(self) -> None:
-        """迁移补丁：为已废弃但缺少 deprecated_at 的记忆回填时间戳。
-
-        旧版废弃操作只写 deprecated=1，没有记录废弃时间。
-        回填迁移执行时间（而非 created_at），确保宽限期从迁移时刻开始计算，
-        不会导致历史废弃记忆被立即清理。
-        """
-        try:
-            doc_storage = self.vec_db.document_storage
-            async with doc_storage.get_session() as session, session.begin():
-                from sqlalchemy import text as sa_text
-
-                # 用 Python UTC ISO 格式，与 purge cutoff 的 isoformat() 保持一致
-                now_iso = datetime.now(timezone.utc).isoformat()
-                result = await session.execute(
-                    sa_text(
-                        "UPDATE documents "
-                        "SET metadata = json_set(metadata, '$.deprecated_at', "
-                        "    :now_iso) "
-                        "WHERE json_extract(metadata, '$.deprecated') = 1 "
-                        "  AND json_extract(metadata, '$.deprecated_at') IS NULL "
-                        "  AND json_extract(metadata, '$.is_memory_record') = 1"
-                    ),
-                    {"now_iso": now_iso},
-                )
-                patched = result.rowcount
-                if patched:
-                    logger.info(
-                        f"[简单长期记忆] 迁移补丁：已为 {patched} 条废弃记忆回填 deprecated_at"
-                    )
-        except Exception as e:
-            logger.warning(
-                f"[简单长期记忆] deprecated_at 迁移补丁失败（不影响功能）: {e}"
-            )
 
     @property
     def vec_db(self):
@@ -697,86 +630,6 @@ class MemoryManager:
             "cutoff": cutoff_iso,
             "now_iso": datetime.now(timezone.utc).isoformat(),
         }
-        return await self._exec_metadata_update(set_clause, where_clause, params)
-
-    async def fetch_consolidation_candidates(
-        self,
-        event: AstrMessageEvent,
-        min_age_days: int,
-        max_recall: int = 1,
-        limit: int = 30,
-    ) -> list[dict[str, Any]]:
-        """取出当前用户低频老旧、未废弃未压缩的个人记忆，作为巩固候选（P1.2）。
-
-        owner 与 memory_scope 由 event 推导并锁定为当前用户 personal，防止跨用户/跨作用域泄露。
-        """
-        if not self._kb_helper or limit <= 0:
-            return []
-        await self.ensure_kb_ready()
-        owner_user_id = self._current_owner_user_id(event)
-        memory_scope = MemoryScope.PERSONAL
-        kb_id = self._kb_helper.kb.kb_id
-        cutoff_iso = (
-            datetime.now(timezone.utc) - timedelta(days=min_age_days)
-        ).isoformat()
-        try:
-            doc_storage = self.vec_db.document_storage
-            async with doc_storage.get_session() as session:
-                from sqlalchemy import text as sa_text
-
-                rows = (
-                    await session.execute(
-                        sa_text(
-                            "SELECT text, metadata FROM documents "
-                            "WHERE json_extract(metadata,'$.is_memory_record') = 1 "
-                            "AND json_extract(metadata,'$.deprecated') IS NOT 1 "
-                            "AND json_extract(metadata,'$.compressed') IS NOT 1 "
-                            "AND json_extract(metadata,'$.kb_id') = :kb_id "
-                            "AND json_extract(metadata,'$.created_at') < :cutoff "
-                            "AND CAST(COALESCE(json_extract(metadata,'$.recall_count'),0) AS INTEGER) <= :max_recall "
-                            "AND json_extract(metadata,'$.owner_user_id') = :owner_user_id "
-                            "AND json_extract(metadata,'$.memory_scope') = :memory_scope "
-                            "ORDER BY json_extract(metadata,'$.created_at') ASC "
-                            "LIMIT :limit"
-                        ),
-                        {
-                            "kb_id": kb_id,
-                            "cutoff": cutoff_iso,
-                            "max_recall": max_recall,
-                            "owner_user_id": owner_user_id,
-                            "memory_scope": memory_scope,
-                            "limit": limit,
-                        },
-                    )
-                ).all()
-        except Exception as e:
-            logger.warning(f"[简单长期记忆] 读取巩固候选失败: {e}")
-            return []
-        candidates: list[dict[str, Any]] = []
-        for row in rows:
-            text_val = getattr(row, "text", "") or ""
-            meta = _safe_parse_metadata(getattr(row, "metadata", {}) or {})
-            candidates.append({"text": text_val, "metadata": meta})
-        return candidates
-
-    async def mark_consolidated(self, uris: list[str]) -> int:
-        """把已巩固的原记忆标记为 deprecated+compressed（P1.2）。"""
-        uris = [u for u in uris if u]
-        if not uris:
-            return 0
-        await self.ensure_kb_ready()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        set_clause = (
-            "json_set(metadata, '$.deprecated', 1, '$.compressed', 1, "
-            "'$.deprecated_at', :now_iso)"
-        )
-        placeholders = ",".join(f":u{i}" for i in range(len(uris)))
-        where_clause = (
-            f"json_extract(metadata,'$.uri') IN ({placeholders}) "
-            "AND json_extract(metadata,'$.is_memory_record') = 1"
-        )
-        params: dict[str, Any] = {f"u{i}": u for i, u in enumerate(uris)}
-        params["now_iso"] = now_iso
         return await self._exec_metadata_update(set_clause, where_clause, params)
 
     def _rerank_by_signal(
@@ -2443,10 +2296,10 @@ class MemoryManager:
                 parsed.platform_id, parsed.session_id
             ):
                 return True
-            # 跨群共享只放行客观事实类群记忆；群内偏好/事件/上下文不跨群
+            # 跨群共享只放行 facts 域群记忆，单数 fact 旧别名与群内偏好/事件/上下文不跨群
             if not self.config.get("share_group_across_groups", False):
                 return False
-            return str(meta.get("domain") or "").strip().lower() in ("fact", "facts")
+            return str(meta.get("domain") or "").strip().lower() == "facts"
         if scope == MemoryScope.CONVERSATION:
             return meta.get("umo") == event.unified_msg_origin
         return False
@@ -2485,21 +2338,15 @@ class MemoryManager:
                 and parsed.is_group
                 and self.config.get("share_group_across_groups", False)
             ):
-                # 跨群共享预过滤与 _is_memory_visible 同边界：仅客观事实类群记忆，
-                # 覆盖 fact/facts 新旧别名；显式 domain 参数保持精确匹配语义
-                requested_domain = str(domain).lower().strip() if domain else ""
-                if not requested_domain:
-                    cross_domains = ("fact", "facts")
-                elif requested_domain in ("fact", "facts"):
-                    cross_domains = (requested_domain,)
-                else:
-                    cross_domains = ()
-                for cross_domain in cross_domains:
+                # 跨群共享预过滤与 _is_memory_visible 同边界：仅 facts 域群记忆，
+                # 显式 domain 参数保持精确匹配语义
+                requested_domain = str(domain).lower().strip() if domain else "facts"
+                if requested_domain == "facts":
                     filters_list.append(
                         {
                             "memory_scope": MemoryScope.GROUP,
                             "platform_id": parsed.platform_id,
-                            "domain": cross_domain,
+                            "domain": "facts",
                             "is_memory_record": True,
                             "deprecated": False,
                         }
