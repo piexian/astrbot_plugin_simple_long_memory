@@ -65,6 +65,7 @@ SIMILARITY_THRESHOLD = 0.85  # 相似度阈值，用于记忆合并
 SCOPED_DEDUP_SIMILARITY_THRESHOLD = (
     0.9  # 自动提取落库前同归属查重阈值（与合并预筛一致）
 )
+PENDING_FLUSH_MAX_ROUNDS = 10  # drain 模式最多追加处理的缓冲轮次
 
 
 MIGRATION_SOURCE_KEY = "migration_source"
@@ -261,8 +262,16 @@ class MemoryManager:
         self._kb_helper: KBHelper | None = None
         self._kb_name: str = ""
         self._kb_health: KBReadiness | None = None
-        self._rebuilding = False  # 重建/迁移锁
+        self._rebuild_lock = asyncio.Lock()
+        self._rebuild_finished = asyncio.Event()
+        self._rebuild_finished.set()
+        self._rebuilding = False  # 仅路由重建期间的写入缓冲
+        self._active_direct_writes = 0
+        self._direct_writes_idle = asyncio.Event()
+        self._direct_writes_idle.set()
         self._pending_writes: list[dict[str, Any]] = []  # 重建期间暂存的写入
+        self._pending_writes_lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
         # KV 持久化回调（由 Star 插件注入）
         self._kv_put = kv_put
         self._kv_get = kv_get
@@ -288,7 +297,7 @@ class MemoryManager:
     @property
     def is_rebuilding(self) -> bool:
         """当前是否正在执行重建/迁移。"""
-        return self._rebuilding
+        return self._rebuild_lock.locked() or self._rebuilding
 
     @property
     def link_manager(self) -> MemoryLinkManager | None:
@@ -771,10 +780,7 @@ class MemoryManager:
     def _rerank_by_signal(
         self, memories: list[dict[str, Any]], query: str = ""
     ) -> list[dict[str, Any]]:
-        """根据 importance/recall_count/recency/disclosure 对召回结果二次加权排序。
-
-        纯本地计算，不依赖 AstrBot。权重可经配置调整。
-        """
+        """融合相关性（rerank_score > rrf_score > 同源 similarity）与重要性/频次/新近度/disclosure 排序。"""
         if len(memories) <= 1:
             return memories
         now = time.time()
@@ -783,6 +789,7 @@ class MemoryManager:
         w_frequency = self.config.get("recall_weight_frequency", 0.3)
         w_recency = self.config.get("recall_weight_recency", 0.3)
         disclosure_bonus = self.config.get("recall_disclosure_bonus", 0.25)
+        relevance = self._normalized_relevance(memories)
 
         # 预计算 query tokens 用于 disclosure 匹配
         query_tokens: set[str] = set()
@@ -792,7 +799,8 @@ class MemoryManager:
                 tokens = [t for t in query.lower().split() if len(t) >= 2]
             query_tokens = set(tokens)
 
-        def _score(mem: dict[str, Any]) -> float:
+        def _score(item: tuple[int, dict[str, Any]]) -> float:
+            index, mem = item
             meta = mem.get("metadata", {})
             try:
                 _imp = meta.get("importance")
@@ -817,7 +825,8 @@ class MemoryManager:
                 except (ValueError, TypeError):
                     recency = 0.5
             score = (
-                w_importance * importance
+                relevance[index]
+                + w_importance * importance
                 + w_frequency * frequency
                 + w_recency * recency
             )
@@ -832,7 +841,32 @@ class MemoryManager:
                         score += disclosure_bonus
             return score
 
-        return sorted(memories, key=_score, reverse=True)
+        return [mem for _, mem in sorted(enumerate(memories), key=_score, reverse=True)]
+
+    @staticmethod
+    def _normalized_relevance(memories: list[dict[str, Any]]) -> list[float]:
+        """归一化候选池相关性：仅对有 rerank_score 的项 min-max，缺分项为 0.0；全部无分时回退 RRF/similarity。"""
+
+        def _min_max(values: list[float]) -> list[float]:
+            low, high = min(values), max(values)
+            if high <= low:
+                return [1.0] * len(values)
+            return [(value - low) / (high - low) for value in values]
+
+        reranked = [
+            i for i, mem in enumerate(memories) if mem.get("rerank_score") is not None
+        ]
+        if not reranked:
+            return (
+                _min_max([float(mem.get("rrf_score") or 0.0) for mem in memories])
+                if any(mem.get("rrf_score") is not None for mem in memories)
+                else _min_max([float(mem.get("similarity") or 0.0) for mem in memories])
+            )
+        scores = _min_max([float(memories[i]["rerank_score"]) for i in reranked])
+        relevance = [0.0] * len(memories)
+        for i, score in zip(reranked, scores, strict=True):
+            relevance[i] = score
+        return relevance
 
     # ==================== KB 文档注册 ====================
 
@@ -1116,7 +1150,12 @@ class MemoryManager:
                 len(tokens), 1
             )
         docs = [doc for doc in docs if self._is_memory_visible(event, doc)]
-        return self._rerank_by_signal(docs, query=query)[:top_k]
+        ranked = sorted(
+            (doc for doc in docs if doc["similarity"] > 0),
+            key=lambda doc: doc["similarity"],
+            reverse=True,
+        )
+        return self._rrf_fuse(ranked, limit=top_k)
 
     def _scope_filter(
         self,
@@ -1320,7 +1359,8 @@ class MemoryManager:
         if uri is None:
             uri = str(MemoryURI.generate(domain))
 
-        if not self._rebuilding:
+        skipped_ready = self._rebuilding
+        if not skipped_ready:
             await self.ensure_kb_ready()
 
         extraction_id = (extra_metadata or {}).get("extraction_id")
@@ -1359,137 +1399,154 @@ class MemoryManager:
             _debug_content_summary(content),
         )
 
-        # 重建/迁移期间：暂存到本地缓冲区并持久化到 KV，完成后批量处理
-        if self._rebuilding:
-            umo = event.unified_msg_origin
-            parsed, owner_user_id, owner_session_id = self._event_scope_ids(
-                event, owner_sender_ids[0]
-            )
-            item = {
-                "content": content,
-                "domain": domain,
-                "uri": uri,
-                "memory_type": memory_type,
-                "disclosure": disclosure,
-                "importance": importance,
-                "user_id": owner_user_id,
-                "owner_user_ids": owner_user_ids,
-                "platform_id": parsed.platform_id,
-                "sender_id": owner_sender_ids[0],
-                "umo": umo,
-                "session_type": parsed.session_type,
-                "session_id": parsed.session_id,
-                "memory_scope": memory_scope,
-                "owner_user_id": owner_user_id,
-                "owner_session_id": owner_session_id,
-                "visibility": visibility,
-                "speaker_id": event.get_sender_id(),
-                "subject": subject,
-                "entities": entities,
-                "topics": topics,
-            }
-            if extra_metadata:
-                item.update(extra_metadata)
-            self._pending_writes.append(item)
-            # 持久化缓冲区到 KV，防进程重启丢失
-            if self._kv_put:
-                await self._kv_put("rebuild_pending_writes", self._pending_writes)
-            logger.debug(f"[简单长期记忆] 重建进行中，已缓冲记忆: {uri}")
-            return uri
+        # 队列锁内决定入缓冲还是直写；阶段 6 切回直写后需等阶段 7 校验结束
+        while True:
+            async with self._pending_writes_lock:
+                if self._rebuilding:
+                    umo = event.unified_msg_origin
+                    parsed, owner_user_id, owner_session_id = self._event_scope_ids(
+                        event, owner_sender_ids[0]
+                    )
+                    item = {
+                        "content": content,
+                        "domain": domain,
+                        "uri": uri,
+                        "memory_type": memory_type,
+                        "disclosure": disclosure,
+                        "importance": importance,
+                        "user_id": owner_user_id,
+                        "owner_user_ids": owner_user_ids,
+                        "platform_id": parsed.platform_id,
+                        "sender_id": owner_sender_ids[0],
+                        "umo": umo,
+                        "session_type": parsed.session_type,
+                        "session_id": parsed.session_id,
+                        "memory_scope": memory_scope,
+                        "owner_user_id": owner_user_id,
+                        "owner_session_id": owner_session_id,
+                        "visibility": visibility,
+                        "speaker_id": event.get_sender_id(),
+                        "subject": subject,
+                        "entities": entities,
+                        "topics": topics,
+                    }
+                    if extra_metadata:
+                        item.update(extra_metadata)
+                    self._pending_writes.append(item)
+                    # 持久化缓冲区到 KV，防进程重启丢失
+                    await self._persist_pending_writes_locked(require_persist=True)
+                    logger.debug(f"[简单长期记忆] 重建进行中，已缓冲记忆: {uri}")
+                    return uri
+                if not self._rebuild_lock.locked():
+                    self._active_direct_writes += 1
+                    self._direct_writes_idle.clear()
+                    break
+            await self._rebuild_finished.wait()
+            skipped_ready = True
 
-        # URI 去重：同名 URI 已存在时，内容相同则跳过，内容不同则换新 URI
-        existing = await self.vec_db.document_storage.get_documents(
-            metadata_filters={"uri": uri}, limit=1
-        )
-        if existing:
-            old_text = existing[0].get("text", "")
-            if old_text.strip() == content.strip():
-                logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
-                return uri
-            uri = str(MemoryURI.generate(domain))
-            logger.debug(f"[简单长期记忆] URI 冲突且内容不同，已重新生成: {uri}")
-
-        metadata = self._build_memory_metadata(
-            event,
-            domain=domain,
-            uri=uri,
-            version=1,
-            deprecated=False,
-            memory_type=memory_type,
-            disclosure=disclosure,
-            importance=importance,
-            memory_scope=memory_scope,
-            visibility=visibility,
-            subject=subject,
-            entities=entities,
-            topics=topics,
-            memory_content=content,
-            owner_sender_ids=owner_sender_ids,
-        )
-        # 调用方附加的 provenance 字段（如 created_by）；系统字段以显式赋值为准
-        if extra_metadata:
-            metadata.update(extra_metadata)
-
-        # 生成 KB 文档 ID 并关联到向量条目
-        doc_id = str(uuid.uuid4())
-        metadata["kb_doc_id"] = doc_id
-        metadata["kb_id"] = self._kb_helper.kb.kb_id
-        metadata["chunk_index"] = 0
-        metadata["is_memory_record"] = True
-
-        # 格式化内容
-        formatted_content = format_memory_content(content, metadata)
-
-        # 存储到向量数据库
-        await self.vec_db.insert(
-            content=formatted_content,
-            metadata=metadata,
-            id=doc_id,
-        )
-
-        logger.debug(
-            "[简单长期记忆] 存储向量完成: uri=%s, doc_id=%s, kb_id=%s, "
-            "formatted_content_len=%s",
-            uri,
-            doc_id,
-            metadata["kb_id"],
-            len(formatted_content),
-        )
-
-        # 注册为 KB 文档（界面可见）
-        kb_registered = False
         try:
-            await self._register_kb_document(doc_id, uri, len(formatted_content))
-            await self._sync_kb_stats()
-            kb_registered = True
+            # 入口跳过就绪检查或等待过重建时，重新确认当前活跃 KB
+            if skipped_ready:
+                await self.ensure_kb_ready()
+
+            # URI 去重：同名 URI 已存在时，内容相同则跳过，内容不同则换新 URI
+            existing = await self.vec_db.document_storage.get_documents(
+                metadata_filters={"uri": uri}, limit=1
+            )
+            if existing:
+                old_text = existing[0].get("text", "")
+                if old_text.strip() == content.strip():
+                    logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
+                    return uri
+                uri = str(MemoryURI.generate(domain))
+                logger.debug(f"[简单长期记忆] URI 冲突且内容不同，已重新生成: {uri}")
+
+            metadata = self._build_memory_metadata(
+                event,
+                domain=domain,
+                uri=uri,
+                version=1,
+                deprecated=False,
+                memory_type=memory_type,
+                disclosure=disclosure,
+                importance=importance,
+                memory_scope=memory_scope,
+                visibility=visibility,
+                subject=subject,
+                entities=entities,
+                topics=topics,
+                memory_content=content,
+                owner_sender_ids=owner_sender_ids,
+            )
+            # 调用方附加的 provenance 字段（如 created_by）；系统字段以显式赋值为准
+            if extra_metadata:
+                metadata.update(extra_metadata)
+
+            # 生成 KB 文档 ID 并关联到向量条目
+            doc_id = str(uuid.uuid4())
+            metadata["kb_doc_id"] = doc_id
+            metadata["kb_id"] = self._kb_helper.kb.kb_id
+            metadata["chunk_index"] = 0
+            metadata["is_memory_record"] = True
+
+            # 格式化内容
+            formatted_content = format_memory_content(content, metadata)
+
+            # 存储到向量数据库
+            await self.vec_db.insert(
+                content=formatted_content,
+                metadata=metadata,
+                id=doc_id,
+            )
+
             logger.debug(
-                "[简单长期记忆] 存储 KB 注册完成: uri=%s, doc_id=%s",
+                "[简单长期记忆] 存储向量完成: uri=%s, doc_id=%s, kb_id=%s, "
+                "formatted_content_len=%s",
                 uri,
                 doc_id,
+                metadata["kb_id"],
+                len(formatted_content),
             )
-        except Exception as e:
-            logger.warning(f"[简单长期记忆] KB 文档注册失败（不影响记忆功能）: {e}")
 
-        logger.debug(
-            "[简单长期记忆] 存储完成: uri=%s, doc_id=%s, kb_registered=%s",
-            uri,
-            doc_id,
-            kb_registered,
-        )
-        return uri
+            # 注册为 KB 文档（界面可见）
+            kb_registered = False
+            try:
+                await self._register_kb_document(doc_id, uri, len(formatted_content))
+                await self._sync_kb_stats()
+                kb_registered = True
+                logger.debug(
+                    "[简单长期记忆] 存储 KB 注册完成: uri=%s, doc_id=%s",
+                    uri,
+                    doc_id,
+                )
+            except Exception as e:
+                logger.warning(f"[简单长期记忆] KB 文档注册失败（不影响记忆功能）: {e}")
+
+            logger.debug(
+                "[简单长期记忆] 存储完成: uri=%s, doc_id=%s, kb_registered=%s",
+                uri,
+                doc_id,
+                kb_registered,
+            )
+            return uri
+        finally:
+            self._active_direct_writes -= 1
+            if self._active_direct_writes == 0:
+                self._direct_writes_idle.set()
 
     async def _resume_extraction_write(
         self, extraction_id: str, umo: str, scope: str, owner_ids: list[str]
     ) -> str | None:
         """同一来源的提取记录在缓冲或向量索引持久化后才算写入成功。"""
-        metadata = next(
-            (
-                item
-                for item in self._pending_writes
-                if item.get("extraction_id") == extraction_id
-            ),
-            None,
-        )
+        async with self._pending_writes_lock:
+            metadata = next(
+                (
+                    item
+                    for item in self._pending_writes
+                    if item.get("extraction_id") == extraction_id
+                ),
+                None,
+            )
         document = None
         if metadata is None:
             if not self._kb_helper:
@@ -1514,8 +1571,9 @@ class MemoryManager:
                 raise ValueError("extraction owner mismatch")
         if document is not None:
             await self._ensure_extraction_vector(document)
-        elif self._kv_put:
-            await self._kv_put("rebuild_pending_writes", self._pending_writes)
+        else:
+            async with self._pending_writes_lock:
+                await self._persist_pending_writes_locked(require_persist=True)
         return str(metadata["uri"])
 
     async def _ensure_extraction_vector(self, document: dict[str, Any]) -> None:
@@ -2010,7 +2068,6 @@ class MemoryManager:
                     filters,
                     query_vector,
                     trace_id=trace_id,
-                    final_top_k=top_k,
                     deadline=deadline,
                     vec_db=vec_db,
                 ),
@@ -2018,7 +2075,6 @@ class MemoryManager:
                 trace_id,
             )
             deduped = self._dedupe_memories(raw)
-            memories = deduped[:top_k]
             logger.debug(
                 "[简单长期记忆] 召回全局过滤完成: trace_id=%s, filter=%s, "
                 "raw=%s, deduped=%s, selected=%s",
@@ -2026,7 +2082,7 @@ class MemoryManager:
                 _debug_filter_summary(filters),
                 len(raw),
                 len(deduped),
-                len(memories),
+                min(len(deduped), top_k),
             )
         else:
             global_memory = self.config.get("global_memory", True)
@@ -2058,7 +2114,6 @@ class MemoryManager:
                     filters,
                     query_vector,
                     trace_id=trace_id,
-                    final_top_k=top_k,
                     event=event,
                     deadline=deadline,
                     vec_db=vec_db,
@@ -2078,7 +2133,6 @@ class MemoryManager:
             combined = [item for sublist in results_list for item in sublist]
             visible = self._filter_visible_shared_personal(event, combined)
             deduped = self._dedupe_memories(visible)
-            memories = deduped[:top_k]
             logger.debug(
                 "[简单长期记忆] 召回过滤完成: trace_id=%s, per_filter=%s, "
                 "combined=%s, visible=%s, visibility_dropped=%s, deduped=%s, selected=%s",
@@ -2088,14 +2142,18 @@ class MemoryManager:
                 len(visible),
                 len(combined) - len(visible),
                 len(deduped),
-                len(memories),
+                min(len(deduped), top_k),
             )
 
-        # P0.2 信号加权重排（importance / recall_count / recency / disclosure 匹配）
+        # 去重后的候选池先统一 rerank，再对整个候选池做信号加权，最后截断 top_k
+        if deduped and len(deduped) > top_k and self.config.get("use_reranker", True):
+            deduped = await self._apply_reranker(
+                query, deduped, deadline=deadline, trace_id=trace_id
+            )
         before_rerank = [
-            memory.get("metadata", {}).get("uri", "") for memory in memories
+            memory.get("metadata", {}).get("uri", "") for memory in deduped[:top_k]
         ]
-        memories = self._rerank_by_signal(memories, query=query)
+        memories = self._rerank_by_signal(deduped, query=query)[:top_k]
         after_rerank = [
             memory.get("metadata", {}).get("uri", "") for memory in memories
         ]
@@ -2332,7 +2390,6 @@ class MemoryManager:
         filters: dict[str, Any],
         query_vector: Any,
         trace_id: str = "",
-        final_top_k: int | None = None,
         event: AstrMessageEvent | None = None,
         deadline: float | None = None,
         vec_db: Any | None = None,
@@ -2346,7 +2403,6 @@ class MemoryManager:
             top_k,
             _debug_filter_summary(filters),
         )
-        use_rerank = self.config.get("use_reranker", True)
         # 稠密检索复用整轮共享向量（本阶段不 rerank，融合后再统一 rerank）
         deadline = deadline or time.monotonic() + recall_timeout(self.config)
         dense_results = []
@@ -2385,55 +2441,22 @@ class MemoryManager:
             query, top_k, filters, trace_id=trace_id, vec_db=vec_db
         )
 
-        # RRF 多通道融合（空列表自动跳过）
+        # RRF 多通道融合（含单路 dense，空列表自动跳过）
         channels = [dense_memories]
         if sparse_memories:
             channels.append(sparse_memories)
         if disclosure_memories:
             channels.append(disclosure_memories)
-        memories = (
-            self._rrf_fuse(*channels, limit=top_k)
-            if len(channels) > 1
-            else dense_memories
-        )
+        memories = self._rrf_fuse(*channels, limit=top_k)
         if event is not None:
             memories = [m for m in memories if self._is_memory_visible(event, m)]
-        # 融合后统一 rerank（复用知识库配置的 rerank provider）
-        # 候选数不超过最终 top_k 时 rerank 不影响截断，且排序会被信号重排覆盖，直接跳过
-        rerank_applied = False
-        if (
-            use_rerank
-            and memories
-            and (final_top_k is None or len(memories) > final_top_k)
-        ):
-            rerank_provider = await self._resolve_rerank_provider()
-            if rerank_provider:
-                try:
-                    docs = [m.get("text", "") for m in memories]
-                    reranked = await asyncio.wait_for(
-                        rerank_provider.rerank(query, docs),
-                        timeout=max(0.001, (deadline - time.monotonic()) * 0.8),
-                    )
-                    reranked = sorted(
-                        reranked, key=lambda x: x.relevance_score, reverse=True
-                    )
-                    memories = [
-                        memories[r.index]
-                        for r in reranked
-                        if 0 <= r.index < len(memories)
-                    ]
-                    rerank_applied = True
-                except Exception as e:
-                    logger.debug(f"[简单长期记忆] rerank 失败，使用融合结果: {e}")
         logger.debug(
             "[简单长期记忆] 检索通道完成: trace_id=%s, dense=%s, sparse=%s, "
-            "disclosure=%s, fused=%s, rerank_applied=%s, output=%s, elapsed_ms=%s",
+            "disclosure=%s, output=%s, elapsed_ms=%s",
             trace_id or "-",
             len(dense_memories),
             len(sparse_memories),
             len(disclosure_memories),
-            len(memories),
-            rerank_applied,
             len(memories),
             round((time.monotonic() - started_at) * 1000),
         )
@@ -2448,10 +2471,62 @@ class MemoryManager:
                 return await get_rp()
             except Exception as e:
                 logger.debug(
-                    "[简单长期记忆] 解析 rerank provider 失败，跳过重排序: %s", e
+                    "[简单长期记忆] 解析 rerank provider 失败，跳过重排序: error_type=%s",
+                    type(e).__name__,
                 )
                 return None
         return getattr(self.vec_db, "rerank_provider", None)
+
+    async def _apply_reranker(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        deadline: float,
+        trace_id: str,
+    ) -> list[dict[str, Any]]:
+        """对去重后的候选池统一调用一次 rerank，全部结果校验通过后才原子回写 rerank_score。"""
+        try:
+            rerank_provider = await asyncio.wait_for(
+                self._resolve_rerank_provider(),
+                timeout=max(0.001, deadline - time.monotonic()),
+            )
+            if rerank_provider is None:
+                return candidates
+            docs = [m.get("text", "") for m in candidates]
+            results = await asyncio.wait_for(
+                rerank_provider.rerank(query, docs),
+                timeout=max(0.001, (deadline - time.monotonic()) * 0.8),
+            )
+            scored: dict[int, float] = {}
+            for result in results:
+                index = result.index
+                if (
+                    not isinstance(index, int)
+                    or isinstance(index, bool)
+                    or not 0 <= index < len(candidates)
+                ):
+                    raise ValueError("invalid rerank index")
+                score = float(result.relevance_score)
+                if not math.isfinite(score):
+                    raise ValueError("non-finite rerank score")
+                scored[index] = score
+            for index, score in scored.items():
+                candidates[index]["rerank_score"] = score
+        except Exception as e:
+            logger.debug(
+                "[简单长期记忆] rerank 降级，保留候选池: trace_id=%s, error_type=%s",
+                trace_id or "-",
+                type(e).__name__,
+            )
+            return candidates
+        logger.debug(
+            "[简单长期记忆] rerank 完成: trace_id=%s, candidates=%s, scored=%s",
+            trace_id or "-",
+            len(candidates),
+            len(results),
+        )
+        return candidates
 
     async def _sparse_retrieve(
         self,
@@ -2674,7 +2749,7 @@ class MemoryManager:
         """Reciprocal Rank Fusion 融合多路检索结果。
 
         score(doc) = sum(1 / (k + rank))，同 AstrBot rank_fusion.py 公式；uri 作去重主键。
-        接受任意数量的排序列表（稠密/稀疏/disclosure 等），空列表自动跳过。
+        接受任意数量的排序列表（单路 dense、稠密/稀疏/disclosure、共享 personal 等），空列表自动跳过。
         """
         scores: dict[str, float] = {}
         mem_by_uri: dict[str, dict[str, Any]] = {}
@@ -2693,21 +2768,31 @@ class MemoryManager:
             mem = mem_by_uri.get(uri)
             if mem:
                 # 保留原始 similarity（dense cosine / sparse 负分），RRF 分独立存放；
-                # 勿覆盖 similarity，否则 smart_update_memory 的 0.85 阈值与 _dedupe 排序失效
+                # 勿覆盖 similarity，否则 smart_update_memory 的 0.85 阈值失效
                 fused.append({**mem, "rrf_score": scores[uri]})
         return fused
 
     def _dedupe_memories(self, memories: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        seen = set()
-        deduped = []
-        for mem in sorted(memories, key=lambda m: m.get("similarity", 0), reverse=True):
+        """按 URI 去重并累加各路 rrf_score，同分保持首次出现的稳定顺序。"""
+        merged: dict[str, dict[str, Any]] = {}
+        for mem in memories:
             metadata = mem.get("metadata", {})
             key = metadata.get("uri") or mem.get("text", "")
-            if key in seen:
+            if not key:
                 continue
-            seen.add(key)
-            deduped.append(mem)
-        return deduped
+            if key in merged:
+                existing = merged[key]
+                if "rrf_score" in mem or "rrf_score" in existing:
+                    existing["rrf_score"] = existing.get("rrf_score", 0.0) + mem.get(
+                        "rrf_score", 0.0
+                    )
+                continue
+            merged[key] = dict(mem)
+        return sorted(
+            merged.values(),
+            key=lambda m: m.get("rrf_score", 0.0),
+            reverse=True,
+        )
 
     async def forget_memory(
         self, event: AstrMessageEvent, uri: str, *, all_users: bool = False
@@ -4180,27 +4265,43 @@ class MemoryManager:
 
         Raises:
             ValueError: 目标知识库不存在
+            RuntimeError: 已有重建或迁移正在执行
         """
-        if self._rebuilding:
+        if self._rebuild_lock.locked():
             raise RuntimeError("重建/迁移正在进行中，请等待完成")
+        async with self._rebuild_lock:
+            self._rebuild_finished.clear()
+            try:
+                return await self._rebuild_memories_locked(
+                    target_kb_name=target_kb_name
+                )
+            finally:
+                self._rebuild_finished.set()
 
+    async def _rebuild_memories_locked(
+        self,
+        target_kb_name: str | None = None,
+    ) -> dict[str, Any]:
+        """持有 _rebuild_lock 期间执行重建主体。"""
         await self.ensure_kb_ready()
 
-        # 立即加锁，防止并发竞态；finally 会兜底释放，避免异常路径遗留锁
-        self._rebuilding = True
-
-        logger.debug(
-            "[简单长期记忆] 重建开始: target_kb=%s, source_kb=%s, mode=%s, "
-            "source_connected=%s, pending_before=%s",
-            target_kb_name or "(current)",
-            self._kb_name or "(unknown)",
-            "migration"
-            if target_kb_name and target_kb_name != self._kb_name
-            else "rebuild",
-            self.is_kb_connected,
-            len(self._pending_writes),
-        )
+        # 队列锁内切换写入路由，锁外等待在途直写完成后再做源 KB 快照
+        async with self._pending_writes_lock:
+            self._rebuilding = True
         try:
+            await self._direct_writes_idle.wait()
+
+            logger.debug(
+                "[简单长期记忆] 重建开始: target_kb=%s, source_kb=%s, mode=%s, "
+                "source_connected=%s, pending_before=%s",
+                target_kb_name or "(current)",
+                self._kb_name or "(unknown)",
+                "migration"
+                if target_kb_name and target_kb_name != self._kb_name
+                else "rebuild",
+                self.is_kb_connected,
+                len(self._pending_writes),
+            )
             if self._kv_delete:
                 for key in (
                     "rebuild_memory_records",
@@ -4601,13 +4702,14 @@ class MemoryManager:
                     e,
                 )
 
-            # ── 阶段 6: 解锁 + 处理缓冲写入 ──
-            self._rebuilding = False
+            # ── 阶段 6: 处理缓冲写入并解锁 ──
             # 迁移未提交时插件仍使用 source KB，缓冲写入必须落到当前活跃 KB
             flush_target = (
                 source_kb if is_migration and not migration_committed else None
             )
-            pending_flushed = await self._flush_pending_writes(target_kb=flush_target)
+            pending_flushed = await self._flush_pending_writes(
+                target_kb=flush_target, drain=True
+            )
             logger.debug(
                 "[简单长期记忆] 重建阶段 6 完成: flush_target=%s, pending_flushed=%s, "
                 "pending_remaining=%s",
@@ -5015,7 +5117,7 @@ class MemoryManager:
         is_migration: bool,
         error: str = "",
     ) -> dict[str, Any]:
-        """重建失败时安全收尾：解锁 + flush 缓冲写入
+        """重建失败时安全收尾：flush 缓冲写入，路由标志由外层 finally 复位
 
         KV 缓存数据保留不清理，等待用户确认后手动清理。
 
@@ -5032,8 +5134,7 @@ class MemoryManager:
             "migration" if is_migration else "rebuild",
             type(error).__name__ if error else "unknown",
         )
-        self._rebuilding = False
-        pending_flushed = await self._flush_pending_writes()
+        pending_flushed = await self._flush_pending_writes(drain=True)
 
         if self._kv_put:
             await self._kv_put("rebuild_status", "interrupted")
@@ -5060,36 +5161,117 @@ class MemoryManager:
             "error": error,
         }
 
-    async def _flush_pending_writes(self, target_kb: KBHelper | None = None) -> int:
+    async def _flush_pending_writes(
+        self, target_kb: KBHelper | None = None, *, drain: bool = False
+    ) -> int:
         """处理重建期间缓冲的写入请求，语义去重后写入 KB
 
         Args:
-            target_kb: 指定写入目标 KB（迁移未提交时使用 target KB），
-                       为 None 时使用当前 self._kb_helper
+            target_kb: 指定写入目标 KB（迁移未提交时使用 source KB），
+            drain: 为 True 时继续处理并发新增项（失败项留待下次恢复），收尾时在锁内切回 _rebuilding
 
         Returns:
             成功写入的缓冲条数
         """
-        logger.debug(
-            "[简单长期记忆] 缓冲写入开始: pending=%s, target_kb=%s, target_kb_id=%s",
-            len(self._pending_writes),
-            getattr(getattr(target_kb or self._kb_helper, "kb", None), "kb_name", None),
-            getattr(getattr(target_kb or self._kb_helper, "kb", None), "kb_id", None),
-        )
-        if not self._pending_writes:
-            logger.debug("[简单长期记忆] 缓冲写入结束: pending=0, flushed=0")
-            return 0
+        async with self._flush_lock:
+            async with self._pending_writes_lock:
+                pending_count = len(self._pending_writes)
+                if not self._pending_writes:
+                    if drain:
+                        self._rebuilding = False
+                    logger.debug("[简单长期记忆] 缓冲写入结束: pending=0, flushed=0")
+                    return 0
+            logger.debug(
+                "[简单长期记忆] 缓冲写入开始: pending=%s, target_kb=%s, target_kb_id=%s",
+                pending_count,
+                getattr(
+                    getattr(target_kb or self._kb_helper, "kb", None), "kb_name", None
+                ),
+                getattr(
+                    getattr(target_kb or self._kb_helper, "kb", None), "kb_id", None
+                ),
+            )
 
-        write_kb = target_kb or self._kb_helper
-        if not write_kb:
-            logger.warning("[简单长期记忆] 缓冲写入结束: 当前没有可写入的知识库")
-            return 0
-        if target_kb is None:
-            await self.ensure_kb_ready()
-            write_kb = self._kb_helper
+            write_kb = target_kb or self._kb_helper
+            if not write_kb:
+                if drain:
+                    async with self._pending_writes_lock:
+                        self._rebuilding = False
+                logger.warning("[简单长期记忆] 缓冲写入结束: 当前没有可写入的知识库")
+                return 0
+            if target_kb is None:
+                await self.ensure_kb_ready()
+                write_kb = self._kb_helper
 
-        pending = list(self._pending_writes)
-        self._pending_writes.clear()
+            flushed = 0
+            failed: list[dict[str, Any]] = []
+            rounds = 0
+            async with self._pending_writes_lock:
+                end = len(self._pending_writes)
+                batch = list(self._pending_writes)
+            while True:
+                batch_flushed, batch_failed = await self._write_pending_batch(
+                    write_kb, batch
+                )
+                flushed += batch_flushed
+                failed.extend(batch_failed)
+                rounds += 1
+                async with self._pending_writes_lock:
+                    new_end = len(self._pending_writes)
+                    if drain and new_end > end and rounds < PENDING_FLUSH_MAX_ROUNDS:
+                        batch = list(self._pending_writes[end:new_end])
+                        end = new_end
+                        continue
+                    self._pending_writes[:] = failed + self._pending_writes[end:]
+                    remaining = len(self._pending_writes)
+                    await self._persist_pending_writes_locked()
+                    if drain:
+                        self._rebuilding = False
+                    if drain and new_end > end:
+                        logger.warning(
+                            "[简单长期记忆] 缓冲写入达到最大轮次: "
+                            "rounds=%s, remaining=%s",
+                            rounds,
+                            remaining,
+                        )
+                    break
+            logger.info(
+                f"[简单长期记忆] 缓冲写入处理完成: "
+                f"共写入 {flushed} 条, 待重试 {remaining} 条"
+            )
+            return flushed
+
+    async def _persist_pending_writes_locked(
+        self, *, require_persist: bool = False
+    ) -> None:
+        """在持有队列锁时持久化缓冲队列；队列为空则删除对应 KV 键。"""
+        if self._pending_writes:
+            if self._kv_put:
+                try:
+                    await self._kv_put(
+                        "rebuild_pending_writes", list(self._pending_writes)
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[简单长期记忆] 持久化缓冲 KV 失败: count=%s, error_type=%s",
+                        len(self._pending_writes),
+                        type(e).__name__,
+                    )
+                    if require_persist:
+                        raise
+        elif self._kv_delete:
+            try:
+                await self._kv_delete("rebuild_pending_writes")
+            except Exception as e:
+                logger.warning(
+                    "[简单长期记忆] 清理缓冲 KV 失败: error_type=%s",
+                    type(e).__name__,
+                )
+
+    async def _write_pending_batch(
+        self, write_kb: KBHelper, pending: list[dict[str, Any]]
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """写入一批缓冲记录（不持有队列锁），返回成功条数与待重试记录。"""
         flushed = 0
         retry_pending: list[dict[str, Any]] = []
 
@@ -5201,39 +5383,28 @@ class MemoryManager:
                 flushed += 1
                 logger.debug(f"[简单长期记忆] 缓冲写入已处理: {item['uri']}")
             except Exception as e:
-                logger.warning(f"[简单长期记忆] 缓冲写入处理失败: {item['uri']}, {e}")
+                logger.warning(
+                    "[简单长期记忆] 缓冲写入处理失败: uri=%s, error_type=%s",
+                    uri,
+                    type(e).__name__,
+                )
                 retry_pending.append(item)
 
         if flushed:
             try:
                 await self._sync_kb_stats(kb_helper=write_kb)
             except Exception as e:
-                logger.warning(f"[简单长期记忆] 缓冲写入后统计同步失败: {e}")
-
-        self._pending_writes = retry_pending
-        if retry_pending:
-            if self._kv_put:
-                await self._kv_put("rebuild_pending_writes", retry_pending)
-        elif self._kv_delete:
-            try:
-                await self._kv_delete("rebuild_pending_writes")
-            except Exception:
-                pass
-
-        logger.info(
-            f"[简单长期记忆] 缓冲写入处理完成: "
-            f"共 {len(pending)} 条, 写入 {flushed} 条, "
-            f"待重试 {len(retry_pending)} 条"
-        )
+                logger.warning(
+                    "[简单长期记忆] 缓冲写入后统计同步失败: error_type=%s",
+                    type(e).__name__,
+                )
         logger.debug(
-            "[简单长期记忆] 缓冲写入结束: pending=%s, flushed=%s, retry=%s, "
-            "kv_pending_persisted=%s",
+            "[简单长期记忆] 缓冲写入批次完成: batch=%s, flushed=%s, retry=%s",
             len(pending),
             flushed,
             len(retry_pending),
-            bool(retry_pending and self._kv_put),
         )
-        return flushed
+        return flushed, retry_pending
 
     async def _list_all_kb_names(self) -> list[str]:
         """获取所有知识库名称列表"""

@@ -79,6 +79,7 @@ class RealtimeWindowTests(RealStackTestCase):
             await self.plugin.on_agent_done(event, run, response)
             await self.plugin.on_agent_done(event, run, response)
         await self.plugin.extract_memories(event, response)
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
 
     async def turn(self, message, *, agent=True, reply="收到", age=0, **identity):
         event = real_message_event(message_str=message, **identity)
@@ -86,6 +87,96 @@ class RealtimeWindowTests(RealStackTestCase):
         run = await self.begin(event, agent=agent)
         await self.finish(event, run, agent=agent, reply=reply)
         return event
+
+    def _delay_chat_once(
+        self, request_started: asyncio.Event, release_chat: threading.Event
+    ):
+        loop = asyncio.get_running_loop()
+        original = self.server.next_chat_content
+
+        def delayed(request):
+            result = original(request)
+            loop.call_soon_threadsafe(request_started.set)
+            release_chat.wait(5)
+            return result
+
+        self.server.next_chat_content = delayed
+        self.addCleanup(setattr, self.server, "next_chat_content", original)
+        return original
+
+    async def test_hook_returns_while_chat_hangs_and_timeout_releases_lock(self):
+        self.plugin.config.update(extraction_interval=1, maintenance_llm_timeout=0.2)
+        request_started = asyncio.Event()
+        release_chat = threading.Event()
+        self._delay_chat_once(request_started, release_chat)
+        event = real_message_event(message_str="挂起期间不阻塞钩子")
+        umo = event.unified_msg_origin
+        cid = await self.context.conversation_manager.new_conversation(umo)
+        run = await self.begin(event)
+        lock = self.mgr.inbox.realtime.lock(umo, cid)
+
+        await self.plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text="收到")
+        )
+        try:
+            await asyncio.wait_for(request_started.wait(), timeout=2)
+            self.assertEqual(
+                (bool(self.plugin._background_tasks), lock.locked()), (True, True)
+            )
+            await asyncio.wait_for(
+                asyncio.gather(*tuple(self.plugin._background_tasks)), 3
+            )
+        finally:
+            release_chat.set()
+
+        (row,) = await self.mgr.inbox.export_all()
+        self.assertEqual((row["realtime_attempts"], lock.locked()), (1, False))
+
+    async def test_reload_resumes_inflight_realtime_batch_once(self):
+        self.plugin.config["extraction_interval"] = 1
+        request_started = asyncio.Event()
+        release_chat = threading.Event()
+        original_next_chat = self._delay_chat_once(request_started, release_chat)
+        event = real_message_event(message_str="重载后续跑同批咖啡记忆")
+        run = await self.begin(event)
+        try:
+            await self.plugin.on_agent_done(
+                event, run, LLMResponse(role="assistant", completion_text="收到")
+            )
+            await asyncio.wait_for(request_started.wait(), timeout=2)
+            self.server.next_chat_content = original_next_chat
+            (row,) = await self.mgr.inbox.export_all()
+            batch_key = row["realtime_batch"]
+            self.assertIsNotNone(batch_key)
+            self.assertEqual(
+                (row["realtime_extracted"], row["realtime_attempts"]), (0, 0)
+            )
+
+            self.server.queue_chat(
+                json.dumps([{"content": "用户喜欢喝手冲咖啡", "subject": "tester"}])
+            )
+            await self.reload()
+            await self.plugin.on_loaded()
+            tasks = tuple(self.plugin._background_tasks)
+            if tasks:
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+        finally:
+            release_chat.set()
+
+        (row,) = await self.mgr.inbox.export_all()
+        self.assertEqual(
+            (
+                row["realtime_extracted"],
+                row["realtime_attempts"],
+                row["realtime_batch"],
+            ),
+            (1, 0, None),
+        )
+        (doc,) = await self.active_docs()
+        meta = json.loads(doc["metadata"])
+        self.assertEqual(meta["memory_content"], "用户喜欢喝手冲咖啡")
+        self.assertEqual(meta["extraction_id"], f"realtime:{batch_key}:0")
+        self.assertEqual(len(self.prompts()), 2)
 
     def prompts(self):
         return [

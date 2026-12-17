@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
@@ -308,6 +309,7 @@ class RealtimeIdentityTests(RealStackTestCase):
         await self.plugin.extract_memories(
             alice_event, LLMResponse(role="assistant", completion_text="收到")
         )
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
 
         self.assertEqual(await self.mgr.inbox.export_all(), [])
         docs = await self.active_docs()

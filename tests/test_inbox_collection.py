@@ -7,6 +7,7 @@ MaintenanceInbox 全部为真实实例，LLM 响应由标准库本地 HTTP 服�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -279,6 +280,7 @@ class RealtimeExtractionMarkTests(_RealChainCase):
         await self.plugin.inject_memories(event, request)
         messages = [Message(role="user", content=message_str)]
         await self._turn(event, messages)
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
         return event
 
     async def test_row_marking_follows_model_invocation(self):

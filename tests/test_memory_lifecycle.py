@@ -7,6 +7,7 @@ MemoryPlugin/MemoryManager 真实实例，Embedding 请求由 real_stack 的本�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.db.vec_db.faiss_impl.document_storage import DocumentStorage
 from real_stack import (
     RealStackTestCase,
@@ -368,6 +370,46 @@ class PendingWriteRecoveryTests(_KvPluginCase):
         self.assertIn("手冲咖啡", docs[0]["text"])
         hits = await restarted.vec_db.retrieve("手冲咖啡", k=3)
         self.assertEqual({_doc_metadata(hit.data)["uri"] for hit in hits}, {uri})
+
+
+class PluginTerminateTests(_KvPluginCase):
+    async def test_terminate_cancels_running_background_tasks_and_clears_state(self):
+        await self.start_kv_stack()
+        self.plugin.config.update(
+            extraction_interval=1, extraction_min_content_length=1
+        )
+        event = real_message_event(message_str="用户喜欢喝手冲咖啡")
+        umo = event.unified_msg_origin
+        cid = await self.context.conversation_manager.new_conversation(umo)
+        await self.plugin.inject_memories(
+            event, ProviderRequest(prompt=event.message_str)
+        )
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
+        self.assertTrue(self.plugin._contact_write_times)
+
+        started = asyncio.Event()
+        lock = self.mgr.inbox.realtime.lock(umo, cid)
+        async with lock:
+            original_acquire = lock.acquire
+
+            async def observe_acquire():
+                started.set()
+                return await original_acquire()
+
+            lock.acquire = observe_acquire
+            self.addCleanup(setattr, lock, "acquire", original_acquire)
+            await self.plugin.extract_memories(
+                event, LLMResponse(role="assistant", completion_text="收到")
+            )
+            (task,) = tuple(self.plugin._background_tasks)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await self.plugin.terminate()
+
+        self.assertTrue(task.cancelled())
+        self.assertEqual(
+            (self.plugin._background_tasks, self.plugin._contact_write_times),
+            (set(), {}),
+        )
 
 
 class RebuildLifecycleTests(_KvPluginCase):

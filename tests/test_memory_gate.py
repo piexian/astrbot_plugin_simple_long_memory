@@ -7,6 +7,7 @@ http.server 提供。
 
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 
@@ -288,6 +289,7 @@ class PluginDecisionProviderTests(RealStackTestCase):
         await self.plugin.extract_memories(
             event, LLMResponse(role="assistant", completion_text="记住了")
         )
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
         self.assertEqual(await self.mgr.inbox.export_all(), [])
         self.assertEqual(len(await self.active_docs()), 1)
 
@@ -335,6 +337,7 @@ class PluginDecisionProviderTests(RealStackTestCase):
         await self.plugin.extract_memories(
             event, LLMResponse(role="assistant", completion_text="记住了")
         )
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
         self.assertEqual(await self.mgr.inbox.status_counts(), {"upstream_refused": 1})
         self.assertEqual(await self.active_docs(), [])
         kinds = [r["kind"] for r in self.server.request_log]

@@ -1032,6 +1032,8 @@ class MemoryPlugin(Star):
         ] = weakref.WeakKeyDictionary()
         self._pending_event_snapshots_fallback: list[tuple[Any, dict[str, str]]] = []
         self._scheduler: MaintenanceScheduler | None = None
+        self._startup_recovery_lock = asyncio.Lock()
+        self._startup_recovered = False
         self._memory_gate: MemoryGate | None = None
 
     async def initialize(self):
@@ -1053,19 +1055,19 @@ class MemoryPlugin(Star):
         # 尝试立即连接 KB（热重载时 KB 已就绪）
         try:
             await self.memory_mgr.connect_kb()
-            logger.info("[简单长期记忆] 插件初始化成功")
-            await self._start_scheduler()
         except Exception:
             # 首次启动时 KB 尚未就绪，由 on_astrbot_loaded 钩子处理
             logger.info("[简单长期记忆] 配置校验通过，等待知识库就绪")
+            return
+        logger.info("[简单长期记忆] 插件初始化成功")
+        await self._recover_connected_kb()
 
     @filter.on_astrbot_loaded()
     async def on_loaded(self):
         if not self.memory_mgr or self.memory_mgr.is_kb_connected:
             # KB 已连接（热重载场景），但仍需检查中断恢复
             if self.memory_mgr:
-                await self._recover_interrupted_rebuild()
-                await self.memory_mgr.cleanup_orphan_links()
+                await self._recover_connected_kb(start_scheduler=False)
             return
         connected = False
         try:
@@ -1075,16 +1077,25 @@ class MemoryPlugin(Star):
         except Exception as e:
             logger.error(f"[简单长期记忆] 连接知识库失败，将先尝试恢复重建缓存: {e}")
 
-        # 检测上次中断的重建：主快照可按缓存中的目标 KB ID 恢复，
-        # 不强依赖当前配置的源 KB 仍然可连接。
-        await self._recover_interrupted_rebuild()
-
         if not connected:
+            # 主快照可按缓存中的目标 KB ID 恢复，不强依赖当前配置的源 KB 仍可连接
+            await self._recover_interrupted_rebuild()
             self.memory_mgr = None
             return
 
-        await self.memory_mgr.cleanup_orphan_links()
-        await self._start_scheduler()
+        await self._recover_connected_kb()
+
+    async def _recover_connected_kb(self, *, start_scheduler: bool = True) -> None:
+        """KB 连接后仅执行一次中断恢复、关联清理和实时残留批次续跑。"""
+        async with self._startup_recovery_lock:
+            if self._startup_recovered or not self.memory_mgr:
+                return
+            await self._recover_interrupted_rebuild()
+            await self.memory_mgr.cleanup_orphan_links()
+            self._startup_recovered = True
+            await self._schedule_realtime_resume()
+            if start_scheduler:
+                await self._start_scheduler()
 
     async def _recover_interrupted_rebuild(self) -> None:
         """启动时检测并恢复上次中断的重建
@@ -1178,6 +1189,13 @@ class MemoryPlugin(Star):
         self._agent_run_states_fallback.clear()
         self._pending_event_snapshots.clear()
         self._pending_event_snapshots_fallback.clear()
+        tasks = tuple(self._background_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()
+        self._contact_write_times.clear()
         logger.info("[简单长期记忆] 插件已卸载")
 
     async def _start_scheduler(self) -> None:
@@ -1226,7 +1244,7 @@ class MemoryPlugin(Star):
         return "/"
 
     async def _get_llm_provider_id(
-        self, event: AstrMessageEvent, provider_type: str
+        self, event: AstrMessageEvent | _MaintenanceEvent, provider_type: str
     ) -> str | None:
         """获取 LLM Provider ID
 
@@ -1763,8 +1781,67 @@ class MemoryPlugin(Star):
         if row_id is None or not interval:
             return
         windows = inbox.realtime
-        async with windows.lock(umo, cid):
+        task = asyncio.create_task(
+            self._process_realtime_window(event, windows, umo, cid, interval, parsed)
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _schedule_realtime_resume(self) -> None:
+        """中断恢复后查询一次残留实时批次，有待续跑项时才投递后台任务。"""
+        if not self.memory_mgr or not self._realtime_interval():
+            return
+        inbox = self.memory_mgr.inbox
+        if inbox is None:
+            return
+        try:
+            pending = await inbox.realtime.pending_batches()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "[简单长期记忆] 实时残留批次查询失败: error_type=%s",
+                type(exc).__name__,
+            )
+            return
+        if not pending:
+            return
+        task = asyncio.create_task(
+            self._resume_realtime_batches(inbox.realtime, pending)
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _resume_realtime_batches(
+        self, windows: RealtimeWindows, pending: list[tuple[str, str, str]]
+    ) -> None:
+        for umo, cid, key in pending:
             try:
+                async with windows.lock(umo, cid):
+                    batch = await windows.load(key)
+                    if batch is not None:
+                        event = _MaintenanceEvent(umo, batch.snapshots[-1]["sender_id"])
+                        await self._process_realtime_batch(event, windows, batch)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[简单长期记忆] 实时残留批次续跑失败: error_type=%s",
+                    type(exc).__name__,
+                )
+
+    async def _process_realtime_window(
+        self,
+        event: AstrMessageEvent,
+        windows: RealtimeWindows,
+        umo: str,
+        cid: str,
+        interval: int,
+        parsed: UMOInfo,
+    ) -> None:
+        """后台处理实时窗口，不阻塞会话结束钩子。"""
+        try:
+            async with windows.lock(umo, cid):
                 keys = await windows.prepare(
                     umo,
                     cid,
@@ -1775,10 +1852,13 @@ class MemoryPlugin(Star):
                     batch = await windows.load(key)
                     if batch is not None:
                         await self._process_realtime_batch(event, windows, batch)
-            except Exception as exc:
-                logger.warning(
-                    "[简单长期记忆] 实时窗口进度更新失败: %s", type(exc).__name__
-                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "[简单长期记忆] 实时窗口进度更新失败: error_type=%s",
+                type(exc).__name__,
+            )
 
     def _plugin_gate(self) -> MemoryGate:
         """实时提取和工具写入复用同一个准入闸门。"""
@@ -1852,7 +1932,10 @@ class MemoryPlugin(Star):
         yield ids
 
     async def _process_realtime_batch(
-        self, event: AstrMessageEvent, windows: RealtimeWindows, batch: RealtimeBatch
+        self,
+        event: AstrMessageEvent | _MaintenanceEvent,
+        windows: RealtimeWindows,
+        batch: RealtimeBatch,
     ) -> None:
         parsed = UMOInfo.parse(event.unified_msg_origin)
         prompt, senders, conversation = self._realtime_input(parsed, batch.snapshots)
@@ -1928,8 +2011,9 @@ class MemoryPlugin(Star):
         if len(prompt) > REALTIME_PROMPT_MAX_CHARS:
             raise ValueError("realtime input exceeds character limit")
         try:
-            response = await self.context.llm_generate(
-                chat_provider_id=provider, prompt=prompt
+            response = await asyncio.wait_for(
+                self.context.llm_generate(chat_provider_id=provider, prompt=prompt),
+                timeout=self.config.get("maintenance_llm_timeout", 120),
             )
         except Exception as exc:
             if is_upstream_refusal(exc):
