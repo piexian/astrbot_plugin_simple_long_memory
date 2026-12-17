@@ -368,6 +368,30 @@ class OrganizerInspectionTests(_CurationCase):
         self.assertEqual(len(manifest["archive"]), 1)
         self.assertEqual(manifest["archive"][0]["uri"], "events://daily-noise")
 
+    async def test_merge_refusal_uses_organizer_model_and_records_pair_only(self):
+        await self.start_stack(
+            with_decision=False,
+            memories=[
+                self.memory("facts://m1", "用户在杭州工作"),
+                self.memory("facts://m2", "用户的工作地点是杭州"),
+            ],
+        )
+        self.server.queue_chat_error(403, {})
+        agent = _agent(
+            OrganizerAgent,
+            self,
+            self.make_llm(),
+            {
+                "maintenance_model_id": "missing-model",
+                "maintenance_organizer_model_id": CHAT_PROVIDER_ID,
+            },
+        )
+        await agent.run()
+        mem_a, mem_b = await self.mgr.get_all_active_memories()
+        self.assertEqual(
+            agent._refusals._keys, {agent._refusals.signature(mem_a, mem_b)}
+        )
+
 
 class MaintenanceGateProviderTests(_CurationCase):
     async def test_extraction_and_inspection_share_the_named_provider_and_budget(self):
@@ -659,9 +683,9 @@ class AnalystChineseClassificationTests(_CurationCase):
         kinds = [
             r["kind"] for r in self.server.request_log if r["kind"] != "embeddings"
         ]
-        self.assertEqual(kinds, ["systemone"] * 3)
         self.assertEqual(
-            (len(manifest["new_links"]), len(manifest["contradictions"])), (1, 1)
+            (kinds, len(manifest["new_links"]), len(manifest["contradictions"])),
+            (["systemone"] * 3, 1, 1),
         )
 
 
