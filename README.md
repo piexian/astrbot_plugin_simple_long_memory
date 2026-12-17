@@ -229,7 +229,7 @@ AI 可以通过以下工具主动操作记忆。
 
 **普通工具（5 个）**：
 - `memory_recall(query, domain, scope)` — 搜索长期记忆
-- `memory_store(content, memory_type, disclosure, importance, scope)` — 存储记忆（普通用户限 personal/group/conversation，重要度 `1–5`，默认 `3`）
+- `memory_store(content, memory_type, disclosure, importance, scope)` — 存储记忆（普通用户限 personal/group/conversation，重要度 `1–5`，默认 `3`；正文和触发条件一起通过准入审核后才写入）
 - `memory_update(uri, content, disclosure, importance)` — 按 URI 换版更新本人合法记忆（保留域、作用域与关联；`importance` 为 `0.0–1.0` 权重，按 `1 + int(w*4 + 0.5)` 映射到 `1–5`，省略不改，支持仅调重要度；每次更新均过准入闸门）
 - `memory_forget(uri)` — 删除本人合法记忆
 - `memory_contacts(user_id, scope, limit)` — 查询已知接触会话或当前群联系人（`scope=self/current_group/user`，跨用户仅管理员）

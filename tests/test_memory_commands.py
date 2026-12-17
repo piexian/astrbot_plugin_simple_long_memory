@@ -1334,12 +1334,22 @@ class UserMemoryToolTests(_PluginCase):
         self.server.set_decision_factory(
             decisions_by_request_probability(APPROVED_PROBABILITIES)
         )
-        result = await store(member, "用户在杭州做后端开发")
+        result = await store(
+            member, "用户在杭州做后端开发", disclosure="  聊到家乡时  "
+        )
         self.assertTrue(result.startswith("Memory stored: "))
         uri = result.split(": ", 1)[1]
         metadata = await self.doc_meta(uri)
         self.assertEqual(metadata["memory_scope"], "personal")
         self.assertEqual(metadata["domain"], "facts")
+        self.assertEqual(metadata["disclosure"], "聊到家乡时")
+        gate_request = [
+            entry for entry in self.server.request_log if entry["kind"] == "decisions"
+        ][-1]
+        self.assertEqual(
+            gate_request["state"][0]["content"][0]["data"]["candidates"][0]["content"],
+            "用户在杭州做后端开发\n触发条件: 聊到家乡时",
+        )
         self.assertIn("用户在杭州做后端开发", await recall(member, "杭州"))
 
         # 他人私聊记忆不进入当前用户的召回结果

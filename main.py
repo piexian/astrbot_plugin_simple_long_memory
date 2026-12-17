@@ -4860,12 +4860,20 @@ class MemoryPlugin(Star):
             if parsed_umo.session_type != "group":
                 return "Error: scope 'group' can only be used in group chats"
 
+        content, err = _strict_str(content, "content")
+        if err:
+            return err
+        disclosure, err = _strict_str(disclosure, "disclosure")
+        if err:
+            return err
+
         content = _sanitize_memory_content(content)
         if not content:
             return "Invalid memory content"
+        disclosure = _sanitize_memory_content(disclosure)[:200] if disclosure else ""
 
         # 准入闸门：sanitize 后、入库前统一判定；失败 fail closed 不静默降级
-        gate_error = await self._gate_tool_content(event, content)
+        gate_error = await self._gate_tool_content(event, content, disclosure)
         if gate_error:
             return gate_error
 
@@ -4878,7 +4886,7 @@ class MemoryPlugin(Star):
             domain=domain,
             uri=uri,
             memory_type=MemoryType.NORMAL,
-            disclosure=_sanitize_memory_content(disclosure)[:200] if disclosure else "",
+            disclosure=disclosure,
             importance=importance_val,
             memory_scope=scope_lower,
         )
