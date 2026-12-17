@@ -640,6 +640,30 @@ class AnalystChineseClassificationTests(_CurationCase):
         self.assertEqual(dropped["merges"], [])
         self.assertEqual(dropped["chat_fallback_calls"], 1)
 
+    async def test_link_keeps_fallback_pair_eligible_until_conflict_consumes_it(self):
+        memories = [self.memory(f"facts://a{i}", f"用户记忆 {i}") for i in range(3)]
+        await self.start_stack(with_decision=True, memories=memories)
+        await self.load_plugin_decision_provider()
+        self.server.queue_decision_error(500, {})
+        self.server.set_decision_factory(
+            decisions_by_request_choices(
+                [("link", 0.9), ("related", 0.5), ("conflict", 0.9), ("related", 0.5)]
+            )
+        )
+        manifest = await _agent(
+            AnalystAgent,
+            self,
+            self.make_llm(max_calls=4),
+            {"decision_provider_id": PLUGIN_DECISION_PROVIDER_ID},
+        ).run()
+        kinds = [
+            r["kind"] for r in self.server.request_log if r["kind"] != "embeddings"
+        ]
+        self.assertEqual(kinds, ["systemone"] * 3)
+        self.assertEqual(
+            (len(manifest["new_links"]), len(manifest["contradictions"])), (1, 1)
+        )
+
 
 class PersonaAutoTests(_CurationCase):
     """persona_mode=auto 从真实 persona_manager 读取默认人格。"""

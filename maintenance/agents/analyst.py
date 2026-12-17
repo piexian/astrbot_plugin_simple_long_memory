@@ -14,6 +14,7 @@ MaintenanceLLM 受控计数）；未配置或技术失败时走批量 Chat JSON 
 from __future__ import annotations
 
 import json
+from itertools import islice
 from typing import Any
 
 from astrbot.api import logger
@@ -176,14 +177,19 @@ class AnalystAgent:
                 fallback_pairs.append((mem_a, mem_b, cosine))
                 continue
             self._apply_classification(manifest, mem_a, mem_b, classification)
-            consumed_uris.update((mem_a["uri"], mem_b["uri"]))
+            if classification["verdict"] in ("merge", "conflict"):
+                consumed_uris.update((mem_a["uri"], mem_b["uri"]))
             manifest["llm_calls"] = self._llm.calls
 
         # 4. Chat 降级：批量结构化 JSON 分类（Decision 未配置或单次失败的对）
-        for chunk_start in range(0, len(fallback_pairs), _CLASSIFY_CHUNK_SIZE):
+        pending = (
+            (mem_a, mem_b, cosine)
+            for mem_a, mem_b, cosine in fallback_pairs
+            if mem_a["uri"] not in consumed_uris and mem_b["uri"] not in consumed_uris
+        )
+        while chunk := list(islice(pending, _CLASSIFY_CHUNK_SIZE)):
             if self._caps_reached(manifest) or self._llm.remaining_calls <= 0:
                 break
-            chunk = fallback_pairs[chunk_start : chunk_start + _CLASSIFY_CHUNK_SIZE]
             manifest["chat_fallback_calls"] += 1
             try:
                 classifications = await self._classify_by_chat(chunk)
@@ -202,7 +208,8 @@ class AnalystAgent:
                 if mem_a["uri"] in consumed_uris or mem_b["uri"] in consumed_uris:
                     continue
                 self._apply_classification(manifest, mem_a, mem_b, classification)
-                consumed_uris.update((mem_a["uri"], mem_b["uri"]))
+                if classification["verdict"] in ("merge", "conflict"):
+                    consumed_uris.update((mem_a["uri"], mem_b["uri"]))
 
         manifest["llm_calls"] = self._llm.calls
         logger.debug(
