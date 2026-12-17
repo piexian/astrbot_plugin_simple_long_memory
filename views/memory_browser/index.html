@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>记忆浏览</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        color: var(--astrbot-color-text);
+        background: transparent;
+        font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+        margin: 0;
+        padding: 8px;
+      }
+      .browser {
+        width: 100%;
+        max-width: 1000px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .toolbar-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .toolbar-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .count-badge {
+        font-weight: 600;
+        font-size: 12px;
+      }
+      .filters {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 8px;
+        background: var(--astrbot-color-surface);
+      }
+      .search-row {
+        display: flex;
+        gap: 6px;
+      }
+      .search-row input {
+        flex: 1;
+        min-width: 0;
+      }
+      .admin-filters {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        padding-top: 6px;
+        border-top: 1px solid var(--astrbot-color-border);
+      }
+      .field {
+        display: flex;
+        flex: 1 1 140px;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+      }
+      .field-label {
+        flex-shrink: 0;
+        color: var(--astrbot-color-text-secondary);
+        font-size: 12px;
+      }
+      .field select,
+      .field input {
+        flex: 1;
+        width: 100%;
+        min-width: 0;
+      }
+      .toggle-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 12px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .toggle-label input {
+        accent-color: var(--astrbot-color-primary);
+        margin: 0;
+      }
+      .toggle-label.disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+      input[type="text"],
+      input[type="search"],
+      select {
+        font: inherit;
+        font-size: 12px;
+        padding: 4px 8px;
+        min-height: 28px;
+        border-radius: 6px;
+        border: 1px solid var(--astrbot-color-border);
+        background: var(--astrbot-color-background);
+        color: var(--astrbot-color-text);
+      }
+      input:focus-visible,
+      select:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--astrbot-color-primary);
+        outline-offset: 1px;
+      }
+      .banners:empty {
+        display: none;
+      }
+      #notice:empty,
+      #error:empty {
+        display: none;
+      }
+      #notice {
+        margin: 0;
+        color: var(--astrbot-color-primary);
+        font-size: 12px;
+      }
+      #error {
+        margin: 0;
+        color: var(--astrbot-color-error);
+        font-size: 12px;
+      }
+      .empty {
+        margin: 12px 0;
+        text-align: center;
+        color: var(--astrbot-color-text-secondary);
+      }
+      .items {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 560px;
+        overflow-y: auto;
+        padding-right: 2px;
+      }
+      .item {
+        display: block;
+        width: 100%;
+        margin: 0;
+        padding: 8px 10px;
+        text-align: left;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 8px;
+        background: var(--astrbot-color-surface);
+        color: var(--astrbot-color-text);
+        cursor: pointer;
+      }
+      .item:hover:not(:disabled) {
+        border-color: var(--astrbot-color-primary);
+        color: var(--astrbot-color-text);
+      }
+      .item.deprecated-item {
+        opacity: 0.8;
+      }
+      .item-top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+        margin-bottom: 4px;
+      }
+      .pill {
+        font-size: 11px;
+        line-height: 1.4;
+        color: var(--astrbot-color-text-secondary);
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 4px;
+        padding: 0 5px;
+        white-space: nowrap;
+      }
+      .pill.danger {
+        color: var(--astrbot-color-error);
+        border-color: var(--astrbot-color-error);
+      }
+      .item-owner {
+        margin-left: auto;
+        font-size: 11px;
+        color: var(--astrbot-color-text-secondary);
+        overflow-wrap: anywhere;
+      }
+      .item-content {
+        margin: 0;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        white-space: pre-wrap;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+      .item-uri {
+        margin-top: 4px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        color: var(--astrbot-color-text-secondary);
+        word-break: break-all;
+      }
+      .pager {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .page-info {
+        font-size: 12px;
+        color: var(--astrbot-color-text-secondary);
+      }
+      button {
+        font: inherit;
+        font-size: 12px;
+        padding: 3px 10px;
+        min-height: 28px;
+        border-radius: 6px;
+        border: 1px solid var(--astrbot-color-border);
+        color: var(--astrbot-color-text);
+        background: transparent;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--astrbot-color-primary);
+        color: var(--astrbot-color-primary);
+      }
+      button.primary {
+        border-color: var(--astrbot-color-primary);
+        background: var(--astrbot-color-primary);
+        color: var(--astrbot-color-on-primary);
+      }
+      button.primary:hover:not(:disabled) {
+        opacity: 0.9;
+        color: var(--astrbot-color-on-primary);
+      }
+      button:disabled,
+      select:disabled,
+      input:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      @media (max-width: 420px) {
+        body {
+          padding: 6px;
+        }
+        .toolbar-actions {
+          width: 100%;
+        }
+        .toolbar-actions button {
+          flex: 1;
+        }
+        .field {
+          flex-basis: 100%;
+        }
+        .pager button {
+          flex: 1;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="browser">
+      <header class="toolbar">
+        <div class="toolbar-meta">
+          <h1 id="view-title" class="title"></h1>
+          <span id="mode-badge" class="pill"></span>
+          <span id="count-badge" class="count-badge"></span>
+          <span id="truncated-badge" class="pill danger" hidden></span>
+        </div>
+        <div class="toolbar-actions">
+          <button id="refresh-btn" type="button"></button>
+          <button id="create-btn" type="button" class="primary"></button>
+        </div>
+      </header>
+
+      <div id="filter-form" class="filters">
+        <div class="search-row">
+          <label id="query-label" class="sr-only" for="query-input"></label>
+          <input id="query-input" type="search" autocomplete="off" />
+          <button id="search-btn" type="button" class="primary"></button>
+        </div>
+        <div id="admin-filters" class="admin-filters" hidden>
+          <label class="toggle-label">
+            <input id="all-users-input" type="checkbox" />
+            <span id="all-users-label"></span>
+          </label>
+          <label class="field">
+            <span id="scope-label" class="field-label"></span>
+            <select id="scope-select"></select>
+          </label>
+          <label class="field">
+            <span id="domain-label" class="field-label"></span>
+            <select id="domain-select"></select>
+          </label>
+          <label class="field">
+            <span id="user-id-label" class="field-label"></span>
+            <input id="user-id-input" type="text" autocomplete="off" />
+          </label>
+          <label id="deprecated-wrap" class="toggle-label">
+            <input id="deprecated-input" type="checkbox" />
+            <span id="deprecated-label"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="banners">
+        <p id="notice" role="status"></p>
+        <p id="error" role="alert"></p>
+      </div>
+
+      <main class="content">
+        <p id="empty" class="empty" hidden></p>
+        <div id="items" class="items"></div>
+      </main>
+
+      <footer id="pager" class="pager" hidden>
+        <button id="prev-btn" type="button"></button>
+        <span id="page-info" class="page-info"></span>
+        <button id="next-btn" type="button"></button>
+      </footer>
+    </div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

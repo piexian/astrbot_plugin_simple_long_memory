@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>记忆编辑</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        color: var(--astrbot-color-text);
+        background: var(--astrbot-color-background);
+        font: 14px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      .topbar {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--astrbot-color-border);
+        background: var(--astrbot-color-surface);
+        flex-shrink: 0;
+      }
+      .topbar-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+      .position-badge {
+        font-weight: 600;
+        font-size: 13px;
+      }
+      .uri-text {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        color: var(--astrbot-color-text-secondary);
+        overflow-wrap: anywhere;
+        word-break: break-all;
+      }
+      .uri-text:empty {
+        display: none;
+      }
+      .pill {
+        font-size: 11px;
+        line-height: 1.4;
+        color: var(--astrbot-color-text-secondary);
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 4px;
+        padding: 0 6px;
+        white-space: nowrap;
+      }
+      .pill.accent {
+        border-color: var(--astrbot-color-primary);
+        color: var(--astrbot-color-primary);
+      }
+      .pill.danger {
+        border-color: var(--astrbot-color-error);
+        color: var(--astrbot-color-error);
+      }
+      .banners {
+        padding: 0 14px;
+        flex-shrink: 0;
+      }
+      #notice:empty,
+      #error:empty {
+        display: none;
+      }
+      #notice {
+        margin: 10px 0 0;
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--astrbot-color-primary);
+        color: var(--astrbot-color-primary);
+        background: var(--astrbot-color-surface);
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+      #error {
+        margin: 10px 0 0;
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--astrbot-color-error);
+        color: var(--astrbot-color-error);
+        background: var(--astrbot-color-surface);
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+      .content {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .section {
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 10px;
+        padding: 12px 14px;
+        background: var(--astrbot-color-surface);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .section-title {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--astrbot-color-text-secondary);
+        letter-spacing: 0.02em;
+      }
+      .form-group {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        min-width: 0;
+      }
+      .field-label {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--astrbot-color-text);
+      }
+      .field-hint {
+        margin: 0;
+        font-size: 11px;
+        color: var(--astrbot-color-text-secondary);
+      }
+      .meta-form-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+        gap: 12px 14px;
+      }
+      .meta-value {
+        margin: 0;
+        padding: 6px 0;
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+      .meta-value.muted,
+      .empty-links {
+        color: var(--astrbot-color-text-secondary);
+      }
+      .text-block {
+        margin: 0;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--astrbot-color-border);
+        background: var(--astrbot-color-background);
+        white-space: pre-wrap;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+        max-height: 320px;
+        overflow-y: auto;
+      }
+      .text-block.muted {
+        color: var(--astrbot-color-text-secondary);
+      }
+      input[type="text"],
+      select,
+      textarea {
+        width: 100%;
+        font: inherit;
+        font-size: 13px;
+        padding: 6px 10px;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 6px;
+        background: var(--astrbot-color-background);
+        color: var(--astrbot-color-text);
+      }
+      textarea {
+        resize: vertical;
+        min-height: 130px;
+        line-height: 1.55;
+      }
+      input:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--astrbot-color-primary);
+        outline-offset: 1px;
+      }
+      .slider-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 4px 0;
+      }
+      .slider-row input[type="range"] {
+        flex: 1;
+        min-width: 0;
+        accent-color: var(--astrbot-color-primary);
+      }
+      .slider-value {
+        min-width: 42px;
+        text-align: right;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+      .slider-ticks {
+        display: flex;
+        justify-content: space-between;
+        padding-right: 52px;
+        font-size: 11px;
+        color: var(--astrbot-color-text-secondary);
+      }
+      .empty-links {
+        margin: 0;
+        font-size: 13px;
+      }
+      .links-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .link-item {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        padding: 8px 10px;
+        text-align: left;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 8px;
+        background: var(--astrbot-color-background);
+      }
+      .link-uri {
+        flex: 1 1 180px;
+        min-width: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        overflow-wrap: anywhere;
+        word-break: break-all;
+      }
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 10px 14px;
+        border-top: 1px solid var(--astrbot-color-border);
+        background: var(--astrbot-color-surface);
+        flex-shrink: 0;
+      }
+      .footer-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-left: auto;
+      }
+      button {
+        font: inherit;
+        font-size: 13px;
+        padding: 5px 12px;
+        min-height: 30px;
+        border-radius: 6px;
+        border: 1px solid var(--astrbot-color-border);
+        color: var(--astrbot-color-text);
+        background: transparent;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--astrbot-color-primary);
+        color: var(--astrbot-color-primary);
+      }
+      button.primary {
+        border-color: var(--astrbot-color-primary);
+        background: var(--astrbot-color-primary);
+        color: var(--astrbot-color-on-primary);
+      }
+      button.primary:hover:not(:disabled) {
+        opacity: 0.9;
+        color: var(--astrbot-color-on-primary);
+      }
+      button.danger {
+        border-color: var(--astrbot-color-error);
+        color: var(--astrbot-color-error);
+      }
+      button:disabled,
+      select:disabled,
+      input:disabled,
+      textarea:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .confirm-dialog {
+        width: 100%;
+        max-width: min(400px, calc(100vw - 32px));
+        margin: auto;
+        padding: 0;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 10px;
+        background: var(--astrbot-color-surface);
+        color: var(--astrbot-color-text);
+      }
+      .confirm-dialog::backdrop {
+        background: rgba(0, 0, 0, 0.45);
+      }
+      .confirm-box {
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .confirm-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .confirm-message {
+        margin: 0;
+        font-size: 13px;
+        color: var(--astrbot-color-text-secondary);
+        overflow-wrap: anywhere;
+      }
+      .confirm-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 4px;
+      }
+      @media (max-width: 520px) {
+        .topbar,
+        .content,
+        .footer {
+          padding-left: 10px;
+          padding-right: 10px;
+        }
+        .banners {
+          padding-left: 10px;
+          padding-right: 10px;
+        }
+        .section {
+          padding: 10px;
+        }
+        .meta-form-grid {
+          grid-template-columns: 1fr;
+        }
+        .footer-actions {
+          width: 100%;
+        }
+        .footer-actions button {
+          flex: 1;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-meta">
+        <span id="mode-badge" class="position-badge"></span>
+        <span id="status-pill" class="pill"></span>
+        <span id="version-badge" class="pill" hidden></span>
+      </div>
+      <div id="uri-text" class="uri-text"></div>
+    </header>
+
+    <div class="banners">
+      <p id="notice" role="status"></p>
+      <p id="error" role="alert"></p>
+    </div>
+
+    <main class="content">
+      <section class="section">
+        <h3 id="section-content" class="section-title"></h3>
+        <div class="form-group">
+          <label id="content-label" class="field-label" for="content-input"></label>
+          <textarea id="content-input" rows="7"></textarea>
+          <p id="content-view" class="text-block" hidden></p>
+        </div>
+        <div class="form-group">
+          <label id="disclosure-label" class="field-label" for="disclosure-input"></label>
+          <input id="disclosure-input" type="text" />
+          <p id="disclosure-view" class="text-block" hidden></p>
+        </div>
+      </section>
+
+      <section class="section">
+        <h3 id="section-meta" class="section-title"></h3>
+        <div class="meta-form-grid">
+          <div class="form-group">
+            <label id="importance-label" class="field-label" for="importance-input"></label>
+            <div id="importance-edit" class="slider-row">
+              <input id="importance-input" type="range" min="1" max="5" step="1" />
+              <output id="importance-value" class="slider-value" for="importance-input"></output>
+            </div>
+            <div id="importance-ticks" class="slider-ticks" aria-hidden="true">
+              <span>1</span><span>2</span><span>3</span><span>4</span><span>5</span>
+            </div>
+            <p id="importance-view" class="meta-value" hidden></p>
+          </div>
+
+          <div class="form-group">
+            <label id="scope-label" class="field-label" for="scope-select"></label>
+            <select id="scope-select"></select>
+            <p id="scope-view" class="meta-value" hidden></p>
+          </div>
+
+          <div class="form-group">
+            <label id="domain-label" class="field-label" for="domain-select"></label>
+            <select id="domain-select"></select>
+            <p id="domain-view" class="meta-value" hidden></p>
+          </div>
+
+          <div id="owner-id-group" class="form-group" hidden>
+            <label id="owner-id-label" class="field-label" for="owner-id-input"></label>
+            <input id="owner-id-input" type="text" autocomplete="off" />
+            <p id="owner-id-hint" class="field-hint"></p>
+          </div>
+
+          <div class="form-group">
+            <span id="owner-label" class="field-label"></span>
+            <p id="owner-view" class="meta-value"></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <h3 id="section-links" class="section-title"></h3>
+        <p id="links-empty" class="empty-links" hidden></p>
+        <div id="links-list" class="links-list"></div>
+      </section>
+    </main>
+
+    <footer id="footer" class="footer">
+      <div>
+        <span id="dirty-badge" class="pill accent" hidden></span>
+      </div>
+      <div class="footer-actions">
+        <button id="delete-btn" type="button" class="danger" hidden></button>
+        <button id="toggle-deprecated-btn" type="button" hidden></button>
+        <button id="save-btn" type="button" class="primary" hidden></button>
+      </div>
+    </footer>
+
+    <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title">
+      <div class="confirm-box">
+        <h3 id="confirm-title" class="confirm-title"></h3>
+        <p id="confirm-message" class="confirm-message"></p>
+        <div class="confirm-actions">
+          <button id="confirm-cancel" type="button"></button>
+          <button id="confirm-ok" type="button" class="danger"></button>
+        </div>
+      </div>
+    </dialog>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

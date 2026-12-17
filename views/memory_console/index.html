@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>记忆控制台</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        color: var(--astrbot-color-text);
+        background: transparent;
+        font: 13px/1.5 system-ui, -apple-system, sans-serif;
+        margin: 0;
+        padding: 8px;
+      }
+      .console {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        max-width: 100%;
+      }
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .toolbar-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .pill {
+        font-size: 11px;
+        color: var(--astrbot-color-text-secondary);
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 999px;
+        padding: 1px 8px;
+        white-space: nowrap;
+      }
+      .pill.accent {
+        color: var(--astrbot-color-primary);
+        border-color: var(--astrbot-color-primary);
+      }
+      .scope-switch {
+        display: flex;
+        gap: 0;
+        align-self: flex-start;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 6px;
+        overflow: hidden;
+      }
+      .scope-switch button {
+        border: 0;
+        border-radius: 0;
+        padding: 4px 14px;
+      }
+      .scope-switch button + button {
+        border-left: 1px solid var(--astrbot-color-border);
+      }
+      .scope-switch button.active {
+        background: var(--astrbot-color-primary);
+        color: var(--astrbot-color-on-primary);
+      }
+      .scope-switch button.active:hover:not(:disabled) {
+        color: var(--astrbot-color-on-primary);
+        opacity: 0.9;
+      }
+      #notice:empty,
+      #error:empty,
+      #dialog-error:empty {
+        display: none;
+      }
+      .banners {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .banners:empty {
+        display: none;
+      }
+      #notice {
+        margin: 0;
+        padding: 6px 8px;
+        border: 1px solid var(--astrbot-color-primary);
+        border-radius: 6px;
+        color: var(--astrbot-color-primary);
+        background: var(--astrbot-color-surface);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        line-height: 1.6;
+      }
+      #error {
+        margin: 0;
+        color: var(--astrbot-color-error);
+        overflow-wrap: anywhere;
+      }
+      .card {
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 8px;
+        padding: 10px 12px;
+        background: var(--astrbot-color-surface);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        min-width: 0;
+      }
+      .card-title {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--astrbot-color-text-secondary);
+      }
+      .total-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .total-value {
+        font-size: 20px;
+        font-weight: 700;
+        color: var(--astrbot-color-primary);
+      }
+      .metric-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+      }
+      .metric {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 6px 8px;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 6px;
+        background: var(--astrbot-color-background);
+        min-width: 0;
+      }
+      .metric-label {
+        font-size: 11px;
+        color: var(--astrbot-color-text-secondary);
+        overflow-wrap: anywhere;
+      }
+      .metric-value {
+        font-size: 14px;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .metric-value.warn {
+        color: var(--astrbot-color-error);
+      }
+      .stage-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+      .stage-row select {
+        flex: 1 1 160px;
+        min-width: 0;
+      }
+      select {
+        font: inherit;
+        font-size: 12px;
+        padding: 4px 8px;
+        min-height: 28px;
+        border-radius: 6px;
+        border: 1px solid var(--astrbot-color-border);
+        background: var(--astrbot-color-background);
+        color: var(--astrbot-color-text);
+      }
+      .hint {
+        margin: 0;
+        font-size: 12px;
+        color: var(--astrbot-color-text-secondary);
+        overflow-wrap: anywhere;
+      }
+      .danger-zone {
+        border-color: var(--astrbot-color-error);
+      }
+      .danger-text {
+        color: var(--astrbot-color-error);
+      }
+      .danger-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      button {
+        font: inherit;
+        font-size: 12px;
+        padding: 3px 10px;
+        min-height: 28px;
+        border-radius: 6px;
+        border: 1px solid var(--astrbot-color-border);
+        color: var(--astrbot-color-text);
+        background: transparent;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--astrbot-color-primary);
+        color: var(--astrbot-color-primary);
+      }
+      button.primary {
+        border-color: var(--astrbot-color-primary);
+        background: var(--astrbot-color-primary);
+        color: var(--astrbot-color-on-primary);
+      }
+      button.primary:hover:not(:disabled) {
+        opacity: 0.9;
+        color: var(--astrbot-color-on-primary);
+      }
+      button.danger {
+        border-color: var(--astrbot-color-error);
+        color: var(--astrbot-color-error);
+      }
+      button.danger-solid {
+        border-color: var(--astrbot-color-error);
+        background: var(--astrbot-color-error);
+        color: var(--astrbot-color-on-primary);
+      }
+      button.danger-solid:hover:not(:disabled) {
+        opacity: 0.9;
+        color: var(--astrbot-color-on-primary);
+      }
+      button:disabled,
+      select:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button:focus-visible,
+      select:focus-visible {
+        outline: 2px solid var(--astrbot-color-primary);
+        outline-offset: 1px;
+      }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+      .confirm-dialog {
+        width: min(400px, calc(100% - 24px));
+        max-width: calc(100% - 24px);
+        max-height: calc(100vh - 24px);
+        padding: 0;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 10px;
+        background: var(--astrbot-color-surface);
+        color: var(--astrbot-color-text);
+        overflow: hidden;
+      }
+      .confirm-dialog[open] {
+        display: flex;
+        flex-direction: column;
+      }
+      .confirm-dialog::backdrop {
+        background: rgba(0, 0, 0, 0.45);
+      }
+      .dialog-body {
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        overflow-y: auto;
+        min-height: 0;
+      }
+      .dialog-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .dialog-scope {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--astrbot-color-primary);
+      }
+      .dialog-text {
+        margin: 0;
+        padding: 8px 10px;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 6px;
+        background: var(--astrbot-color-background);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .dialog-warning {
+        margin: 0;
+        font-size: 12px;
+        color: var(--astrbot-color-error);
+        overflow-wrap: anywhere;
+      }
+      #dialog-error {
+        margin: 0;
+        font-size: 12px;
+        color: var(--astrbot-color-error);
+        overflow-wrap: anywhere;
+      }
+      .dialog-actions {
+        display: flex;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 10px 14px;
+        border-top: 1px solid var(--astrbot-color-border);
+        flex-shrink: 0;
+      }
+      @media (max-width: 420px) {
+        body {
+          padding: 6px;
+        }
+        .metric-grid,
+        .metric-grid.four {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .danger-actions button {
+          flex: 1 1 auto;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="console">
+      <header class="toolbar">
+        <div class="toolbar-meta">
+          <h1 id="view-title" class="title"></h1>
+          <span id="mode-badge" class="pill accent"></span>
+        </div>
+        <button id="refresh-btn" type="button"></button>
+      </header>
+
+      <div id="admin-scope" class="scope-switch" role="group" hidden>
+        <button id="scope-personal-btn" type="button"></button>
+        <button id="scope-all-btn" type="button"></button>
+      </div>
+
+      <div class="banners">
+        <p id="notice" role="status"></p>
+        <p id="error" role="alert"></p>
+      </div>
+
+      <section class="card">
+        <h2 id="overview-title" class="card-title"></h2>
+        <div class="total-row">
+          <span id="total-label"></span>
+          <strong id="total-value" class="total-value"></strong>
+        </div>
+        <div class="metric-grid">
+          <div class="metric">
+            <span id="normal-label" class="metric-label"></span>
+            <strong id="normal-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="permanent-label" class="metric-label"></span>
+            <strong id="permanent-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="compressed-label" class="metric-label"></span>
+            <strong id="compressed-value" class="metric-value"></strong>
+          </div>
+        </div>
+      </section>
+
+      <section id="scopes-card" class="card" hidden>
+        <h2 id="scopes-title" class="card-title"></h2>
+        <div class="metric-grid four">
+          <div class="metric">
+            <span id="scope-personal-label" class="metric-label"></span>
+            <strong id="scope-personal-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="scope-group-label" class="metric-label"></span>
+            <strong id="scope-group-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="scope-conversation-label" class="metric-label"></span>
+            <strong id="scope-conversation-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="scope-global-label" class="metric-label"></span>
+            <strong id="scope-global-value" class="metric-value"></strong>
+          </div>
+        </div>
+      </section>
+
+      <section id="admin-stats-card" class="card" hidden>
+        <h2 id="admin-stats-title" class="card-title"></h2>
+        <div class="metric-grid">
+          <div class="metric">
+            <span id="deprecated-label" class="metric-label"></span>
+            <strong id="deprecated-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="links-label" class="metric-label"></span>
+            <strong id="links-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="pending-label" class="metric-label"></span>
+            <strong id="pending-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="overflow-label" class="metric-label"></span>
+            <strong id="overflow-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="inbox-backlog-label" class="metric-label"></span>
+            <strong id="inbox-backlog-value" class="metric-value"></strong>
+          </div>
+          <div class="metric">
+            <span id="inbox-oldest-label" class="metric-label"></span>
+            <strong id="inbox-oldest-value" class="metric-value"></strong>
+          </div>
+        </div>
+      </section>
+
+      <section id="stage-card" class="card" hidden>
+        <h2 id="stage-title" class="card-title"></h2>
+        <div class="stage-row">
+          <label id="stage-select-label" class="sr-only" for="stage-select"></label>
+          <select id="stage-select"></select>
+          <button id="run-stage-btn" type="button" class="primary"></button>
+        </div>
+        <p id="stage-hint" class="hint"></p>
+      </section>
+
+      <section id="danger-card" class="card danger-zone" hidden>
+        <h2 id="danger-title" class="card-title danger-text"></h2>
+        <p id="danger-hint" class="hint"></p>
+        <div class="danger-actions">
+          <button id="clear-self-btn" type="button" class="danger"></button>
+          <button id="clear-all-btn" type="button" class="danger"></button>
+          <button id="rebuild-btn" type="button" class="danger"></button>
+        </div>
+      </section>
+    </div>
+
+    <dialog id="danger-dialog" class="confirm-dialog" aria-labelledby="dialog-title">
+      <div class="dialog-body">
+        <h2 id="dialog-title" class="dialog-title"></h2>
+        <p id="dialog-scope" class="dialog-scope"></p>
+        <p id="dialog-text" class="dialog-text"></p>
+        <p id="dialog-warning" class="dialog-warning"></p>
+        <p id="dialog-error" role="alert"></p>
+      </div>
+      <div class="dialog-actions">
+        <button id="dialog-cancel-btn" type="button"></button>
+        <button id="dialog-confirm-btn" type="button" class="danger-solid"></button>
+      </div>
+    </dialog>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

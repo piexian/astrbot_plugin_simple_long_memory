@@ -244,6 +244,13 @@ def _clamp_importance(importance: int) -> int:
         return 3
 
 
+def _is_valid_expected_version(expected_version: int | None) -> bool:
+    """校验可选的期望版本号：None 表示不校验，否则须为 >= 1 的整数。"""
+    return expected_version is None or (
+        type(expected_version) is int and expected_version >= 1
+    )
+
+
 def _read_ratio(value: Any, default: float) -> float:
     """读取 [0, 1] 比例配置，转换失败或越界时回退默认值。"""
     try:
@@ -1903,6 +1910,12 @@ class MemoryManager:
             self._can_user_mutate_owned(event, metadata)
         )
 
+    def can_edit_managed_memory(
+        self, event: AstrMessageEvent, metadata: dict[str, Any]
+    ) -> bool:
+        """判断当前用户是否可编辑或恢复该记忆：管理员或本人 personal 主归属。"""
+        return event.is_admin() or self._can_user_mutate_personal(event, metadata)
+
     def _resolve_admin_write_event(
         self,
         event: AstrMessageEvent,
@@ -2144,10 +2157,13 @@ class MemoryManager:
         domain: str | None = None,
         owner_id: str = "",
         gate: Callable[[str, str], Awaitable[str | None]] | None = None,
+        expected_version: int | None = None,
     ) -> tuple[str | None, str | None]:
         """原地编辑记忆：普通用户仅本人 personal 且须先过 gate，管理员保持 URI 与关联。"""
         if self.is_rebuilding:
             return None, "记忆重建进行中，请稍后重试"
+        if not _is_valid_expected_version(expected_version):
+            return None, "无效的记忆版本"
         is_admin = event.is_admin()
         if not is_admin and (
             memory_scope is not None or domain is not None or owner_id
@@ -2176,6 +2192,11 @@ class MemoryManager:
         old_meta = old_memory["metadata"]
         if old_meta.get("deprecated"):
             return None, "记忆已废弃，请先恢复"
+        if (
+            expected_version is not None
+            and int(old_meta.get("version", 1)) != expected_version
+        ):
+            return None, "记忆已被修改，请刷新后重试"
         if not old_meta.get("kb_doc_id"):
             return None, "记忆缺少文档标识，无法编辑"
 
@@ -2245,11 +2266,17 @@ class MemoryManager:
         return uri, None
 
     async def restore_memory(
-        self, event: AstrMessageEvent, uri: str
+        self,
+        event: AstrMessageEvent,
+        uri: str,
+        *,
+        expected_version: int | None = None,
     ) -> tuple[bool, str | None]:
         """恢复尚未物理清理的废弃记忆：普通用户限本人 personal，不重嵌入。"""
         if self.is_rebuilding:
             return False, "记忆重建进行中，请稍后重试"
+        if not _is_valid_expected_version(expected_version):
+            return False, "无效的记忆版本"
         uri = str(uri or "").strip()
         if not uri:
             return False, "请提供记忆 URI"
@@ -2269,6 +2296,11 @@ class MemoryManager:
             meta = memory["metadata"]
             if not meta.get("deprecated"):
                 return False, f"记忆未处于废弃状态: {uri}"
+            if (
+                expected_version is not None
+                and int(meta.get("version", 1)) != expected_version
+            ):
+                return False, "记忆状态或版本已变化，请刷新后重试"
             if not meta.get("kb_doc_id"):
                 return False, "记忆缺少文档标识，无法恢复"
             try:
@@ -2287,6 +2319,125 @@ class MemoryManager:
             if not ok:
                 return False, "记忆不存在、不唯一或状态已变化，请重试"
         return True, None
+
+    async def set_managed_deprecated(
+        self,
+        event: AstrMessageEvent,
+        uri: str,
+        deprecated: bool,
+        *,
+        expected_version: int | None = None,
+        reason: str = "",
+    ) -> tuple[bool, str | None]:
+        """废弃或恢复单条记忆：普通用户限本人 personal，锁内复核权限与版本。"""
+        if not isinstance(deprecated, bool):
+            return False, "deprecated 必须是布尔值"
+        if not deprecated:
+            return await self.restore_memory(
+                event, uri, expected_version=expected_version
+            )
+        if self.is_rebuilding:
+            return False, "记忆重建进行中，请稍后重试"
+        if not _is_valid_expected_version(expected_version):
+            return False, "无效的记忆版本"
+        uri = str(uri or "").strip()
+        if not uri:
+            return False, "请提供记忆 URI"
+        is_admin = event.is_admin()
+        try:
+            async with (
+                self._purge_restore_lock,
+                self._direct_write_guard(),
+                self._uri_lock(uri),
+            ):
+                vec_db = await self.ensure_kb_ready()
+                docs = await vec_db.document_storage.get_documents(
+                    metadata_filters={"uri": uri, "is_memory_record": True},
+                    limit=2,
+                )
+                if len(docs) != 1:
+                    return False, "未找到记忆或记忆不唯一"
+                meta = _safe_parse_metadata(docs[0].get("metadata", {}))
+                if not is_admin and not self._can_user_mutate_personal(event, meta):
+                    return False, "未找到或无权限废弃记忆"
+                if meta.get("deprecated"):
+                    return False, "记忆已处于废弃状态"
+                if (
+                    expected_version is not None
+                    and int(meta.get("version", 1)) != expected_version
+                ):
+                    return False, "记忆状态或版本已变化，请刷新后重试"
+                if not meta.get("kb_doc_id"):
+                    return False, "记忆缺少文档标识，无法废弃"
+                if not await self.deprecate_memory(uri, reason=reason or "手动废弃"):
+                    return False, "废弃记忆失败，请重试"
+        except MemoryRebuildingError:
+            return False, "记忆重建进行中，请稍后重试"
+        except Exception as exc:
+            logger.warning(
+                "[简单长期记忆] 废弃托管记忆失败: error_type=%s", type(exc).__name__
+            )
+            return False, "废弃记忆失败，请重试"
+        return True, None
+
+    async def delete_managed_memory(
+        self,
+        event: AstrMessageEvent,
+        uri: str,
+        *,
+        expected_version: int | None = None,
+    ) -> tuple[int, str | None]:
+        """物理删除单条记忆：普通用户限本人 personal，锁内复核权限、版本与文档标识。"""
+        if self.is_rebuilding:
+            return 0, "记忆重建进行中，请稍后重试"
+        if not _is_valid_expected_version(expected_version):
+            return 0, "无效的记忆版本"
+        uri = str(uri or "").strip()
+        if not uri:
+            return 0, "请提供记忆 URI"
+        is_admin = event.is_admin()
+        try:
+            async with (
+                self._purge_restore_lock,
+                self._direct_write_guard(),
+                self._uri_lock(uri),
+            ):
+                vec_db = await self.ensure_kb_ready()
+                docs = await vec_db.document_storage.get_documents(
+                    metadata_filters={"uri": uri, "is_memory_record": True},
+                    limit=2,
+                )
+                if len(docs) != 1:
+                    return 0, "未找到记忆或记忆不唯一，请刷新后重试"
+                meta = _safe_parse_metadata(docs[0].get("metadata", {}))
+                if not is_admin and not self._can_user_mutate_personal(event, meta):
+                    return 0, "未找到或无权限删除记忆"
+                if (
+                    expected_version is not None
+                    and int(meta.get("version", 1)) != expected_version
+                ):
+                    return 0, "记忆已被修改，请刷新后重试"
+                doc_id = str(meta.get("kb_doc_id") or "")
+                if not doc_id:
+                    return 0, "记忆缺少文档标识，无法删除"
+                deleted = await self._delete_by_filters(
+                    {
+                        "uri": uri,
+                        "kb_doc_id": doc_id,
+                        "is_memory_record": True,
+                    },
+                    uri,
+                )
+        except MemoryRebuildingError:
+            return 0, "记忆重建进行中，请稍后重试"
+        except Exception as exc:
+            logger.warning(
+                "[简单长期记忆] 删除托管记忆失败: error_type=%s", type(exc).__name__
+            )
+            return 0, "删除记忆失败，请重试"
+        if deleted != 1:
+            return 0, "记忆不存在或已被删除"
+        return deleted, None
 
     async def _update_memory_metadata_atomic(
         self,
@@ -4134,17 +4285,21 @@ class MemoryManager:
     async def get_memory_detail(
         self, event: AstrMessageEvent, uri: str
     ) -> dict[str, Any] | None:
-        """读取单条记忆详情与双向一跳关联；非管理员仅返回可见活跃端点。"""
+        """读取单条记忆详情与双向一跳关联；普通用户可查看本人已废弃 personal 以便恢复。"""
         uri = str(uri or "").strip()
         if not uri:
             return None
         is_admin = event.is_admin()
-        records = await self.get_memories_by_uris([uri], include_deprecated=is_admin)
+        records = await self.get_memories_by_uris([uri], include_deprecated=True)
         memory = records.get(uri)
         if memory is None:
             return None
         if not is_admin and not self._is_memory_visible(event, memory):
-            return None
+            meta = memory["metadata"]
+            if not (
+                meta.get("deprecated") and self._can_user_mutate_personal(event, meta)
+            ):
+                return None
 
         outgoing: list[dict[str, Any]] = []
         incoming: list[dict[str, Any]] = []
