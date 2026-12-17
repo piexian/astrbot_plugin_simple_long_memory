@@ -494,6 +494,23 @@ class StoreMemoryDedupTests(RealStackTestCase):
             (True, True),
         )
 
+    async def test_concurrent_same_uri_store_creates_one_record(self):
+        await self.start_stack(with_decision=False)
+        event = real_message_event(umo="qq:FriendMessage:u1", sender_id="u1")
+        uris = await asyncio.gather(
+            *[
+                self.mgr.store_memory(
+                    event, "用户喜欢手冲咖啡", "facts", uri="facts://same"
+                )
+                for _ in range(3)
+            ]
+        )
+        self.assertEqual(set(uris), {"facts://same"})
+        docs = await self.mgr.vec_db.document_storage.get_documents(
+            metadata_filters={"uri": "facts://same"}, limit=10
+        )
+        self.assertEqual(len(docs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

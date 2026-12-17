@@ -23,6 +23,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from astrbot.api import logger
 
@@ -272,6 +273,7 @@ class MemoryManager:
         self._pending_writes: list[dict[str, Any]] = []  # 重建期间暂存的写入
         self._pending_writes_lock = asyncio.Lock()
         self._flush_lock = asyncio.Lock()
+        self._uri_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # KV 持久化回调（由 Star 插件注入）
         self._kv_put = kv_put
         self._kv_get = kv_get
@@ -923,7 +925,10 @@ class MemoryManager:
             )
             return True
         except Exception as e:
-            logger.warning(f"[简单长期记忆] KB 文档记录修复失败: {doc_id}, {e}")
+            logger.warning(
+                f"[简单长期记忆] KB 文档记录修复失败: {doc_id}, error_type=%s",
+                type(e).__name__,
+            )
             return False
 
     async def _find_memory_doc_by_uri(
@@ -943,6 +948,9 @@ class MemoryManager:
             limit=1,
         )
         return docs[0] if docs else None
+
+    def _uri_lock(self, uri: str) -> asyncio.Lock:
+        return self._uri_locks.setdefault(uri, asyncio.Lock())
 
     async def _find_uri_doc(
         self, kb_helper: KBHelper, uri: str
@@ -1540,57 +1548,62 @@ class MemoryManager:
             if extra_metadata:
                 metadata.update(extra_metadata)
 
-            existing = await self._find_uri_doc(self._kb_helper, uri)
-            if existing and self._matches_uri_doc(
-                existing, metadata, content, self._kb_helper.kb.kb_id
-            ):
-                logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
-                return uri
-            if existing:
-                uri = str(MemoryURI.generate(domain))
-                metadata["uri"] = uri
-                logger.debug(f"[简单长期记忆] URI 冲突，已重新生成: {uri}")
+            async with self._uri_lock(uri):
+                existing = await self._find_uri_doc(self._kb_helper, uri)
+                if existing and self._matches_uri_doc(
+                    existing, metadata, content, self._kb_helper.kb.kb_id
+                ):
+                    logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
+                    return uri
+                if existing:
+                    uri = str(MemoryURI.generate(domain))
+                    metadata["uri"] = uri
+                    logger.debug(f"[简单长期记忆] URI 冲突，已重新生成: {uri}")
 
-            # 生成 KB 文档 ID 并关联到向量条目
-            doc_id = str(uuid.uuid4())
-            metadata["kb_doc_id"] = doc_id
-            metadata["kb_id"] = self._kb_helper.kb.kb_id
-            metadata["chunk_index"] = 0
-            metadata["is_memory_record"] = True
+                # 生成 KB 文档 ID 并关联到向量条目
+                doc_id = str(uuid.uuid4())
+                metadata["kb_doc_id"] = doc_id
+                metadata["kb_id"] = self._kb_helper.kb.kb_id
+                metadata["chunk_index"] = 0
+                metadata["is_memory_record"] = True
 
-            # 格式化内容
-            formatted_content = format_memory_content(content, metadata)
+                # 格式化内容
+                formatted_content = format_memory_content(content, metadata)
 
-            # 存储到向量数据库
-            await self.vec_db.insert(
-                content=formatted_content,
-                metadata=metadata,
-                id=doc_id,
-            )
-
-            logger.debug(
-                "[简单长期记忆] 存储向量完成: uri=%s, doc_id=%s, kb_id=%s, "
-                "formatted_content_len=%s",
-                uri,
-                doc_id,
-                metadata["kb_id"],
-                len(formatted_content),
-            )
-
-            # 注册为 KB 文档（界面可见）
-            kb_registered = False
-            try:
-                await self._register_kb_document(doc_id, uri, len(formatted_content))
-                await self._sync_kb_stats()
-                kb_registered = True
+                # 存储到向量数据库
+                await self.vec_db.insert(
+                    content=formatted_content,
+                    metadata=metadata,
+                    id=doc_id,
+                )
                 logger.debug(
-                    "[简单长期记忆] 存储 KB 注册完成: uri=%s, doc_id=%s",
+                    "[简单长期记忆] 存储向量完成: uri=%s, doc_id=%s, kb_id=%s, "
+                    "formatted_content_len=%s",
                     uri,
                     doc_id,
+                    metadata["kb_id"],
+                    len(formatted_content),
                 )
-            except Exception as e:
-                logger.warning(f"[简单长期记忆] KB 文档注册失败（不影响记忆功能）: {e}")
 
+                # 注册为 KB 文档（界面可见）
+                kb_registered = False
+                try:
+                    await self._register_kb_document(
+                        doc_id, uri, len(formatted_content)
+                    )
+                    await self._sync_kb_stats()
+                    kb_registered = True
+                    logger.debug(
+                        "[简单长期记忆] 存储 KB 注册完成: uri=%s, doc_id=%s",
+                        uri,
+                        doc_id,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[简单长期记忆] KB 文档注册失败（不影响记忆功能）: "
+                        "error_type=%s",
+                        type(e).__name__,
+                    )
             logger.debug(
                 "[简单长期记忆] 存储完成: uri=%s, doc_id=%s, kb_registered=%s",
                 uri,
@@ -1674,6 +1687,22 @@ class MemoryManager:
         new_disclosure: str | None = None,
         updated_by: str = "user",
     ) -> str:
+        """替换记忆内容，在旧 URI 锁内校验快照后再执行。"""
+        old_uri = str(old_metadata.get("uri") or "")
+        if not old_uri or not old_metadata.get("kb_doc_id"):
+            raise RuntimeError("replace 失败：旧记忆缺少可定位的 URI 或 kb_doc_id")
+        async with self._uri_lock(old_uri):
+            return await self._replace_memory_locked(
+                old_metadata, new_content, new_disclosure, updated_by
+            )
+
+    async def _replace_memory_locked(
+        self,
+        old_metadata: dict[str, Any],
+        new_content: str,
+        new_disclosure: str | None = None,
+        updated_by: str = "user",
+    ) -> str:
         """替换记忆内容，完整保留原始租户/作用域/归属元数据。
 
         与 store_memory 不同，此方法不从 event 重建 owner/session/UMO，
@@ -1694,6 +1723,21 @@ class MemoryManager:
         old_domain = old_metadata.get("domain", "facts")
         old_uri = old_metadata.get("uri", "")
         await self.ensure_kb_ready()
+        active_docs = await self.vec_db.document_storage.get_documents(
+            metadata_filters={
+                "uri": old_uri,
+                "is_memory_record": True,
+                "deprecated": False,
+            },
+            limit=1,
+        )
+        if not active_docs:
+            raise RuntimeError("replace 失败：旧记忆不存在或已失效，请重新读取后再更新")
+        current_meta = _safe_parse_metadata(active_docs[0].get("metadata", {}))
+        if str(current_meta.get("kb_doc_id") or "") != str(
+            old_metadata.get("kb_doc_id") or ""
+        ) or current_meta.get("version", 1) != old_metadata.get("version", 1):
+            raise RuntimeError("replace 失败：旧记忆已变更，请重新读取后再更新")
         new_uri = str(MemoryURI.generate(old_domain))
         new_doc_id = str(uuid.uuid4())
         existing_replacement = []
@@ -1752,17 +1796,20 @@ class MemoryManager:
 
         # 注册 KB 文档
         try:
-            await self._register_kb_document(
+            if await self._ensure_kb_document(
                 new_doc_id, new_uri, len(formatted_content)
-            )
-            await self._sync_kb_stats()
-            logger.debug(
-                "[简单长期记忆] 替换新 KB 注册完成: new_uri=%s, new_doc_id=%s",
-                new_uri,
-                new_doc_id,
-            )
+            ):
+                await self._sync_kb_stats()
+                logger.debug(
+                    "[简单长期记忆] 替换新 KB 注册完成: new_uri=%s, new_doc_id=%s",
+                    new_uri,
+                    new_doc_id,
+                )
         except Exception as e:
-            logger.warning(f"[简单长期记忆] replace KB 文档注册失败: {e}")
+            logger.warning(
+                "[简单长期记忆] replace KB 文档注册失败: error_type=%s",
+                type(e).__name__,
+            )
 
         # 删除旧记录（向量 + KB 文档）
         # 删除旧向量失败时中止，避免数据不一致
