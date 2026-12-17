@@ -63,6 +63,11 @@ except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.p
     from review_views import collect_review_uris, review_op_stale_reason
 
 
+VALID_RUN_STAGES = frozenset(
+    {"purge", "extract", "organizer", "analyst", "reviewer", "cycle"}
+)
+
+
 @dataclass
 class AgentManifest:
     """Agent 输出的结构化操作清单。"""
@@ -202,6 +207,7 @@ class MaintenanceRunner:
         config: dict[str, Any],
         kv_put: Any = None,
         kv_get: Any = None,
+        review_lock: asyncio.Lock | None = None,
     ) -> None:
         self._context = context
         self._memory_mgr = memory_mgr
@@ -210,8 +216,8 @@ class MaintenanceRunner:
         self._kv_put = kv_put
         self._kv_get = kv_get
         self._running = False
-        # 执行阶段与人工审批共用的互斥锁：
-        # run_cycle 阶段 4 与 /memory review approve 都会写记忆存储，必须互斥
+        # 执行阶段与人工审批共用 _review_lock -> _op_lock 顺序，避免并发写竞态与丢写
+        self._review_lock = review_lock or asyncio.Lock()
         self._op_lock = asyncio.Lock()
         # 最近一次提取 manifest（供 _run_reviewer 并入审核流，见 run_cycle）
         self._extract_manifest_for_review: AgentManifest | None = None
@@ -273,12 +279,23 @@ class MaintenanceRunner:
             "verification_budget_skipped": needed - executed,
         }
 
-    async def run_cycle(self, *, dry_run: bool = False) -> MaintenanceReport:
-        """执行一次完整整理周期；dry_run 时不执行阶段 4 写入。"""
+    async def run_cycle(
+        self,
+        *,
+        dry_run: bool = False,
+        stage: str = "cycle",
+        purge_after_days: int | None = None,
+    ) -> MaintenanceReport:
+        """执行整理周期或指定单阶段；dry_run 时不执行阶段 4 写入。"""
+        normalized = stage.strip().lower()
+        if normalized not in VALID_RUN_STAGES:
+            valid = ", ".join(sorted(VALID_RUN_STAGES))
+            raise ValueError(f"未知整理阶段: {stage}（合法值: {valid}）")
+        if self._memory_mgr.is_rebuilding:
+            raise RuntimeError("memory rebuild in progress")
         if self._running:
             logger.warning("[简单长期记忆] 整理周期已在运行，跳过")
             raise RuntimeError("maintenance cycle already running")
-
         self._running = True
         session_id = f"maint-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
         report = MaintenanceReport(session_id=session_id, dry_run=dry_run)
@@ -304,9 +321,26 @@ class MaintenanceRunner:
                 self._config.get("maintenance_max_llm_calls", 50),
                 self._config.get("maintenance_max_ops_per_cycle", 100),
             )
+            reviewer_cfg = self._config.get("maintenance_reviewer_enabled", True)
+            if normalized == "cycle":
+                run_purge = self._config.get("auto_purge_enabled", True)
+                run_extract = self._config.get("maintenance_extract_enabled", True)
+                run_organizer = self._config.get("maintenance_organizer_enabled", True)
+                run_analyst = self._config.get("maintenance_analyst_enabled", True)
+                run_reviewer = reviewer_cfg
+            else:
+                run_purge = normalized == "purge"
+                run_extract = normalized == "extract"
+                run_organizer = normalized in ("organizer", "reviewer")
+                run_analyst = normalized in ("analyst", "reviewer")
+                run_reviewer = normalized == "reviewer" or (
+                    normalized in ("extract", "organizer", "analyst") and reviewer_cfg
+                )
             # ── 阶段 0: purge（纯逻辑，无 LLM）──
-            if self._config.get("auto_purge_enabled", True):
-                purge_days = self._config.get("auto_purge_after_days", 7)
+            if run_purge:
+                purge_days = purge_after_days or self._config.get(
+                    "auto_purge_after_days", 7
+                )
                 try:
                     purge_result = await self._memory_mgr.purge_deprecated(
                         after_days=purge_days, dry_run=dry_run
@@ -323,7 +357,7 @@ class MaintenanceRunner:
                     report.errors.append(f"purge: {type(e).__name__}")
 
             # ── 阶段 0.5: extract（分段员切对话块 + 整理师提取记忆）──
-            if self._config.get("maintenance_extract_enabled", True):
+            if run_extract:
                 try:
                     report.extract_manifest = await self._run_extraction(
                         dry_run=dry_run
@@ -332,7 +366,7 @@ class MaintenanceRunner:
                     report.errors.append(f"extract: {type(e).__name__}")
 
             # ── 阶段 1: organizer（整理师）──
-            if self._config.get("maintenance_organizer_enabled", True):
+            if run_organizer:
                 try:
                     report.organizer_manifest = await self._run_organizer(
                         refusals=refusals
@@ -341,7 +375,7 @@ class MaintenanceRunner:
                     report.errors.append(f"organizer: {type(e).__name__}")
 
             # ── 阶段 2: analyst（分析师）──
-            if self._config.get("maintenance_analyst_enabled", True):
+            if run_analyst:
                 try:
                     report.analyst_manifest = await self._run_analyst(
                         refusals=refusals,
@@ -353,7 +387,7 @@ class MaintenanceRunner:
                     report.errors.append(f"analyst: {type(e).__name__}")
 
             # ── 阶段 3: reviewer（审核员）──
-            if self._config.get("maintenance_reviewer_enabled", True):
+            if run_reviewer:
                 try:
                     # extract 操作并入审核流头部；经实例属性传递以保持
                     # _run_reviewer(organizer, analyst) 调用签名不变
@@ -393,9 +427,11 @@ class MaintenanceRunner:
             # ── 阶段 4: Host 执行（根据审核结果执行操作）──
             if dry_run:
                 logger.info("[简单长期记忆] 整理 dry-run 完成，跳过阶段 4 写入")
-            else:
-                await self._execute_operations(report)
-
+            elif normalized != "purge":
+                async with self._review_lock:
+                    await self._execute_operations(
+                        report, reviewer_enabled=run_reviewer
+                    )
         except Exception as e:
             report.errors.append(f"cycle: {type(e).__name__}")
         finally:
@@ -537,11 +573,12 @@ class MaintenanceRunner:
         )
         return result
 
-    async def _execute_operations(self, report: MaintenanceReport) -> None:
-        """阶段 4：按审核结果执行操作。
-
-        与人工审批（execute_approved）共用 _op_lock，避免与审批路径并发写竞态。
-        """
+    async def _execute_operations(
+        self, report: MaintenanceReport, *, reviewer_enabled: bool | None = None
+    ) -> None:
+        """阶段 4：按审核结果执行操作；未显式传入 reviewer_enabled 时沿用配置。"""
+        if reviewer_enabled is None:
+            reviewer_enabled = self._config.get("maintenance_reviewer_enabled", True)
         async with self._op_lock:
             executed = 0
             skipped = 0
@@ -566,8 +603,6 @@ class MaintenanceRunner:
                     f"{max_ops}，超出部分本周期跳过（下周期会重新评估）"
                 )
                 all_operations = all_operations[:max_ops]
-
-            reviewer_enabled = self._config.get("maintenance_reviewer_enabled", True)
             logger.debug(
                 "[简单长期记忆] 执行阶段输入: operations=%s, reviewer_enabled=%s, "
                 "verdicts=%s, max_ops=%s",

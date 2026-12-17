@@ -51,7 +51,12 @@ from .maintenance.memory_gate import (
     MemoryGate,
 )
 from .maintenance.realtime_inbox import RealtimeBatch, RealtimeWindows
-from .maintenance.runner import _MaintenanceEvent, format_extract_counts
+from .maintenance.runner import (
+    VALID_RUN_STAGES,
+    MaintenanceReport,
+    _MaintenanceEvent,
+    format_extract_counts,
+)
 from .maintenance.scheduler import MaintenanceScheduler
 from .memory_manager import (
     MemoryManager,
@@ -788,6 +793,17 @@ def _get_confirmation_waiters(plugin: Any) -> set[SessionWaiter]:
     return waiters
 
 
+def _review_item_fingerprint(item: dict[str, Any]) -> str:
+    """计算待审项 ID 与操作的规范化指纹，用于批量审批前复核状态。"""
+    raw = json.dumps(
+        {"id": item.get("id"), "op": item.get("op")},
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 _SUBAGENT_RESULTS_REMINDER_RE = re.compile(
     r"<system_reminder>\s*\[Subagent results\][\s\S]*?</system_reminder>",
     re.IGNORECASE,
@@ -1362,6 +1378,7 @@ class MemoryPlugin(Star):
             config=self.config,
             kv_put=self.put_kv_data,
             kv_get=self.get_kv_data,
+            review_lock=self._review_lock,
         )
         await self._scheduler.start()
 
@@ -2566,6 +2583,24 @@ class MemoryPlugin(Star):
             return
         yield event.plain_result(await self._run_maintenance_test(stage))
 
+    @memory_group.command("run")
+    async def cmd_run(self, event: AstrMessageEvent):
+        """真实执行后台阶段（管理员） /memory run <purge|extract|organizer|analyst|reviewer|cycle>"""
+        if not event.is_admin():
+            yield event.plain_result("该操作需要管理员权限")
+            return
+        parsed, err = _parse_strict_options(_parse_command_args(event, "memory run"))
+        if err:
+            yield event.plain_result(err)
+            return
+        stage = parsed["positional"]
+        if not stage or len(stage.split()) > 1:
+            yield event.plain_result(
+                "用法: /memory run <purge|extract|organizer|analyst|reviewer|cycle>"
+            )
+            return
+        yield event.plain_result(await self._run_maintenance_stage(event, stage))
+
     @memory_group.command("forget")
     async def cmd_forget(self, event: AstrMessageEvent):
         """删除记忆 /memory forget <uri> [--user <id>]"""
@@ -3510,7 +3545,7 @@ class MemoryPlugin(Star):
 
     @memory_group.command("review")
     async def cmd_review(self, event: AstrMessageEvent):
-        """争议审查 /memory review [list|detail|approve|reject|clear] [id]"""
+        """争议审查 /memory review [list|detail [id]|approve <id>|reject <id>|approve-all|clear]"""
         if not event.is_admin():
             yield event.plain_result("仅管理员可用")
             return
@@ -3556,6 +3591,7 @@ class MemoryPlugin(Star):
                 )
             lines.append("\n/memory review detail <id> 查看详情")
             lines.append("/memory review approve <id> 批准")
+            lines.append("/memory review approve-all 全部批准")
             lines.append("/memory review reject <id> 废案")
             lines.append("/memory review clear 清空")
             text = "\n".join(lines)
@@ -3640,19 +3676,21 @@ class MemoryPlugin(Star):
                 _resolved,
             ) = await self._decide_review_item(action, target_id)
             yield event.plain_result(feedback)
+        elif action == "approve-all":
+            if len(args) > 1:
+                yield event.plain_result("用法: /memory review approve-all")
+                return
+            async for chunk in self._approve_all_pending_review(event):
+                yield chunk
         else:
             yield event.plain_result(
-                "用法: /memory review [list|detail [id]|approve <id>|reject <id>|clear]"
+                "用法: /memory review [list|detail [id]|approve <id>|reject <id>|approve-all|clear]"
             )
 
     async def _decide_review_item(
         self, action: str, target_id: int
     ) -> tuple[str, list[dict[str, Any]], int | None, int, dict[str, dict[str, Any]]]:
-        """裁决一条待审项，返回 (反馈文本, 最新待审列表, 建议下一选中 ID, 溢出数, 已解析记忆)。
-
-        approve 复用 runner.execute_approved，与后台周期阶段互斥；
-        引用记忆已删除或已废弃时自动标记 expired 移出待审，其余执行失败保留 pending 可重试。
-        """
+        """裁决一条待审项；approve 复用 runner.execute_approved，失败保留待审可重试。"""
         async with self._review_lock:
             queue = await self.get_kv_data("maintenance_pending_review", None) or []
             overflow = (
@@ -3663,39 +3701,78 @@ class MemoryPlugin(Star):
                 queue = []
             if not isinstance(overflow, list):
                 overflow = []
-            pending = [
+            return await self._decide_review_item_locked(
+                action, target_id, queue, overflow
+            )
+
+    async def _decide_review_item_locked(
+        self,
+        action: str,
+        target_id: int,
+        queue: list[dict[str, Any]],
+        overflow: list[dict[str, Any]],
+    ) -> tuple[str, list[dict[str, Any]], int | None, int, dict[str, dict[str, Any]]]:
+        """在已持有 _review_lock 时裁决单条待审项，供单条与 approve-all 复用。"""
+        pending = [
+            q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+        ]
+        found = next((q for q in pending if q.get("id") == target_id), None)
+        if found is None:
+            (
+                kept_overflow,
+                resolved,
+                pruned_queue,
+                pruned_overflow,
+            ) = await self._prune_stale_review_locked(queue, overflow)
+            if pruned_queue:
+                await self.put_kv_data("maintenance_pending_review", queue)
+            if pruned_overflow:
+                await self.put_kv_data(
+                    "maintenance_pending_review_overflow", kept_overflow
+                )
+            remaining = [
                 q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
             ]
-            found = next((q for q in pending if q.get("id") == target_id), None)
-            if found is None:
-                (
-                    kept_overflow,
-                    resolved,
-                    pruned_queue,
-                    pruned_overflow,
-                ) = await self._prune_stale_review_locked(queue, overflow)
-                if pruned_queue:
-                    await self.put_kv_data("maintenance_pending_review", queue)
-                if pruned_overflow:
-                    await self.put_kv_data(
-                        "maintenance_pending_review_overflow", kept_overflow
-                    )
-                remaining = [
-                    q
-                    for q in queue
-                    if isinstance(q, dict) and q.get("status") == "pending"
-                ]
-                fallback_id = remaining[0].get("id") if remaining else None
-                return (
-                    f"未找到待审项 #{target_id}（可能已被处理）",
-                    remaining,
-                    fallback_id,
-                    len(kept_overflow),
-                    resolved,
-                )
+            fallback_id = remaining[0].get("id") if remaining else None
+            return (
+                f"未找到待审项 #{target_id}（可能已被处理）",
+                remaining,
+                fallback_id,
+                len(kept_overflow),
+                resolved,
+            )
 
-            if action == "reject":
-                found["status"] = "rejected"
+        if action == "reject":
+            found["status"] = "rejected"
+            (
+                kept_overflow,
+                resolved,
+                _pruned_queue,
+                pruned_overflow,
+            ) = await self._prune_stale_review_locked(queue, overflow)
+            await self.put_kv_data("maintenance_pending_review", queue)
+            if pruned_overflow:
+                await self.put_kv_data(
+                    "maintenance_pending_review_overflow", kept_overflow
+                )
+            remaining = [
+                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+            ]
+            next_id = _next_review_selection(pending, target_id, remaining)
+            return (
+                f"🚫 #{target_id} 已废案",
+                remaining,
+                next_id,
+                len(kept_overflow),
+                resolved,
+            )
+
+        # 批准前先校验关联记忆是否仍有效，避免已删除/已废弃目标反复执行失败卡在待审队列
+        pre_resolved = await self._fetch_review_memories([found])
+        if pre_resolved is not None:
+            stale_reason = review_op_stale_reason(found.get("op"), pre_resolved)
+            if stale_reason:
+                found["status"] = "expired"
                 (
                     kept_overflow,
                     resolved,
@@ -3713,101 +3790,168 @@ class MemoryPlugin(Star):
                     if isinstance(q, dict) and q.get("status") == "pending"
                 ]
                 next_id = _next_review_selection(pending, target_id, remaining)
+                reason_text = (
+                    "已不存在" if stale_reason == "missing" else "已处于废弃状态"
+                )
                 return (
-                    f"🚫 #{target_id} 已废案",
+                    f"#{target_id} 引用的记忆{reason_text}，已自动清理",
                     remaining,
                     next_id,
                     len(kept_overflow),
                     resolved,
                 )
 
-            # 批准前先校验关联记忆是否仍有效，避免已删除/已废弃目标反复执行失败卡在待审队列
-            pre_resolved = await self._fetch_review_memories([found])
-            if pre_resolved is not None:
-                stale_reason = review_op_stale_reason(found.get("op"), pre_resolved)
-                if stale_reason:
-                    found["status"] = "expired"
-                    (
-                        kept_overflow,
-                        resolved,
-                        _pruned_queue,
-                        pruned_overflow,
-                    ) = await self._prune_stale_review_locked(queue, overflow)
-                    await self.put_kv_data("maintenance_pending_review", queue)
-                    if pruned_overflow:
-                        await self.put_kv_data(
-                            "maintenance_pending_review_overflow", kept_overflow
-                        )
-                    remaining = [
-                        q
-                        for q in queue
-                        if isinstance(q, dict) and q.get("status") == "pending"
-                    ]
-                    next_id = _next_review_selection(pending, target_id, remaining)
-                    reason_text = (
-                        "已不存在" if stale_reason == "missing" else "已处于废弃状态"
-                    )
-                    return (
-                        f"#{target_id} 引用的记忆{reason_text}，已自动清理",
-                        remaining,
-                        next_id,
-                        len(kept_overflow),
-                        resolved,
-                    )
-
-            runner = self._scheduler.runner if self._scheduler else None
-            if not runner:
-                resolved = await self._resolve_review_memories(pending)
-                return (
-                    f"⚠️ #{target_id} 调度器未运行，无法执行",
-                    pending,
-                    target_id,
-                    len(overflow),
-                    resolved,
-                )
-            try:
-                ok = await runner.execute_approved(found.get("op", {}))
-            except Exception as e:
-                resolved = await self._resolve_review_memories(pending)
-                return (
-                    f"⚠️ #{target_id} 执行异常: {e}",
-                    pending,
-                    target_id,
-                    len(overflow),
-                    resolved,
-                )
-            if not ok:
-                resolved = await self._resolve_review_memories(pending)
-                return (
-                    f"⚠️ #{target_id} 执行失败，条目保留待审可重试",
-                    pending,
-                    target_id,
-                    len(overflow),
-                    resolved,
-                )
-            found["status"] = "approved"
-            (
-                kept_overflow,
-                resolved,
-                _pruned_queue,
-                pruned_overflow,
-            ) = await self._prune_stale_review_locked(queue, overflow)
-            await self.put_kv_data("maintenance_pending_review", queue)
-            if pruned_overflow:
-                await self.put_kv_data(
-                    "maintenance_pending_review_overflow", kept_overflow
-                )
-            remaining = [
-                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
-            ]
-            next_id = _next_review_selection(pending, target_id, remaining)
+        runner = self._scheduler.runner if self._scheduler else None
+        if not runner:
+            resolved = await self._resolve_review_memories(pending)
             return (
-                f"✅ #{target_id} 已批准并执行",
-                remaining,
-                next_id,
-                len(kept_overflow),
+                f"⚠️ #{target_id} 调度器未运行，无法执行",
+                pending,
+                target_id,
+                len(overflow),
                 resolved,
             )
+        try:
+            ok = await runner.execute_approved(found.get("op", {}))
+        except Exception as e:
+            resolved = await self._resolve_review_memories(pending)
+            return (
+                f"⚠️ #{target_id} 执行异常: {type(e).__name__}",
+                pending,
+                target_id,
+                len(overflow),
+                resolved,
+            )
+        if not ok:
+            resolved = await self._resolve_review_memories(pending)
+            return (
+                f"⚠️ #{target_id} 执行失败，条目保留待审可重试",
+                pending,
+                target_id,
+                len(overflow),
+                resolved,
+            )
+        found["status"] = "approved"
+        (
+            kept_overflow,
+            resolved,
+            _pruned_queue,
+            pruned_overflow,
+        ) = await self._prune_stale_review_locked(queue, overflow)
+        await self.put_kv_data("maintenance_pending_review", queue)
+        if pruned_overflow:
+            await self.put_kv_data("maintenance_pending_review_overflow", kept_overflow)
+        remaining = [
+            q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+        ]
+        next_id = _next_review_selection(pending, target_id, remaining)
+        return (
+            f"✅ #{target_id} 已批准并执行",
+            remaining,
+            next_id,
+            len(kept_overflow),
+            resolved,
+        )
+
+    async def _approve_all_pending_review(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[Any, None]:
+        """预览全量 pending 快照并确认后批量批准；不持锁等待，变化即拒绝。"""
+        if not event.is_admin():
+            yield event.plain_result("该操作需要管理员权限")
+            return
+        if self._scheduler is None:
+            yield event.plain_result("后台调度器未运行，无法执行审批")
+            return
+
+        def pending_snapshot(items: list[Any]) -> list[tuple[int, str]]:
+            return [
+                (item["id"], _review_item_fingerprint(item))
+                for item in items
+                if isinstance(item, dict)
+                and item.get("status") == "pending"
+                and isinstance(item.get("id"), int)
+            ]
+
+        async with self._review_lock:
+            queue = await self.get_kv_data("maintenance_pending_review", None) or []
+            if not isinstance(queue, list):
+                queue = []
+            snapshot = pending_snapshot(queue)
+        if not snapshot:
+            yield event.plain_result("当前无待审条目")
+            return
+        if len({item_id for item_id, _ in snapshot}) != len(snapshot):
+            yield event.plain_result("待审队列存在重复 ID，请先清理后再批量审批")
+            return
+        preview_lines = [
+            "[批量审批确认]",
+            f"  待审条目: {len(snapshot)} 条（不含溢出）",
+        ]
+        for item_id, _ in snapshot[:10]:
+            preview_lines.append(f"  - #{item_id}")
+        if len(snapshot) > 10:
+            preview_lines.append(f"  - 其余 {len(snapshot) - 10} 条")
+        preview_lines.append(
+            f"  请在 {CONFIRMATION_TIMEOUT_SECONDS} 秒内发送“确认”执行，发送“取消”放弃"
+        )
+        yield event.plain_result("\n".join(preview_lines))
+
+        confirmation = await _wait_for_confirmation(
+            event, _get_confirmation_waiters(self)
+        )
+        if confirmation.status == "timeout":
+            yield event.plain_result("确认超时，操作未执行")
+            return
+        if confirmation.status == "busy":
+            yield event.plain_result("已有待确认操作，请先发送“确认”或“取消”")
+            return
+        if confirmation.status != "confirmed":
+            yield event.plain_result("操作已取消，未审批任何条目")
+            return
+        if not (confirmation.event and confirmation.event.is_admin()):
+            yield event.plain_result("该操作需要管理员权限")
+            return
+
+        async with self._review_lock:
+            queue = await self.get_kv_data("maintenance_pending_review", None) or []
+            overflow = (
+                await self.get_kv_data("maintenance_pending_review_overflow", None)
+                or []
+            )
+            if not isinstance(queue, list):
+                queue = []
+            if not isinstance(overflow, list):
+                overflow = []
+            current_snapshot = pending_snapshot(queue)
+            if (
+                len({item_id for item_id, _ in current_snapshot})
+                != len(current_snapshot)
+                or current_snapshot != snapshot
+            ):
+                result_text = "待审队列已变化，请重新预览确认"
+            else:
+                for item_id, _ in snapshot:
+                    await self._decide_review_item_locked(
+                        "approve", item_id, queue, overflow
+                    )
+                final_status = {
+                    item["id"]: item.get("status")
+                    for item in queue
+                    if isinstance(item, dict) and isinstance(item.get("id"), int)
+                }
+                approved = sum(
+                    final_status.get(item_id) == "approved" for item_id, _ in snapshot
+                )
+                failed = sum(
+                    final_status.get(item_id) == "pending" for item_id, _ in snapshot
+                )
+                invalidated = len(snapshot) - approved - failed
+                result_text = (
+                    f"批量审批完成: 成功 {approved}，失效 {invalidated}，"
+                    f"失败 {failed}（保留待审）"
+                )
+        yield event.plain_result(result_text)
 
     @staticmethod
     def _parse_optional_review_id(data: Any) -> int | None:
@@ -4315,6 +4459,82 @@ class MemoryPlugin(Star):
             "  结论: " + ("全部通过" if hit else "召回异常，请检查 embedding 配置")
         )
         return "\n".join(report)
+
+    async def _run_maintenance_stage(self, event: AstrMessageEvent, stage: str) -> str:
+        """管理员真实执行指定后台阶段，供命令与管理员工具复用。"""
+        if not event.is_admin():
+            return "该操作需要管理员权限"
+        if err := _ensure_initialized(self.memory_mgr):
+            return err
+        normalized = stage.strip().lower()
+        if normalized not in VALID_RUN_STAGES:
+            valid = ", ".join(sorted(VALID_RUN_STAGES))
+            return f"无效阶段: {stage}（合法值: {valid}）"
+        if self.memory_mgr.is_rebuilding:
+            return "记忆重建进行中，请稍后重试"
+        if self._scheduler is None:
+            await self._start_scheduler()
+        if self._scheduler is None:
+            return "后台调度器不可用，请检查知识库连接"
+        runner = self._scheduler.runner
+        if runner._running:
+            return "后台整理任务正在运行，请稍后重试"
+        try:
+            report = await runner.run_cycle(stage=normalized)
+        except Exception as exc:
+            busy = runner._running
+            logger.warning(
+                "[简单长期记忆] 手动阶段执行失败: stage=%s, busy=%s, error_type=%s",
+                normalized,
+                busy,
+                type(exc).__name__,
+            )
+            if busy:
+                return "后台整理任务正在运行，请稍后重试"
+            return f"执行失败: {type(exc).__name__}"
+        return self._format_maintenance_run_report(normalized, report)
+
+    @staticmethod
+    def _format_maintenance_run_report(stage: str, report: MaintenanceReport) -> str:
+        """只回显执行计数、模型调用和阶段错误，不回显正文或异常内容。"""
+        lines = [f"[后台整理执行: {stage}]", "  模式: 真实写入"]
+        if report.purge_result:
+            lines.append(
+                f"  purge: 清理 {report.purge_result.get('purged', 0)}，"
+                f"关联清理 {report.purge_result.get('links_cleaned', 0)}，"
+                f"失败 {report.purge_result.get('failed', 0)}"
+            )
+        for name, manifest in (
+            ("extract", report.extract_manifest),
+            ("organizer", report.organizer_manifest),
+            ("analyst", report.analyst_manifest),
+        ):
+            if manifest is not None:
+                count = len(manifest.operations) if manifest.parsed else 0
+                parsed = "成功" if manifest.parsed else "失败"
+                lines.append(f"  {name}: 提案 {count}，解析 {parsed}")
+        if report.reviewer_verdicts or stage != "purge":
+            approved = sum(
+                v.get("verdict") == "approve" for v in report.reviewer_verdicts
+            )
+            rejected = sum(
+                v.get("verdict") == "reject" for v in report.reviewer_verdicts
+            )
+            lines.append(
+                f"  reviewer: 裁决 {len(report.reviewer_verdicts)}"
+                f"（通过 {approved}，拒绝 {rejected}）"
+            )
+        if stage != "purge":
+            lines.append(
+                f"  执行: 成功 {report.executed_ops}，"
+                f"跳过 {report.skipped_ops}，失败 {report.failed_ops}"
+            )
+            lines.append(
+                f"  模型调用: {report.llm_stats.get('calls', 0)}，"
+                f"错误 {report.llm_stats.get('errors', 0)}"
+            )
+        lines.append(f"  阶段错误: {report.stage_errors}")
+        return "\n".join(lines)
 
     async def _run_maintenance_test(self, stage: str) -> str:
         """运行后台阶段 dry-run，并只返回计数摘要。"""

@@ -473,6 +473,76 @@ class MemoryCommandTests(_PluginCase):
         self.assertIn("  待审: 2（含溢出）\n", stats)
         self.assertIn("  待审溢出: 1\n", stats)
 
+    async def test_run_purge_and_review_approve_all(self):
+        await self.plugin._start_scheduler()
+        admin = {"sender": "admin", "admin": True}
+        await self.seed_record(
+            "facts://expired",
+            "过期废弃",
+            deprecated=True,
+            deprecated_at="2000-01-01T00:00:00+00:00",
+            kb_id=self.mgr._kb_helper.kb.kb_id,
+            kb_doc_id="doc-facts://expired",
+        )
+        dry = await self.cmd(
+            "cmd_test", _event(**admin, message_str="memory test purge")
+        )
+        self.assertIn("实际清理 0", dry[-1])
+        self.assertEqual(
+            (await self.doc_meta("facts://expired"))["uri"], "facts://expired"
+        )
+        self.assertEqual(
+            await self.cmd("cmd_run", _event(message_str="memory run purge")),
+            ["该操作需要管理员权限"],
+        )
+        ran = await self.cmd("cmd_run", _event(**admin, message_str="memory run purge"))
+        self.assertIn("purge: 清理 1", ran[0])
+        docs = await self.mgr.vec_db.document_storage.get_documents(
+            metadata_filters={"uri": "facts://expired"}, limit=1
+        )
+        self.assertEqual(docs, [])
+
+        def make_queue(text="批量记忆"):
+            return [
+                {
+                    "id": index,
+                    "status": "pending",
+                    "op": {
+                        "type": "create",
+                        "content": f"{text}-{index}",
+                        "umo": "qq:private:admin",
+                        "scope": "personal",
+                        "subject": "admin",
+                        "domain": "facts",
+                    },
+                }
+                for index in (1, 2)
+            ]
+
+        queue = make_queue()
+        await self.plugin.put_kv_data("maintenance_pending_review", queue)
+        admin_event = _event(**admin, message_str="memory review approve-all")
+        cancelled = await self.cmd("cmd_review", admin_event, "取消")
+        self.assertEqual(cancelled[-1], "操作已取消，未审批任何条目")
+        self.assertEqual(len(await self.active_docs()), 0)
+
+        session_id = plugin_main._ConfirmationSessionFilter(admin_event).session_id
+        collector = asyncio.ensure_future(
+            collect_command_text(MemoryPlugin.cmd_review(self.plugin, admin_event))
+        )
+        await _await_session(session_id)
+        changed_queue = make_queue("被替换")
+        await self.plugin.put_kv_data("maintenance_pending_review", changed_queue)
+        await _dispatch_reply(admin_event, "确认")
+        changed = await collector
+        self.assertIn("待审队列已变化", changed[-1])
+        self.assertEqual(len(await self.active_docs()), 0)
+
+        await self.plugin.put_kv_data("maintenance_pending_review", queue)
+        done = await self.cmd("cmd_review", admin_event, "确认")
+        self.assertIn("成功 2，失效 0，失败 0", done[-1])
+        self.assertEqual(len(await self.active_docs()), 2)
+
 
 class AdministratorMemoryToolTests(_PluginCase):
     async def asyncSetUp(self):
