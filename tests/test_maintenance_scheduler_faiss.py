@@ -16,6 +16,7 @@ from astrbot_plugin_simple_long_memory.memory_manager import MemoryManager  # no
 from real_stack import EMBED_DIM, RealStackTestCase, make_memory_meta  # noqa: E402
 
 from maintenance.scheduler import (  # noqa: E402
+    MaintenanceScheduler,
     _is_in_maintenance_window,
     _next_run,
     _parse_maintenance_window,
@@ -118,6 +119,28 @@ class ActiveMemoryVectorLoadTests(RealStackTestCase):
         self.assertEqual(stats["vectors_loaded"], 1)
         self.assertEqual(stats["vectors_missing"], 1)
         self.assertEqual(stats["missing_by_reason"], {"id_not_found": 1})
+
+
+class SchedulerStartTests(RealStackTestCase):
+    async def test_invalid_purge_cron_warns_and_keeps_maintenance_cycle(self):
+        await self.start_stack(with_decision=False)
+        scheduler = MaintenanceScheduler(
+            context=self.context,
+            memory_mgr=self.mgr,
+            config={"maintenance_enabled": True, "auto_purge_cron": "invalid-cron"},
+        )
+        self.addAsyncCleanup(scheduler.stop)
+        with self.assertLogs("astrbot", "INFO") as captured:
+            await scheduler.start()
+        self.assertEqual(len(scheduler._loop_tasks), 1)
+        self.assertEqual(
+            (
+                [r.levelname for r in captured.records],
+                "memory_purge" in captured.output[0],
+                "整理周期已启动" in captured.output[1],
+            ),
+            (["WARNING", "INFO"], True, True),
+        )
 
 
 if __name__ == "__main__":

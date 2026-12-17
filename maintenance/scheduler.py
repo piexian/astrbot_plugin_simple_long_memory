@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -204,21 +205,20 @@ class MaintenanceScheduler:
         if self._config.get("auto_purge_enabled", True):
             purge_days = self._config.get("auto_purge_after_days", 7)
             purge_cron = self._config.get("auto_purge_cron", "0 5 * * *")
-            if not self._validate_cron(purge_cron, "memory_purge"):
-                return
-            task = asyncio.create_task(
-                self._loop(
-                    name="memory_purge",
-                    cron_expression=purge_cron,
-                    handler=self._run_purge,
-                    payload={"after_days": purge_days},
+            if self._validate_cron(purge_cron, "memory_purge", level=logging.WARNING):
+                task = asyncio.create_task(
+                    self._loop(
+                        name="memory_purge",
+                        cron_expression=purge_cron,
+                        handler=self._run_purge,
+                        payload={"after_days": purge_days},
+                    )
                 )
-            )
-            self._loop_tasks.add(task)
-            task.add_done_callback(self._loop_tasks.discard)
-            logger.info(
-                f"[简单长期记忆] 自动清理已启动: cron={purge_cron}, 超期={purge_days}天"
-            )
+                self._loop_tasks.add(task)
+                task.add_done_callback(self._loop_tasks.discard)
+                logger.info(
+                    f"[简单长期记忆] 自动清理已启动: cron={purge_cron}, 超期={purge_days}天"
+                )
 
         # 整理周期（完整管线：purge → extract → organizer → analyst → reviewer）
         if self._config.get("maintenance_enabled", False):
@@ -254,14 +254,19 @@ class MaintenanceScheduler:
         self._loop_tasks.clear()
         logger.info("[简单长期记忆] 后台整理调度器已停止")
 
-    def _validate_cron(self, cron_expression: str, name: str) -> bool:
+    def _validate_cron(
+        self, cron_expression: str, name: str, *, level: int = logging.ERROR
+    ) -> bool:
         """启动时预校验 cron 表达式，失败返回 False。"""
         try:
             _next_run(cron_expression, tz_str=self._tz_str)
             return True
-        except Exception as e:
-            logger.error(
-                f"[简单长期记忆] {name} cron 表达式无效: {cron_expression!r}, {e}，该任务不启动"
+        except Exception:
+            logger.log(
+                level,
+                "[简单长期记忆] %s cron 表达式无效: %r，该任务不启动",
+                name,
+                cron_expression,
             )
             return False
 
