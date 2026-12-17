@@ -9,7 +9,7 @@
 - **用户隔离**：通过 `user_id` 实现用户级记忆隔离，互不干扰
 - **跨会话接触记录**：从消息事件记录 Bot 在哪些会话见过用户，辅助跨群聊和私聊巩固印象，不保存消息正文
 - **群聊记忆作用域**：支持群聊场景下的记忆归属区分（个人记忆 vs 群共享记忆）
-- **LLM 工具**：提供 `memory_recall`、`memory_store`、`memory_update`、`memory_forget`、`memory_contacts` 工具供 AI 主动操作
+- **LLM 工具**：5 个普通工具（`memory_recall`、`memory_store`、`memory_update`、`memory_forget`、`memory_contacts`）与 3 个管理员 action 工具（`memory_admin_query`、`memory_admin_mutate`、`memory_admin_ops`）
 - **用户命令**：通过 `/memory` 指令组管理记忆
 - **知识库管理**：记忆直接存储在 AstrBot 内置知识库中，可在知识库管理界面直接查看、检索、删除记忆
 
@@ -53,8 +53,8 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | `sharing.global_memory` | 同一平台实例内按人跨会话共享 personal 记忆，并注入当前用户接触摘要 | `true` |
 | `sharing.share_group_across_groups` | 跨群聊共用 group 作用域的 `facts` 记忆，同群读取不受影响，不进入私聊 | `false` |
 | `sharing.share_contacts_across_bots` | 同一平台实例内跨 Bot 共享接触记录，不改变记忆可见性 | `false` |
-| `sharing.enable_admin_tools` | 启用管理员全局记忆工具（原 `enable_admin_global_memory_tool`） | `false` |
-| `sharing.admin_delete_require_confirm` | 管理员删除二次确认（预留项，当前管理员删除仍需确认） | `true` |
+| `sharing.enable_admin_tools` | 向管理员提供 3 个 LLM 记忆管理工具（不影响 `/memory` 管理员命令） | `false` |
+| `sharing.admin_delete_require_confirm` | 管理工具 `delete` 需先预览并提交确认码；显式关闭才可按精确目标直接删除 | `true` |
 
 **`recall`（召回）**
 
@@ -108,60 +108,61 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 ### 用户命令
 
-```
-/memory list [--all] [页码]                                  - 列出记忆（默认第 1 页）
-/memory search [--all] <关键词>                            - 搜索记忆
-/memory stats [--all]                                      - 查看记忆统计
-/memory test [purge|extract|organizer|analyst|reviewer|cycle]     - 管理员测试（后台项固定 dry-run）
+```text
+/memory list [--all] [页码] [--user <ID>] [--scope <范围>] [--domain <域>] [--deprecated]
+/memory search [--all] <关键词> [--user <ID>] [--scope <范围>] [--domain <域>] [--deprecated]
+/memory show <URI>                                          - 查看完整正文、元数据与双向一跳关联
+/memory add <内容> [--scope <范围>] [--type <类型>] [--importance 1-5] [--user <ID>] [--disclosure <触发条件>]
+/memory edit <URI> [--content <正文>] [--disclosure <触发条件>] [--importance 1-5] [--scope <范围>] [--domain <域>]
+/memory restore <URI>                                       - 恢复尚未物理清理的废弃记忆
+/memory stats [--all]                                       - 查看记忆统计
+/memory run <purge|extract|organizer|analyst|reviewer|cycle> - 真实执行后台阶段（管理员）
+/memory test [purge|extract|organizer|analyst|reviewer|cycle] - 无阶段测试存储读写；指定阶段固定 dry-run
 /memory forget <URI> [--user <用户ID>]                    - 删除指定记忆
 /memory clear [--all|--user <用户ID>]                     - 清空记忆（默认本人；管理员可指定用户或全部）
 /memory rebuild [--to <知识库名>]                          - 重建或迁移记忆（管理员）
 /memory rebuild --clear-cache                           - 清理重建缓存（管理员）
-/memory review [list|detail [ID]|approve <ID>|reject <ID>|clear] - 处理后台待审队列（管理员）
+/memory review [list|detail [ID]|approve <ID>|reject <ID>|approve-all|clear] - 处理后台待审队列（管理员）
 ```
 
 - 所有命令前缀跟随 AstrBot 的 `wake_prefix` 配置，下面以 `/` 为例。参数中的 `<...>` 表示必填值，`[...]` 表示可选值。
-- 未知参数、缺少参数值、禁止的位置参数都会直接报错；参数值含空格时请使用引号。
-- `test`、`rebuild`、`review` 需要管理员权限；`clear` 普通用户仅能清空自己的记忆；`list`、`search`、`stats` 默认只操作当前用户可见范围。
-- `--all` 仅管理员可用；`--all` 与 `--user` 不能同时使用。
-- 后台测试项 `purge`、`extract`、`organizer`、`analyst`、`reviewer`、`cycle` 调用真实分析链路但固定 dry-run，不写入记忆、向量、关联、待审队列或 LLM 磁盘缓存。
+- 未知参数、缺少参数值或禁止的位置参数会直接报错；新增命令（`add`/`edit`/`restore`/`run`/`show`）与管理过滤还会拒绝重复参数。参数值含空格时请使用引号。
+- 管理员命令（`add`/`edit`/`restore` 的管理操作、`run`、`rebuild`、`review`、`stats --all` 及 `list`/`search` 管理过滤）只需管理员身份，不受 `sharing.enable_admin_tools` 开关影响；普通用户仅能在本人权限内操作。
+- `--all` 仅管理员可用；`--user` 在 `list`/`search` 中可与 `--all` 及其他过滤条件同用，在 `clear` 中与 `--all` 互斥。
+- 后台阶段 `purge`、`extract`、`organizer`、`analyst`、`reviewer`、`cycle` 在 `run` 下真实执行并落库（不受后台总开关与时间窗限制，重建或运行中拒绝并发）；在 `test` 下固定 dry-run，不写入记忆、向量、关联、待审队列或 LLM 磁盘缓存。
 - **不带阶段的 `/memory test` 会真实写入、召回并尝试删除测试记忆，不是只读检查。** 生产验证使用明确的维护阶段；真实读写回归应使用隔离测试库。
 
 #### 命令参数
 | 命令 | 参数说明 | 默认行为与限制 |
 |------|----------|----------------|
-| `list` | `[--all]`、`[页码]` | 页码必须是正整数，默认 `1`，每页 `10` 条；`--all` 查看全部用户，管理员专用。 |
-| `search` | `[--all]`、`<关键词>` | 关键词必填；多个词会作为一个搜索短语；`--all` 查看全部用户，管理员专用。 |
-| `stats` | `[--all]` | 无参数时统计当前用户；`--all` 统计全部用户，管理员专用；不接受位置参数。 |
-| `test` | `[purge\|extract\|organizer\|analyst\|reviewer\|cycle]` | 无子参数执行真实记忆写入、召回、删除测试；指定后台阶段时固定 dry-run；管理员专用。 |
-| `forget` | `<URI>`、`[--user <用户ID>]` | URI 必填；普通用户只能删除自己的 URI；管理员不带 `--user` 按 URI 删除全部匹配记录，带 `--user` 只删除指定用户记录。 |
-| `clear` | `[--all\|--user <用户ID>]` | 默认清空当前用户；普通用户仅能清空自己的记忆（`--user` 只能填本人 ID）；`--all` 清空全部用户、`--user` 指定他人仅管理员可用；两者互斥。执行后先预览影响数量，在本会话回复“确认”执行、“取消”放弃，60 秒内有效；确认时复核数量，变化则需重新预览。全量清空会同步删除对应接触记录。 |
-| `rebuild` | `[--to <知识库名>]` | 不带 `--to` 原地重建当前知识库；带 `--to` 迁移到目标知识库；目标已有记忆时直接拒绝。执行前预览，在本会话回复“确认”执行；确认时复核知识库状态，变化则需重新预览。 |
-| `rebuild --clear-cache` | 无 | 清理中断重建的 KV 缓存；不能与 `--to` 同时使用；重建进行中禁止清理。 |
-| `review` | `[list\|detail [ID]\|approve <ID>\|reject <ID>\|clear]` | 不带参数等同 `list`；ChatUI 下列表卡片支持点「查看详情」或「右侧工作台」在右侧工作台视图查看完整内容与关联记忆正文（含 `new_link`、`contradiction`、`update`、`merge`、`archive` 涉及的记忆），并可直接对涉及的活跃记忆执行「废弃此记忆」；`detail` 可直接打开或输出指定条目详情；`approve` 执行对应操作后标记已批准；`reject` 标记废案；`clear` 清空待审队列；管理员专用。 |
+| `list` | `[--all]`、`[页码]`、`[--user <ID>]`、`[--scope <范围>]`、`[--domain <域>]`、`[--deprecated]` | 每页 `10` 条；`--user`/`--scope`/`--domain`/`--deprecated` 任一出现即走全库过滤且需管理员；`--deprecated` 只查废弃记录；`--user` 支持平台原始 ID 或 `platform_user_id`。 |
+| `search` | `[--all]`、`<关键词>`、`[--user <ID>]`、`[--scope <范围>]`、`[--domain <域>]`、`[--deprecated]` | 无 `--user`/`--scope`/`--domain`/`--deprecated` 时（含单独 `--all`）按语义召回；四项任一出现即按正文字面包含与过滤条件检索，最多返回 `20` 条；`--deprecated` 只查废弃记录。 |
+| `show` | `<URI>` | 输出完整正文、scope、domain、归属、重要度、召回次数、触发条件、时间与双向一跳关联；普通用户只显示本人可见的活跃记录与端点，管理员可看废弃记录。 |
+| `add` | `<内容>`、`[--scope <范围>]`、`[--type <类型>]`、`[--importance 1-5]`、`[--user <ID>]`、`[--disclosure <触发条件>]` | `--scope` 可选 `global`/`personal`/`group`/`conversation`，`--type` 可选 `fact`/`preference`/`event`/`context`。普通用户仅新增本人 `personal`（默认重要度 `3`）且需过准入闸门；管理员可写任意 scope，`global` 默认永久且重要度 `5`，`--user` 仅用于 personal 代写（群内保留当前群上下文，私聊写入目标对象私聊）。 |
+| `edit` | `<URI>`、`[--content <正文>]`、`[--disclosure <触发条件>]`、`[--importance 1-5]`、`[--scope <范围>]`、`[--domain <域>]` | 原地编辑保留 URI 与关联边；普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），不可改 scope/domain，所有修改均需过准入闸门；管理员可切换 scope/domain（未改归属时保持原归属，切到 group 未指定目标时使用当前群）。 |
+| `restore` | `<URI>` | 仅恢复尚未物理清理的废弃记忆，不重嵌入；普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），管理员可恢复任意记录。 |
+| `stats` | `[--all]` | 无参数时统计当前用户；`--all`（管理员）额外输出已废弃数、关联边数、待审（含溢出）与溢出条数、缓冲待提取行数及最老时间。 |
+| `run` | `<purge\|extract\|organizer\|analyst\|reviewer\|cycle>` | 管理员真实执行；`purge` 仅物理清理，不触碰提取日志与待审队列；`extract`/`organizer`/`analyst` 只跑指定提案来源并按审核开关审核落库；`reviewer` 用 organizer+analyst 生成提案并强制真实审核执行，不自动批准人工待审。 |
+| `test` | `[purge\|extract\|organizer\|analyst\|reviewer\|cycle]` | 无子参数执行真实存储读写、召回、删除测试；指定后台阶段时固定 dry-run；管理员专用。 |
+| `forget` | `<URI>`、`[--user <用户ID>]` | URI 必填；普通用户只能删除自己的记录；管理员不带 `--user` 按 URI 删除全部匹配记录，带 `--user` 只删除指定用户记录。 |
+| `clear` | `[--all\|--user <用户ID>]` | 默认清空当前用户；`--all` 与 `--user` 指定他人仅管理员可用且互斥；确认规则见「会话内确认」。全量清空会同步删除对应接触记录。 |
+| `rebuild` / `rebuild --clear-cache` | `[--to <知识库名>]` / 无 | 不带 `--to` 原地重建；带 `--to` 迁移到目标知识库，目标已有记忆时拒绝；`--clear-cache` 清理中断重建的 KV 缓存，不能与 `--to` 同用，重建中禁止清理。管理员专用。 |
+| `review` | `[list\|detail [ID]\|approve <ID>\|reject <ID>\|approve-all\|clear]` | 不带参数等同 `list`；ChatUI 下可通过列表卡片打开详情或右侧工作台查看完整内容与关联，并可直接废弃涉及记忆；`detail` 输出指定条目详情；`approve`/`reject` 逐条批准或废案；`clear` 清空待审队列与溢出。`approve-all` 预览显示 pending 总数与最多前 10 个 ID（不含溢出），内部核对全部 ID 与操作指纹（不展示指纹），新增条目、重复 ID 或操作变化都会拒绝执行，失败保留待审。 |
 
 #### 命令示例
 ```text
-/memory list
-/memory list 2
-/memory list --all 3
-/memory search "咖啡 偏好"
+/memory list --user u1 --scope personal --domain facts
+/memory search --deprecated 旧项目
+/memory add "偏好手冲咖啡" --type preference --disclosure "提到饮品时"
+/memory edit facts://abcd1234 --importance 5
+/memory restore facts://abcd1234
+/memory run purge
+/memory review approve-all
 /memory stats --all
-/memory test organizer
-/memory forget facts://abcd1234
-/memory forget facts://abcd1234 --user user_123
-/memory clear --user user_123
-/memory rebuild --to 新知识库
-/memory review
-/memory review detail 12
-/memory review approve 12
-/memory review reject 12
-/memory review clear
 ```
 
 #### 会话内确认
-`clear`、`rebuild` 和 `rebuild --clear-cache` 执行前先输出预览，随后在原会话等待原发送者回复：60 秒内发送“确认”执行，发送“取消”放弃，其他输入会收到重发提示；超时或取消均不执行。预览到确认之间目标数量或知识库状态变化时，需重新预览。同一会话同一时间只保留一个待确认操作。
-
+`clear`、`rebuild`、`rebuild --clear-cache` 和 `review approve-all` 执行前先输出预览，随后在原会话等待原发送者回复：60 秒内发送“确认”执行，发送“取消”放弃，其他输入会收到重发提示；超时或取消均不执行，确认回复会再次核验身份与权限。预览到确认之间目标数量、知识库状态或待审队列变化时，需重新预览；同一发送者在同一会话同一时间只保留一个待确认操作。
 
 ### 群聊场景
 
@@ -222,18 +223,24 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 ### LLM 工具
 
-AI 可以通过以下工具主动操作记忆：
+AI 可以通过以下工具主动操作记忆。
 
-- `memory_recall(query)` — 搜索长期记忆
-- `memory_store(content, memory_type, disclosure)` — 存储记忆
+**普通工具（5 个）**：
+- `memory_recall(query, domain, scope)` — 搜索长期记忆
+- `memory_store(content, memory_type, disclosure, importance, scope)` — 存储记忆（普通用户限 personal/group/conversation，重要度 `1–5`，默认 `3`）
+- `memory_update(uri, content, disclosure, importance)` — 按 URI 换版更新本人合法记忆（保留域、作用域与关联；`importance` 为 `0.0–1.0` 权重，按 `1 + int(w*4 + 0.5)` 映射到 `1–5`，省略不改，支持仅调重要度；每次更新均过准入闸门）
+- `memory_forget(uri)` — 删除本人合法记忆
 - `memory_contacts(user_id, scope, limit)` — 查询已知接触会话或当前群联系人（`scope=self/current_group/user`，跨用户仅管理员）
-- `memory_update(uri, content, disclosure)` — 按 URI 更新记忆内容与触发条件（普通用户仅限自己的记忆；global 记忆仅管理员可改，管理员可跨用户更新）
-- `memory_store_global(content, memory_type, disclosure)` — 存储全局记忆（需开启 `sharing.enable_admin_tools`，仅管理员可用）
-- `memory_search_admin(query, domain, scope, top_k)` — 搜索所有活跃记忆并返回精确管理目标（需开启 `sharing.enable_admin_tools`，仅管理员；`domain`、`scope` 可选，`top_k` 为 1-20）
-- `memory_remove_admin(uri, scope, owner_id, confirm)` — 预览后按 URI、scope 和归属确认删除（同一开关、仅管理员；global 不传 `owner_id`，personal 使用 `owner_user_id`，group 使用 `owner_session_id`，conversation 使用完整 `umo`）
-- `memory_forget(uri)` — 删除当前用户有权限的记忆（管理员可按 URI 删除全部匹配记录）
 
-`memory_remove_admin` 首次调用只返回 URI、scope、归属、计数、正文长度、SHA-256 短指纹、80 字符预览和确认码，不会删除。确认调用会再次核对当前记录指纹；管理员可管理 global、personal、group 和 conversation 记忆，但必须指定精确 scope，非 global 还必须指定对应归属。
+普通 `memory_update` 与 `memory_forget` 可操作本人由普通工具存入的 personal、group、conversation 记录：personal 限本人主归属（`sharing.global_memory=false` 时要求原 UMO），group 限原群，conversation 始终限原会话；global 记录和管理员工具写入的 group/conversation 记录不能通过普通工具修改或删除。
+
+**管理员工具（3 个，需 `sharing.enable_admin_tools=true` 且调用者为管理员）**：
+- `memory_admin_query(action, query, uri, user_id, domain, scope, deprecated, page, page_size, top_k)` — `action` 为 `search | list | detail | stats | review_list`：`search` 必填 `query`，仅 `user_id` 非空或 `deprecated=true` 时按正文字面匹配（`top_k` 1–20），否则语义召回；`detail` 必填 `uri`；`list` 分页返回总数（`page_size` 1–50）；`stats` 查看全局统计；`review_list` 只读列出待审 ID 与溢出数。`scope` 可选 `global`/`personal`/`group`/`conversation`，`domain` 可选 `user_profile`/`preferences`/`facts`/`events`/`context`；`deprecated=true` 只查废弃记录；`user_id` 为当前平台原始 ID 或 `platform_user_id`。
+- `memory_admin_mutate(action, uri, content, scope, owner_id, domain, memory_type, importance, disclosure, confirm)` — `action` 为 `store | update | delete | restore`：`store` 必填 `content`，支持任意 scope（global 默认永久且重要度 `5`）；`update`/`delete`/`restore` 必填 `uri`（`update` 原地保留 URI 与关联，传 `owner_id` 需同时指定 `scope`）；`delete` 还需精确 `scope` 与归属（global 省略 `owner_id`，personal 填 `owner_user_id`、group 填 `owner_session_id`、conversation 填完整 UMO，可直接取 `memory_admin_query` 返回值）。
+- `memory_admin_ops(action, review_id, stage)` — `action` 为 `review_approve | review_reject | run_stage`：前两者按 `review_id` 逐条批准或废案；`run_stage` 按 `stage` 真实执行后台阶段。
+
+管理工具 `delete` 默认只预览不删除：最多展示前 10 条记录的 12 位 SHA-256 内容短指纹与最多 80 字符正文，末尾给出由完整目标指纹（含 `version`）生成的确认码 `remove-admin-<8位十六进制值>`；记录编辑后旧确认码失效。仅将 `sharing.admin_delete_require_confirm` 显式设为 `false` 时才允许免确认码直接精确删除，删除前仍会复查指纹。
+
 ### 记忆类型
 
 | memory_type | 说明 |
