@@ -1239,6 +1239,81 @@ class UserMemoryToolTests(_PluginCase):
         )
         self.assertEqual(len(await self.active_docs()), 1)
 
+    async def test_add_edit_restore_and_update_importance(self):
+        member = _event(sender="u1")
+        admin = _event(sender="admin", admin=True, umo="qq:FriendMessage:admin")
+        self.server.set_decision_factory(
+            decisions_by_request_probability(REJECTED_PROBABILITIES)
+        )
+        rejected = await self.cmd(
+            "cmd_add",
+            _event(message_str='memory add "普通偏好" --disclosure "提到口味时"'),
+        )
+        self.assertIn("memory rejected by admission gate", rejected[0])
+        self.assertEqual(await self.active_docs(), [])
+
+        self.server.set_decision_factory(
+            decisions_by_request_probability(APPROVED_PROBABILITIES)
+        )
+        added = await self.cmd(
+            "cmd_add",
+            _event(
+                sender="admin",
+                admin=True,
+                umo="qq:FriendMessage:admin",
+                message_str='memory add "代写偏好" --user u1 --type preference --importance 4',
+            ),
+        )
+        uri = added[0].split(": ", 1)[1]
+        meta = await self.doc_meta(uri)
+        self.assertEqual(meta["owner_user_id"], "qq_u1")
+        self.assertEqual(meta["umo"], "qq:FriendMessage:u1")
+        self.assertEqual(meta["memory_type"], "normal")
+
+        edited = await self.cmd(
+            "cmd_edit", _event(message_str=f"memory edit {uri} --importance 2")
+        )
+        self.assertEqual(edited, [f"已更新记忆: {uri}"])
+        self.assertEqual((await self.doc_meta(uri))["importance"], 2)
+        self.assertTrue(await self.mgr.deprecate_memory(uri, "测试废弃"))
+        self.assertEqual(
+            await self.cmd(
+                "cmd_restore", _event(sender="u2", message_str=f"memory restore {uri}")
+            ),
+            ["未找到或无权限恢复记忆"],
+        )
+        self.assertEqual(
+            await self.cmd("cmd_restore", _event(message_str=f"memory restore {uri}")),
+            [f"已恢复记忆: {uri}"],
+        )
+        restored_meta = await self.doc_meta(uri)
+        self.assertIs(restored_meta["deprecated"], False)
+        self.assertNotIn("deprecated_at", restored_meta)
+
+        result = await self.plugin.tool_update(member, uri, importance=0.5)
+        self.assertTrue(result.startswith("Memory updated: "))
+        new_uri = result.split(" -> ", 1)[1]
+        self.assertEqual((await self.doc_meta(new_uri))["importance"], 3)
+        self.assertEqual(
+            await self.cmd(
+                "cmd_edit",
+                _event(
+                    sender="admin",
+                    admin=True,
+                    message_str=f"memory edit {new_uri} --scope global --importance 3",
+                ),
+            ),
+            [f"已更新记忆: {new_uri}"],
+        )
+        global_meta = await self.doc_meta(new_uri)
+        self.assertEqual(global_meta["memory_scope"], "global")
+        self.assertEqual(global_meta["memory_type"], "permanent")
+        self.assertEqual(global_meta["importance"], 3)
+        self.assertEqual(
+            await self.plugin.tool_update(admin, new_uri, importance=0.9),
+            f"Error: memory not found or not yours: {new_uri}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

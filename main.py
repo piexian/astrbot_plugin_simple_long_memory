@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import html
 import json
+import math
 import re
 import shlex
 import time
@@ -603,6 +604,12 @@ def _parse_memory_flags(args_text: str) -> dict[str, Any]:
 
 _MEMORY_QUERY_VALUE_OPTIONS = frozenset({"--user", "--scope", "--domain"})
 _MEMORY_QUERY_FLAG_OPTIONS = frozenset({"--all", "--deprecated"})
+_MEMORY_ADD_VALUE_OPTIONS = frozenset(
+    {"--scope", "--type", "--importance", "--user", "--disclosure"}
+)
+_MEMORY_EDIT_VALUE_OPTIONS = frozenset(
+    {"--content", "--disclosure", "--importance", "--scope", "--domain"}
+)
 
 
 def _parse_strict_options(
@@ -640,6 +647,20 @@ def _parse_strict_options(
             positional.append(token)
         i += 1
     return {"options": options, "positional": " ".join(positional).strip()}, None
+
+
+def _parse_importance(raw: str | None) -> tuple[int | None, str | None]:
+    """严格解析 1..5 整数重要度。"""
+    if raw is None:
+        return None, None
+    text = raw.strip()
+    try:
+        value = int(text)
+    except ValueError:
+        return None, f"重要度必须是 1 到 5 的整数，收到 '{raw}'"
+    if str(value) != text or not 1 <= value <= 5:
+        return None, f"重要度必须是 1 到 5 的整数，收到 '{raw}'"
+    return value, None
 
 
 def _format_option_args(options: dict[str, Any]) -> str:
@@ -2122,7 +2143,7 @@ class MemoryPlugin(Star):
             }
 
     async def _gate_tool_content(
-        self, event: AstrMessageEvent, content: str
+        self, event: AstrMessageEvent, content: str, disclosure: str = ""
     ) -> str | None:
         """memory_store 与 memory_update 工具的准入闸门；返回错误文案或 None（放行）。"""
         provider_id = await self._get_llm_provider_id(event)
@@ -2134,8 +2155,11 @@ class MemoryPlugin(Star):
                 if provider_id
                 else None
             )
+            gate_content = (
+                f"{content}\n触发条件: {disclosure}" if disclosure else content
+            )
             outcomes = await gate.evaluate(
-                [GateCandidate(candidate_id="tool", content=content)],
+                [GateCandidate(candidate_id="tool", content=gate_content)],
                 chat_judge=judge,
             )
             outcome = outcomes.get("tool")
@@ -2279,6 +2303,160 @@ class MemoryPlugin(Star):
             yield event.plain_result(f"未找到或无权限查看记忆: {uri}")
             return
         yield event.plain_result(_format_memory_detail(detail))
+
+    @memory_group.command("add")
+    async def cmd_add(self, event: AstrMessageEvent):
+        """新增记忆 /memory add <内容> [--scope ... --type ... --importance 1..5 --user ID --disclosure ...]"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(
+            _parse_command_args(event, "memory add"),
+            value_options=_MEMORY_ADD_VALUE_OPTIONS,
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        options = parsed["options"]
+        content = _sanitize_memory_content(parsed["positional"])
+        if not content:
+            yield event.plain_result("请提供记忆内容")
+            return
+        scope = options.get("--scope", MemoryScope.PERSONAL).lower()
+        if scope not in ADMIN_MANAGED_SCOPES:
+            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+            yield event.plain_result(f"无效作用域: {scope}（合法值: {valid}）")
+            return
+        if scope != MemoryScope.PERSONAL and not event.is_admin():
+            yield event.plain_result("该操作需要管理员权限")
+            return
+        if "--user" in options and (
+            not event.is_admin() or scope != MemoryScope.PERSONAL
+        ):
+            yield event.plain_result("--user 仅支持管理员新增 personal 记忆")
+            return
+        mem_type = options.get("--type", "fact").lower()
+        if mem_type not in ALLOWED_MEMORY_TYPES:
+            valid = ", ".join(sorted(ALLOWED_MEMORY_TYPES))
+            yield event.plain_result(f"无效类型: {mem_type}（合法值: {valid}）")
+            return
+        importance, err = _parse_importance(options.get("--importance"))
+        if err:
+            yield event.plain_result(err)
+            return
+        disclosure = _sanitize_memory_content(options.get("--disclosure", ""))[:200]
+        if not event.is_admin():
+            if gate_err := await self._gate_tool_content(event, content, disclosure):
+                yield event.plain_result(gate_err)
+                return
+        uri, err = await self.memory_mgr.add_managed_memory(
+            event,
+            content=content,
+            memory_scope=scope,
+            domain=normalize_domain(mem_type),
+            importance=importance,
+            disclosure=disclosure,
+            owner_id=options.get("--user", ""),
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        yield event.plain_result(f"已新增记忆: {uri}")
+
+    @memory_group.command("edit")
+    async def cmd_edit(self, event: AstrMessageEvent):
+        """原地编辑记忆 /memory edit <URI> [--content ... --disclosure ... --importance 1..5 --scope ... --domain ...]"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(
+            _parse_command_args(event, "memory edit"),
+            value_options=_MEMORY_EDIT_VALUE_OPTIONS,
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        uri = parsed["positional"]
+        if not uri or len(uri.split()) > 1:
+            yield event.plain_result("用法: /memory edit <URI> [选项]")
+            return
+        try:
+            MemoryURI.parse(uri)
+        except ValueError as exc:
+            yield event.plain_result(f"无效记忆 URI: {exc}")
+            return
+        options = parsed["options"]
+        content = (
+            _sanitize_memory_content(options["--content"])
+            if "--content" in options
+            else None
+        )
+        if content == "":
+            yield event.plain_result("正文不能为空")
+            return
+        disclosure = (
+            _sanitize_memory_content(options["--disclosure"])[:200]
+            if "--disclosure" in options
+            else None
+        )
+        importance, err = _parse_importance(options.get("--importance"))
+        if err:
+            yield event.plain_result(err)
+            return
+        scope = options.get("--scope", "").lower() or None
+        domain = options.get("--domain", "").lower() or None
+        if scope and not event.is_admin():
+            yield event.plain_result("修改作用域需要管理员权限")
+            return
+        if domain and not event.is_admin():
+            yield event.plain_result("修改记忆域需要管理员权限")
+            return
+        gate = (
+            None
+            if event.is_admin()
+            else lambda text, disc: self._gate_tool_content(event, text, disc)
+        )
+        updated_uri, err = await self.memory_mgr.edit_managed_memory(
+            event,
+            uri,
+            content=content,
+            disclosure=disclosure,
+            importance=importance,
+            memory_scope=scope,
+            domain=domain,
+            gate=gate,
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        yield event.plain_result(f"已更新记忆: {updated_uri}")
+
+    @memory_group.command("restore")
+    async def cmd_restore(self, event: AstrMessageEvent):
+        """恢复废弃记忆 /memory restore <URI>"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(
+            _parse_command_args(event, "memory restore")
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        uri = parsed["positional"]
+        if not uri or len(uri.split()) > 1:
+            yield event.plain_result("用法: /memory restore <URI>")
+            return
+        try:
+            MemoryURI.parse(uri)
+        except ValueError as exc:
+            yield event.plain_result(f"无效记忆 URI: {exc}")
+            return
+        ok, err = await self.memory_mgr.restore_memory(event, uri)
+        if err:
+            yield event.plain_result(err)
+            return
+        yield event.plain_result(f"已恢复记忆: {uri}")
 
     @memory_group.command("stats")
     async def cmd_stats(self, event: AstrMessageEvent):
@@ -4477,61 +4655,81 @@ class MemoryPlugin(Star):
         self,
         event: AstrMessageEvent,
         uri: str,
-        content: str,
+        content: str = "",
         disclosure: str = "",
+        importance: float | None = None,
     ) -> str:
-        """Update an existing memory by URI, preserving its domain, importance and scope
+        """Update your own personal memory by URI; every update passes admission review
 
         Args:
-            uri(string): URI of the memory to update
-            content(string): new content to replace the old memory
+            uri(string): URI of your personal memory to update
+            content(string): optional new content to replace the old memory
             disclosure(string): optional new condition description for triggering recall
+            importance(number): optional importance weight between 0.0 and 1.0 (mapped to 1-5)
         """
         if not self.memory_mgr:
             return "Memory plugin not initialized"
-
         if not uri or not uri.strip():
             return "Error: uri is required"
+        importance_val: int | None = None
+        if importance is not None:
+            if isinstance(importance, bool) or not isinstance(importance, (int, float)):
+                return f"Error: importance must be a number between 0.0 and 1.0, got '{importance}'"
+            weight = float(importance)
+            if not math.isfinite(weight) or not 0.0 <= weight <= 1.0:
+                return (
+                    f"Error: importance must be between 0.0 and 1.0, got '{importance}'"
+                )
+            importance_val = 1 + int(weight * 4 + 0.5)
 
-        # 查找旧记忆（按 user_id 隔离，找不到或不属于自己都报错）
-        old_memory = await self.memory_mgr.get_memory_by_uri(
-            event, uri.strip(), all_users=event.is_admin()
+        uri = uri.strip()
+        records = await self.memory_mgr.get_memories_by_uris(
+            [uri], include_deprecated=True
         )
-        if not old_memory:
+        old_memory = records.get(uri)
+        if old_memory is None:
+            return f"Error: memory not found or not yours: {uri}"
+        old_meta = old_memory.get("metadata", {})
+        if (
+            old_meta.get("deprecated")
+            or old_meta.get("memory_scope") != MemoryScope.PERSONAL
+            or not self.memory_mgr._can_user_mutate_personal(event, old_meta)
+        ):
             return f"Error: memory not found or not yours: {uri}"
 
-        old_meta = old_memory.get("metadata", {})
-
-        target_user_id = old_meta.get("owner_user_id") or old_meta.get("user_id")
-        if err := authorize_memory_mutation(event, target_user_id=target_user_id):
-            return f"Error: {err}"
-
-        # global 记忆仅允许管理员通过此工具修改
-        if old_meta.get("memory_scope") == MemoryScope.GLOBAL and not event.is_admin():
-            return "Error: global memories can only be updated by administrators."
-
-        content = _sanitize_memory_content(content)
-        if not content:
+        new_content = _sanitize_memory_content(content) if content else ""
+        if content and not new_content:
             return "Invalid memory content"
-
-        gate_error = await self._gate_tool_content(event, content)
-        if gate_error:
-            return gate_error
-
-        # 使用 replace_memory 保留完整原始 metadata（租户/作用域/归属/关联）
+        if not content and not disclosure and importance_val is None:
+            return "Error: nothing to update"
+        final_content = new_content or str(old_memory["content"])
         new_disclosure = (
             _sanitize_memory_content(disclosure)[:200] if disclosure else None
         )
+        final_disclosure = (
+            new_disclosure
+            if new_disclosure is not None
+            else str(old_meta.get("disclosure") or "")
+        )
+        gate_error = await self._gate_tool_content(
+            event, final_content, final_disclosure
+        )
+        if gate_error:
+            return gate_error
         try:
             new_uri = await self.memory_mgr.replace_memory(
                 old_metadata=old_meta,
-                new_content=content,
+                new_content=final_content,
                 new_disclosure=new_disclosure,
                 updated_by="admin" if event.is_admin() else "user",
+                metadata_updates=(
+                    {"importance": importance_val}
+                    if importance_val is not None
+                    else None
+                ),
             )
         except Exception as e:
-            return f"Error: failed to update memory: {e}"
-
+            return f"Error: failed to update memory: {type(e).__name__}"
         return f"Memory updated: {uri} -> {new_uri}"
 
     @filter.llm_tool(name="memory_store_global")
