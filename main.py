@@ -20,7 +20,13 @@ import secrets
 import shlex
 import time
 import weakref
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+)
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,7 +35,7 @@ from typing import Any
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.agents import TextPart
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.api.util import SessionController, SessionWaiter
@@ -4562,6 +4568,53 @@ class MemoryPlugin(Star):
         )
         yield event.view_result(data=payload)
 
+    async def _run_view_job(
+        self, event: AstrMessageEvent, operation: Coroutine[Any, Any, str]
+    ) -> str | None:
+        """等待视图耗时任务最多 15 秒；超时或外层取消后转后台，完成后向原会话发送一次结果。"""
+        umo = event.unified_msg_origin
+        background = False
+
+        async def run_and_report() -> str:
+            try:
+                report = await operation
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[简单长期记忆] 视图后台任务异常: error_type=%s",
+                    type(exc).__name__,
+                )
+                report = "任务执行失败，请查看日志"
+            if background:
+                try:
+                    sent = await self.context.send_message(
+                        umo, MessageChain(chain=[Comp.Plain(report)])
+                    )
+                    if not sent:
+                        logger.warning(
+                            "[简单长期记忆] 视图后台结果未匹配到可用平台，未能发送"
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[简单长期记忆] 视图后台结果发送失败: error_type=%s",
+                        type(exc).__name__,
+                    )
+            return report
+
+        task = asyncio.create_task(run_and_report())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=15)
+        except asyncio.CancelledError:
+            background = True
+            raise
+        if not done:
+            background = True
+            return None
+        return task.result()
+
     @filter.ui_action("memory_run_stage")
     async def memory_run_stage_action(self, event: AstrMessageEvent):
         """控制台后台阶段回调：仅管理员可真实执行指定维护阶段并刷新统计。"""
@@ -4579,7 +4632,15 @@ class MemoryPlugin(Star):
                 "无效阶段，合法值: purge, extract, organizer, analyst, reviewer, cycle"
             )
         normalized = stage.strip().lower()
-        report = await self._run_maintenance_stage(event, normalized)
+        report = await self._run_view_job(
+            event, self._run_maintenance_stage(event, normalized)
+        )
+        if report is None:
+            payload = dict(interaction.view.data)
+            payload["notice"] = "任务仍在后台执行，完成后会在本会话发送结果"
+            payload["error"] = ""
+            yield event.view_result(data=payload)
+            return
         succeeded = report.startswith("[后台整理执行:")
         yield event.view_result(
             data=await self._build_console_payload(
@@ -4657,84 +4718,58 @@ class MemoryPlugin(Star):
                 data=await self._build_console_payload(event, error=error)
             )
             return
-        async with self._danger_op_lock:
-            if not event.is_admin():
-                yield event.view_result(
-                    data=await self._build_console_payload(
-                        event, error="该操作需要管理员权限"
+
+        async def execute_confirmed() -> str:
+            async with self._danger_op_lock:
+                if not event.is_admin():
+                    return "该操作需要管理员权限"
+                if self.memory_mgr.is_rebuilding:
+                    return "重建/迁移正在进行中，请稍后重试"
+                if error := self._validate_console_preview(event, op, preview):
+                    return error
+                kb_name = self.memory_mgr.current_kb_name
+                kb_id = await self.memory_mgr.get_kb_id_by_name(kb_name)
+                if kb_name != preview["kb_name"] or kb_id != preview["kb_id"]:
+                    return "知识库状态已变化，请重新预览确认"
+                if op == "clear":
+                    preview_all = bool(preview.get("all_users", False))
+                    target_user_id = str(preview.get("user_id") or "")
+                    if preview_all and target_user_id:
+                        return "预览范围无效，请重新预览"
+                    current_count, _ = await self._preview_clear_memories(
+                        event, all_users=preview_all, target_user_id=target_user_id
                     )
-                )
-                return
-            if self.memory_mgr.is_rebuilding:
-                yield event.view_result(
-                    data=await self._build_console_payload(
-                        event, error="重建/迁移正在进行中，请稍后重试"
+                    if current_count != preview["count"]:
+                        return "确认期间目标数量已变化，请重新预览确认"
+                    return await self._execute_clear_memories(
+                        event, all_users=preview_all, target_user_id=target_user_id
                     )
-                )
-                return
-            if error := self._validate_console_preview(event, op, preview):
-                yield event.view_result(
-                    data=await self._build_console_payload(event, error=error)
-                )
-                return
-            kb_name = self.memory_mgr.current_kb_name
-            kb_id = await self.memory_mgr.get_kb_id_by_name(kb_name)
-            if kb_name != preview["kb_name"] or kb_id != preview["kb_id"]:
-                yield event.view_result(
-                    data=await self._build_console_payload(
-                        event, error="知识库状态已变化，请重新预览确认"
-                    )
-                )
-                return
-            if op == "clear":
-                preview_all = bool(preview.get("all_users", False))
-                target_user_id = str(preview.get("user_id") or "")
-                if preview_all and target_user_id:
-                    yield event.view_result(
-                        data=await self._build_console_payload(
-                            event, error="预览范围无效，请重新预览"
-                        )
-                    )
-                    return
-                current_count, _ = await self._preview_clear_memories(
-                    event, all_users=preview_all, target_user_id=target_user_id
-                )
-                if current_count != preview["count"]:
-                    yield event.view_result(
-                        data=await self._build_console_payload(
-                            event,
-                            all_users=preview_all,
-                            error="确认期间目标数量已变化，请重新预览确认",
-                        )
-                    )
-                    return
-                notice = await self._execute_clear_memories(
-                    event, all_users=preview_all, target_user_id=target_user_id
-                )
-                all_users = preview_all
-            else:
                 current_count = await self.memory_mgr.count_kb_memory_records_by_name(
                     kb_name
                 )
                 if current_count != preview["count"]:
-                    yield event.view_result(
-                        data=await self._build_console_payload(
-                            event, error="确认期间目标数量已变化，请重新预览确认"
-                        )
-                    )
-                    return
-                notice = await self._run_rebuild(event, target_kb_name=None)
-                if not notice.startswith("[重建完成]"):
-                    yield event.view_result(
-                        data=await self._build_console_payload(event, error=notice)
-                    )
-                    return
-                all_users = False
+                    return "确认期间目标数量已变化，请重新预览确认"
+                return await self._run_rebuild(event, target_kb_name=None)
+
+        notice = await self._run_view_job(event, execute_confirmed())
+        if notice is None:
+            payload = dict(interaction.view.data)
+            payload["preview"] = None
+            payload["notice"] = "任务仍在后台执行，完成后会在本会话发送结果"
+            payload["error"] = ""
+            yield event.view_result(data=payload)
+            return
+        if not notice.startswith(("[重建完成]", "已清空")):
             yield event.view_result(
-                data=await self._build_console_payload(
-                    event, all_users=all_users, notice=notice
-                )
+                data=await self._build_console_payload(event, error=notice)
             )
+            return
+        all_users = bool(preview.get("all_users", False)) if op == "clear" else False
+        yield event.view_result(
+            data=await self._build_console_payload(
+                event, all_users=all_users, notice=notice
+            )
+        )
 
     @memory_group.command("rebuild")
     async def cmd_rebuild(self, event: AstrMessageEvent):
@@ -6566,7 +6601,16 @@ class MemoryPlugin(Star):
         expected_digest = interaction.view.data.get("snapshot")
         if not isinstance(expected_digest, str):
             raise ValueError("审核快照无效，请刷新后重试")
-        result_text = await self._execute_approve_all_snapshot(expected_digest)
+        result_text = await self._run_view_job(
+            event, self._execute_approve_all_snapshot(expected_digest)
+        )
+        if result_text is None:
+            payload = dict(interaction.view.data)
+            payload["snapshot"] = ""
+            payload["notice"] = "任务仍在后台执行，完成后会在本会话发送结果"
+            payload["error"] = ""
+            yield event.view_result(data=payload)
+            return
         is_error = result_text.startswith(("待审队列已变化", "审核快照缺失"))
         notice = "" if is_error else result_text
         error = result_text if is_error else ""
