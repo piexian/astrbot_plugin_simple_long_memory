@@ -79,6 +79,7 @@ class RealtimeWindowTests(RealStackTestCase):
             await self.plugin.on_agent_done(event, run, response)
             await self.plugin.on_agent_done(event, run, response)
         await self.plugin.extract_memories(event, response)
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
 
     async def turn(self, message, *, agent=True, reply="收到", age=0, **identity):
         event = real_message_event(message_str=message, **identity)
@@ -86,6 +87,42 @@ class RealtimeWindowTests(RealStackTestCase):
         run = await self.begin(event, agent=agent)
         await self.finish(event, run, agent=agent, reply=reply)
         return event
+
+    async def test_hook_returns_while_chat_hangs_and_timeout_releases_lock(self):
+        self.plugin.config.update(extraction_interval=1, maintenance_llm_timeout=0.2)
+        loop = asyncio.get_running_loop()
+        request_started = asyncio.Event()
+        release_chat = threading.Event()
+        original_next_chat = self.server.next_chat_content
+
+        def delayed_chat(request):
+            loop.call_soon_threadsafe(request_started.set)
+            release_chat.wait(5)
+            return original_next_chat(request)
+
+        self.server.next_chat_content = delayed_chat
+        event = real_message_event(message_str="挂起期间不阻塞钩子")
+        umo = event.unified_msg_origin
+        cid = await self.context.conversation_manager.new_conversation(umo)
+        run = await self.begin(event)
+        lock = self.mgr.inbox.realtime.lock(umo, cid)
+
+        await self.plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text="收到")
+        )
+        try:
+            await asyncio.wait_for(request_started.wait(), timeout=2)
+            self.assertEqual(
+                (bool(self.plugin._background_tasks), lock.locked()), (True, True)
+            )
+            await asyncio.wait_for(
+                asyncio.gather(*tuple(self.plugin._background_tasks)), 3
+            )
+        finally:
+            release_chat.set()
+
+        (row,) = await self.mgr.inbox.export_all()
+        self.assertEqual((row["realtime_attempts"], lock.locked()), (1, False))
 
     def prompts(self):
         return [

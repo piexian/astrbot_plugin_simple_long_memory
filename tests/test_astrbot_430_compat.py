@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from pathlib import Path
@@ -107,6 +108,7 @@ class _RealPluginCase(RealStackTestCase):
             self._run_context(event, messages),
             LLMResponse(role="assistant", completion_text=final_text),
         )
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
 
     def _chat_prompts(self) -> list[str]:
         """收集真实 provider 收到的 chat 请求体，用于断言提取输入。"""
@@ -252,6 +254,7 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
         response = LLMResponse(role="assistant", completion_text="主回复：推荐耶加雪菲")
         await self.plugin.extract_memories(event, response)
         await self.plugin.on_agent_done(event, main_context, response)
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
 
         prompts = self._chat_prompts()
         (row,) = await self.mgr.inbox.export_all()
@@ -378,6 +381,7 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
 
         response = LLMResponse(role="assistant", completion_text="回复 B")
         await self.plugin.extract_memories(event_b, response)
+        await asyncio.gather(*tuple(self.plugin._background_tasks))
         (row,) = await self.mgr.inbox.export_all()
         self.assertEqual((row["umo"], row["sender_id"]), (umo, "u2"))
         self.assertEqual(

@@ -1763,8 +1763,24 @@ class MemoryPlugin(Star):
         if row_id is None or not interval:
             return
         windows = inbox.realtime
-        async with windows.lock(umo, cid):
-            try:
+        task = asyncio.create_task(
+            self._process_realtime_window(event, windows, umo, cid, interval, parsed)
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _process_realtime_window(
+        self,
+        event: AstrMessageEvent,
+        windows: RealtimeWindows,
+        umo: str,
+        cid: str,
+        interval: int,
+        parsed: UMOInfo,
+    ) -> None:
+        """后台处理实时窗口，不阻塞会话结束钩子。"""
+        try:
+            async with windows.lock(umo, cid):
                 keys = await windows.prepare(
                     umo,
                     cid,
@@ -1775,10 +1791,13 @@ class MemoryPlugin(Star):
                     batch = await windows.load(key)
                     if batch is not None:
                         await self._process_realtime_batch(event, windows, batch)
-            except Exception as exc:
-                logger.warning(
-                    "[简单长期记忆] 实时窗口进度更新失败: %s", type(exc).__name__
-                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "[简单长期记忆] 实时窗口进度更新失败: error_type=%s",
+                type(exc).__name__,
+            )
 
     def _plugin_gate(self) -> MemoryGate:
         """实时提取和工具写入复用同一个准入闸门。"""
@@ -1928,8 +1947,9 @@ class MemoryPlugin(Star):
         if len(prompt) > REALTIME_PROMPT_MAX_CHARS:
             raise ValueError("realtime input exceeds character limit")
         try:
-            response = await self.context.llm_generate(
-                chat_provider_id=provider, prompt=prompt
+            response = await asyncio.wait_for(
+                self.context.llm_generate(chat_provider_id=provider, prompt=prompt),
+                timeout=self.config.get("maintenance_llm_timeout", 120),
             )
         except Exception as exc:
             if is_upstream_refusal(exc):
