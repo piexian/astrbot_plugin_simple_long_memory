@@ -16,10 +16,12 @@ import html
 import json
 import math
 import re
+import secrets
 import shlex
 import time
 import weakref
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -32,7 +34,6 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.api.util import SessionController, SessionWaiter
 from astrbot.core.config import AstrBotConfig
-from astrbot.core.utils.session_waiter import FILTERS
 
 from .config_compat import build_flat_config_view
 from .extraction_utils import parse_realtime_memories
@@ -324,20 +325,147 @@ class ConfirmationResult:
 class _ConfirmationSessionFilter:
     """Bind a confirmation session to one UMO and its original sender."""
 
-    def __init__(self, event: AstrMessageEvent):
+    def __init__(self, event: AstrMessageEvent, nonce: str = ""):
         self._umo = event.unified_msg_origin
         self._sender_id = str(event.get_sender_id())
+        self.nonce = nonce
         self.session_id = (
             f"simple_long_memory:confirmation:{self._umo}:{self._sender_id}"
         )
 
+    @property
+    def umo(self) -> str:
+        return self._umo
+
+    @property
+    def sender_id(self) -> str:
+        return self._sender_id
+
     def filter(self, event: AstrMessageEvent) -> str:
         if (
-            event.unified_msg_origin == self._umo
+            not event.is_button_interaction()
+            and event.unified_msg_origin == self._umo
             and str(event.get_sender_id()) == self._sender_id
         ):
             return self.session_id
         return f"{self.session_id}:unmatched:{id(self)}"
+
+
+def _build_confirmation_row(
+    event: AstrMessageEvent, nonce: str
+) -> Comp.ActionRow | None:
+    """为外部 IM 构造 60 秒确认/取消按钮行；ChatUI 不附加按钮。"""
+    if _chatui_view_supported(event):
+        return None
+    data = {
+        "sender_id": str(event.get_sender_id()),
+        "umo": event.unified_msg_origin,
+        "nonce": nonce,
+    }
+    return Comp.ActionRow(
+        buttons=[
+            Comp.Button(
+                id="simple_long_memory:confirm",
+                label="确认执行",
+                action=Comp.Button.CallbackAction(data=data),
+                style=Comp.Button.Style.DANGER,
+            ),
+            Comp.Button(
+                id="simple_long_memory:cancel",
+                label="取消",
+                action=Comp.Button.CallbackAction(data=dict(data)),
+                style=Comp.Button.Style.DEFAULT,
+            ),
+        ],
+        action_timeout=CONFIRMATION_TIMEOUT_SECONDS,
+        fallback_text=(
+            f"请原发送者（{data['sender_id']}）在原会话 "
+            f"{CONFIRMATION_TIMEOUT_SECONDS} 秒内回复“确认”执行，或回复“取消”放弃。"
+        ),
+    )
+
+
+@contextmanager
+def _confirmation_session(
+    event: AstrMessageEvent,
+    waiters: set[SessionWaiter],
+    *,
+    text: str,
+    timeout: int = CONFIRMATION_TIMEOUT_SECONDS,
+    nonce: str | None = None,
+) -> Iterator[tuple[Any | None, Callable[[], Awaitable[ConfirmationResult]]]]:
+    """登记确认会话并返回待发送提示与等待函数，退出时同步撤销等待器。"""
+    session_filter = _ConfirmationSessionFilter(
+        event, nonce=secrets.token_hex(12) if nonce is None else nonce
+    )
+    if any(waiter.session_id == session_filter.session_id for waiter in waiters):
+
+        async def busy_wait() -> ConfirmationResult:
+            return ConfirmationResult("busy")
+
+        yield None, busy_wait
+        return
+
+    waiter = SessionWaiter(session_filter, session_filter.session_id, False)
+    result: ConfirmationResult | None = None
+
+    async def handle(controller: SessionController, incoming: AstrMessageEvent) -> None:
+        nonlocal result
+        if (
+            incoming.unified_msg_origin != session_filter.umo
+            or str(incoming.get_sender_id()) != session_filter.sender_id
+        ):
+            return
+        if incoming.is_button_interaction():
+            interaction = incoming.get_button_interaction()
+            data = interaction.data if interaction is not None else None
+            action_id = interaction.action_id if interaction is not None else ""
+            if (
+                action_id
+                not in {"simple_long_memory:confirm", "simple_long_memory:cancel"}
+                or not isinstance(data, dict)
+                or data.get("nonce") != session_filter.nonce
+            ):
+                return
+            status = (
+                "confirmed"
+                if action_id == "simple_long_memory:confirm"
+                else "cancelled"
+            )
+            result = ConfirmationResult(status, incoming)
+            controller.stop()
+            return
+        text_in = (incoming.message_str or "").strip()
+        if text_in == CONFIRMATION_WORD:
+            result = ConfirmationResult("confirmed", incoming)
+            controller.stop()
+            return
+        if text_in in CONFIRMATION_CANCEL_WORDS:
+            result = ConfirmationResult("cancelled", incoming)
+            controller.stop()
+            return
+        await incoming.send(incoming.plain_result("请输入“确认”执行，发送“取消”放弃。"))
+
+    async def wait() -> ConfirmationResult:
+        try:
+            await future
+        except TimeoutError:
+            return ConfirmationResult("timeout")
+        return result or ConfirmationResult("cancelled")
+
+    row = _build_confirmation_row(event, session_filter.nonce)
+    prompt = (
+        event.plain_result(text)
+        if row is None
+        else event.chain_result([Comp.Plain(text), row])
+    )
+    waiters.add(waiter)
+    future = waiter.start_wait(handle, timeout=timeout)
+    try:
+        yield prompt, wait
+    finally:
+        waiter.close()
+        waiters.discard(waiter)
 
 
 async def _wait_for_confirmation(
@@ -345,40 +473,13 @@ async def _wait_for_confirmation(
     waiters: set[SessionWaiter],
     *,
     timeout: int = CONFIRMATION_TIMEOUT_SECONDS,
+    nonce: str = "",
 ) -> ConfirmationResult:
-    """Wait for an exact confirmation message from the original sender."""
-    session_filter = _ConfirmationSessionFilter(event)
-    if any(waiter.session_id == session_filter.session_id for waiter in waiters):
-        return ConfirmationResult("busy")
-
-    waiter = SessionWaiter(session_filter, session_filter.session_id, False)
-    waiters.add(waiter)
-    result: ConfirmationResult | None = None
-
-    async def handle(controller: SessionController, incoming: AstrMessageEvent) -> None:
-        nonlocal result
-        text = (incoming.message_str or "").strip()
-        if text == CONFIRMATION_WORD:
-            result = ConfirmationResult("confirmed", incoming)
-            controller.stop()
-            return
-        if text in CONFIRMATION_CANCEL_WORDS:
-            result = ConfirmationResult("cancelled", incoming)
-            controller.stop()
-            return
-        await incoming.send(incoming.plain_result("请输入“确认”执行，发送“取消”放弃。"))
-
-    # 消息派发只遍历 FILTERS 中登记的过滤器，手工构造的 waiter 需自行登记
-    FILTERS.append(session_filter)
-    try:
-        await waiter.register_wait(handle, timeout=timeout)
-    except TimeoutError:
-        return ConfirmationResult("timeout")
-    finally:
-        waiters.discard(waiter)
-        if session_filter in FILTERS:
-            FILTERS.remove(session_filter)
-    return result or ConfirmationResult("cancelled")
+    """Wait for an exact confirmation message or button from the original sender."""
+    with _confirmation_session(
+        event, waiters, text="", timeout=timeout, nonce=nonce
+    ) as (_prompt, wait):
+        return await wait()
 
 
 @dataclass(frozen=True)
@@ -421,15 +522,12 @@ async def _wait_for_choice(
             incoming.plain_result(f"请输入 1-{count} 的序号，发送“取消”放弃。")
         )
 
-    FILTERS.append(session_filter)
     try:
         await waiter.register_wait(handle, timeout=timeout)
     except TimeoutError:
         return ChoiceResult("timeout")
     finally:
         waiters.discard(waiter)
-        if session_filter in FILTERS:
-            FILTERS.remove(session_filter)
     return result or ChoiceResult("cancelled")
 
 
@@ -1398,6 +1496,7 @@ class MemoryPlugin(Star):
         self._flat_config = self.config
         # 命令与审核卡片的待审裁决互斥锁，覆盖读队列→执行→写回
         self._review_lock = asyncio.Lock()
+        self._danger_op_lock = asyncio.Lock()
         self.memory_mgr: MemoryManager | None = None
         self._contact_write_times: dict[tuple[str, ...], float] = {}
         self._last_ttl_expire = 0.0
@@ -4242,16 +4341,20 @@ class MemoryPlugin(Star):
         preview, scope = await self._preview_clear_memories(
             event, all_users=args["all"], target_user_id=args["user"]
         )
-        yield event.plain_result(
-            "[清空确认]\n"
-            f"  范围: {scope}\n"
-            f"  预计影响: {preview} 条\n"
-            "  接触记录: 同范围一并清空\n"
-            "  请在本会话发送“确认”执行，发送“取消”放弃"
-        )
-        confirmation = await _wait_for_confirmation(
-            event, _get_confirmation_waiters(self)
-        )
+        with _confirmation_session(
+            event,
+            _get_confirmation_waiters(self),
+            text=(
+                "[清空确认]\n"
+                f"  范围: {scope}\n"
+                f"  预计影响: {preview} 条\n"
+                "  接触记录: 同范围一并清空\n"
+                "  请在本会话发送“确认”执行，发送“取消”放弃"
+            ),
+        ) as (prompt, wait):
+            if prompt is not None:
+                yield prompt
+            confirmation = await wait()
         if confirmation.status == "timeout":
             yield event.plain_result("确认超时，操作未执行")
             return
@@ -4281,13 +4384,53 @@ class MemoryPlugin(Star):
             )
         )
 
-    def _get_danger_op_lock(self) -> asyncio.Lock:
-        """延迟初始化控制台危险操作互斥锁，避免并发重复执行。"""
-        lock = getattr(self, "_danger_op_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._danger_op_lock = lock
-        return lock
+    async def _handle_confirmation_button(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[Any, None]:
+        """校验按钮发起者、会话与 nonce，仅通过 SessionWaiter.trigger 唤醒原命令。"""
+        if _chatui_view_supported(event):
+            return
+        interaction = event.get_button_interaction()
+        if interaction is None:
+            return
+        data = interaction.data if isinstance(interaction.data, dict) else {}
+        nonce = data.get("nonce")
+        if (
+            set(data) != {"sender_id", "umo", "nonce"}
+            or data.get("sender_id") != str(event.get_sender_id())
+            or data.get("umo") != event.unified_msg_origin
+            or not isinstance(nonce, str)
+            or not nonce
+        ):
+            yield event.plain_result("仅原发起者可在原会话操作此按钮。")
+            return
+        session_id = _ConfirmationSessionFilter(event).session_id
+        waiter = next(
+            (
+                item
+                for item in _get_confirmation_waiters(self)
+                if item.session_id == session_id
+                and getattr(item.session_filter, "nonce", None) == nonce
+                and not item.session_controller.future.done()
+            ),
+            None,
+        )
+        if waiter is None:
+            yield event.plain_result("按钮已失效或操作已结束，请忽略。")
+            return
+        await SessionWaiter.trigger(waiter.session_id, event)
+
+    @filter.button_action("simple_long_memory:confirm")
+    async def confirm_action_button(self, event: AstrMessageEvent):
+        """外部 IM 高危确认按钮：唤醒当前 nonce 对应的确认等待器。"""
+        async for result in self._handle_confirmation_button(event):
+            yield result
+
+    @filter.button_action("simple_long_memory:cancel")
+    async def confirm_cancel_button(self, event: AstrMessageEvent):
+        """外部 IM 高危取消按钮：唤醒当前 nonce 对应的取消等待器。"""
+        async for result in self._handle_confirmation_button(event):
+            yield result
 
     def _new_console_preview(
         self,
@@ -4514,7 +4657,7 @@ class MemoryPlugin(Star):
                 data=await self._build_console_payload(event, error=error)
             )
             return
-        async with self._get_danger_op_lock():
+        async with self._danger_op_lock:
             if not event.is_admin():
                 yield event.view_result(
                     data=await self._build_console_payload(
@@ -4655,18 +4798,22 @@ class MemoryPlugin(Star):
                 yield event.plain_result("重建/迁移正在进行中，不能清理缓存")
                 return
             cache_fingerprint = self.memory_mgr.rebuild_cache_fingerprint(cache_status)
-            yield event.plain_result(
-                "[清理重建缓存确认]\n"
-                f"  缓存记录数: {cache_status.get('memory_records', 0)}\n"
-                f"  缓冲写入数: {cache_status.get('pending_writes', 0)}\n"
-                f"  上次状态: {cache_status.get('status', '无')}\n"
-                f"  源知识库: {cache_status.get('source_kb', '无')}\n"
-                f"  目标知识库: {cache_status.get('target_kb', '无')}\n"
-                "  请在本会话发送“确认”执行，发送“取消”放弃"
-            )
-            confirmation = await _wait_for_confirmation(
-                event, _get_confirmation_waiters(self)
-            )
+            with _confirmation_session(
+                event,
+                _get_confirmation_waiters(self),
+                text=(
+                    "[清理重建缓存确认]\n"
+                    f"  缓存记录数: {cache_status.get('memory_records', 0)}\n"
+                    f"  缓冲写入数: {cache_status.get('pending_writes', 0)}\n"
+                    f"  上次状态: {cache_status.get('status', '无')}\n"
+                    f"  源知识库: {cache_status.get('source_kb', '无')}\n"
+                    f"  目标知识库: {cache_status.get('target_kb', '无')}\n"
+                    "  请在本会话发送“确认”执行，发送“取消”放弃"
+                ),
+            ) as (prompt, wait):
+                if prompt is not None:
+                    yield prompt
+                confirmation = await wait()
             if confirmation.status == "timeout":
                 yield event.plain_result("确认超时，操作未执行")
                 return
@@ -4750,7 +4897,12 @@ class MemoryPlugin(Star):
                 yield event.plain_result(report)
                 return
         report += "  请在本会话发送“确认”执行，发送“取消”放弃"
-        yield event.plain_result(report)
+        with _confirmation_session(
+            event, _get_confirmation_waiters(self), text=report
+        ) as (prompt, wait):
+            if prompt is not None:
+                yield prompt
+            confirmation = await wait()
         logger.debug(
             "[简单长期记忆] rebuild 确认预览: mode=%s, source_count=%s, "
             "target_count=%s, target_missing=%s, session_confirmation=%s",
@@ -4759,9 +4911,6 @@ class MemoryPlugin(Star):
             target_count,
             target_missing,
             True,
-        )
-        confirmation = await _wait_for_confirmation(
-            event, _get_confirmation_waiters(self)
         )
         if confirmation.status == "timeout":
             yield event.plain_result("确认超时，操作未执行")
@@ -4793,7 +4942,17 @@ class MemoryPlugin(Star):
         if target_kb_name and not target_kb_id:
             yield event.plain_result("目标知识库不存在，请重新预览确认")
             return
-
+        current_source_count = await self.memory_mgr.count_kb_memory_records_by_name(
+            self.memory_mgr.current_kb_name
+        )
+        current_target_count = (
+            await self.memory_mgr.count_kb_memory_records_by_name(target_kb_name)
+            if target_kb_name
+            else current_source_count
+        )
+        if current_source_count != source_count or current_target_count != target_count:
+            yield event.plain_result("确认期间记忆数量已变化，请重新预览确认")
+            return
         if target_kb_name:
             yield event.plain_result(
                 f"正在迁移记忆到知识库 '{target_kb_name}'，请稍候..."
@@ -4963,16 +5122,20 @@ class MemoryPlugin(Star):
             return
 
         async with self._kb_create_lock:
-            yield event.plain_result(
-                f"[创建确认]\n"
-                f"  知识库 '{target_kb_name}' 不存在\n"
-                f"  当前知识库: {self.memory_mgr.current_kb_name}"
-                f"（{source_count} 条记忆）\n"
-                f"  回复“确认”创建并选择嵌入模型，发送“取消”放弃"
-            )
-            create_confirm = await _wait_for_confirmation(
-                event, _get_confirmation_waiters(self)
-            )
+            with _confirmation_session(
+                event,
+                _get_confirmation_waiters(self),
+                text=(
+                    f"[创建确认]\n"
+                    f"  知识库 '{target_kb_name}' 不存在\n"
+                    f"  当前知识库: {self.memory_mgr.current_kb_name}"
+                    f"（{source_count} 条记忆）\n"
+                    f"  回复“确认”创建并选择嵌入模型，发送“取消”放弃"
+                ),
+            ) as (prompt, wait):
+                if prompt is not None:
+                    yield prompt
+                create_confirm = await wait()
             if create_confirm.status == "timeout":
                 yield event.plain_result("确认超时，未创建知识库")
                 return
@@ -5037,18 +5200,22 @@ class MemoryPlugin(Star):
             )
             source_kb_name = self.memory_mgr.current_kb_name
             source_kb_id = await self.memory_mgr.get_kb_id_by_name(source_kb_name)
-            yield event.plain_result(
-                f"[迁移确认]\n"
-                f"  源知识库: {source_kb_name}\n"
-                f"  新知识库: {target_kb_name}\n"
-                f"  嵌入模型: {provider['model']}（{provider['dim']} 维）\n"
-                f"  待复制记忆: {source_count} 条\n"
-                f"  迁移只复制，源库保持原样\n"
-                f"  请在本会话发送“确认”执行，发送“取消”放弃"
-            )
-            confirmation = await _wait_for_confirmation(
-                event, _get_confirmation_waiters(self)
-            )
+            with _confirmation_session(
+                event,
+                _get_confirmation_waiters(self),
+                text=(
+                    f"[迁移确认]\n"
+                    f"  源知识库: {source_kb_name}\n"
+                    f"  新知识库: {target_kb_name}\n"
+                    f"  嵌入模型: {provider['model']}（{provider['dim']} 维）\n"
+                    f"  待复制记忆: {source_count} 条\n"
+                    f"  迁移只复制，源库保持原样\n"
+                    f"  请在本会话发送“确认”执行，发送“取消”放弃"
+                ),
+            ) as (prompt, wait):
+                if prompt is not None:
+                    yield prompt
+                confirmation = await wait()
             if confirmation.status == "timeout":
                 yield event.plain_result("确认超时，未创建知识库")
                 return
@@ -5065,7 +5232,13 @@ class MemoryPlugin(Star):
             current_source_id = await self.memory_mgr.get_kb_id_by_name(
                 self.memory_mgr.current_kb_name
             )
-            if current_source_id != source_kb_id:
+            current_source_count = (
+                await self.memory_mgr.count_kb_memory_records_by_name(source_kb_name)
+            )
+            if (
+                current_source_id != source_kb_id
+                or current_source_count != source_count
+            ):
                 yield event.plain_result("知识库状态已变化，请重新预览确认")
                 return
 
@@ -5177,18 +5350,21 @@ class MemoryPlugin(Star):
         else:
             title = "[清理旧库记忆确认]"
             action = "删除旧库中的插件记忆、关联、接触与缓冲数据，保留知识库本体"
-        yield event.plain_result(
-            f"{title}\n"
-            f"  源知识库: {source_kb_name}（{check['source_count']} 条记忆）\n"
-            f"  当前知识库: {self.memory_mgr.current_kb_name}"
-            f"（{check['target_count']} 条记忆）\n"
-            f"  操作: {action}\n"
-            f"  请在本会话发送“确认”执行，发送“取消”放弃"
-        )
-
-        confirmation = await _wait_for_confirmation(
-            event, _get_confirmation_waiters(self)
-        )
+        with _confirmation_session(
+            event,
+            _get_confirmation_waiters(self),
+            text=(
+                f"{title}\n"
+                f"  源知识库: {source_kb_name}（{check['source_count']} 条记忆）\n"
+                f"  当前知识库: {self.memory_mgr.current_kb_name}"
+                f"（{check['target_count']} 条记忆）\n"
+                f"  操作: {action}\n"
+                f"  请在本会话发送“确认”执行，发送“取消”放弃"
+            ),
+        ) as (prompt, wait):
+            if prompt is not None:
+                yield prompt
+            confirmation = await wait()
         if confirmation.status == "timeout":
             yield event.plain_result("确认超时，操作未执行")
             return
@@ -5897,11 +6073,14 @@ class MemoryPlugin(Star):
         preview_lines.append(
             f"  请在 {CONFIRMATION_TIMEOUT_SECONDS} 秒内发送“确认”执行，发送“取消”放弃"
         )
-        yield event.plain_result("\n".join(preview_lines))
-
-        confirmation = await _wait_for_confirmation(
-            event, _get_confirmation_waiters(self)
-        )
+        with _confirmation_session(
+            event,
+            _get_confirmation_waiters(self),
+            text="\n".join(preview_lines),
+        ) as (prompt, wait):
+            if prompt is not None:
+                yield prompt
+            confirmation = await wait()
         if confirmation.status == "timeout":
             yield event.plain_result("确认超时，操作未执行")
             return

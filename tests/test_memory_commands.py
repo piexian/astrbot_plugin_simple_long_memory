@@ -14,6 +14,7 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
 
+import astrbot.api.message_components as Comp
 from astrbot.core.pipeline.process_stage.stage import ProcessStage
 from astrbot.core.utils.session_waiter import FILTERS, USER_SESSIONS
 from real_stack import (
@@ -276,6 +277,33 @@ class MemoryCommandTests(_PluginCase):
         # 取消：一条也不删
         result = await self.cmd("cmd_clear", _event(message_str="memory clear"), "取消")
         self.assertEqual(result[-1], "操作已取消，未删除任何记忆")
+        self.assertEqual(len(await _active_uris(self.mgr)), 3)
+        event = _event(message_str="memory clear")
+        gen = self.plugin.cmd_clear(event)
+        preview = await gen.__anext__()
+        row = preview.chain[1]
+        self.assertIsInstance(row, Comp.ActionRow)
+        self.assertEqual(row.action_timeout, 60)
+        self.assertIn("原发送者", row.fallback_text)
+        self.assertIn("60 秒", row.fallback_text)
+        cancel = next(b for b in row.buttons if b.id.endswith(":cancel"))
+        outsider = _event(sender="u2")
+        outsider.message_obj.message = [
+            Comp.ButtonInteraction(
+                action_id=cancel.id, data=cancel.action.data, interaction_id="x1"
+            )
+        ]
+        denied = [r async for r in self.plugin.confirm_cancel_button(outsider)]
+        self.assertIn("仅原发起者", denied[0].get_plain_text())
+        session_id = plugin_main._ConfirmationSessionFilter(event).session_id
+        self.assertIn(session_id, USER_SESSIONS)
+        owner_click = _reply_event(event, "")
+        owner_click.message_obj.message = outsider.message_obj.message
+        self.assertEqual(
+            [r async for r in self.plugin.confirm_cancel_button(owner_click)], []
+        )
+        cancelled = await asyncio.wait_for(collect_command_text(gen), timeout=5)
+        self.assertEqual(cancelled[-1], "操作已取消，未删除任何记忆")
         self.assertEqual(len(await _active_uris(self.mgr)), 3)
 
         # 确认：只清当前用户，其他用户记忆不受影响
