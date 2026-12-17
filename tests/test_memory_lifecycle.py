@@ -469,6 +469,31 @@ class StoreMemoryDedupTests(RealStackTestCase):
         self.assertEqual((first, second), ("facts://coffee", "facts://coffee"))
         self.assertEqual(len(await self.active_docs()), 1)
 
+    async def test_uri_reuse_requires_owner_active_and_legacy_content(self):
+        content = "  用户喜欢手冲咖啡\n\n每天早上喝一杯  "
+        meta = make_memory_meta("facts://legacy", disclosure="早上", entities=["咖啡"])
+        meta.pop("owner_user_id")
+        meta["user_id"] = "qq_u1"
+        legacy = memory_manager_module.format_memory_content(content, meta)
+        await self.start_stack(
+            with_decision=False,
+            memories=[
+                ("legacy", legacy, meta),
+                ("other", content, make_memory_meta("facts://other", owner="qq_u2")),
+                ("old", content, make_memory_meta("facts://old", deprecated=True)),
+            ],
+        )
+        event = real_message_event(umo="qq:FriendMessage:u1", sender_id="u1")
+        results = [
+            await self.mgr.store_memory(event, content.strip(), "facts", uri=uri)
+            for uri in ("facts://legacy", "facts://other", "facts://old")
+        ]
+        self.assertEqual(results[0], "facts://legacy")
+        self.assertEqual(
+            (results[1] != "facts://other", results[2] != "facts://old"),
+            (True, True),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

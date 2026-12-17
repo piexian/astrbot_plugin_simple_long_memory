@@ -944,6 +944,76 @@ class MemoryManager:
         )
         return docs[0] if docs else None
 
+    async def _find_uri_doc(
+        self, kb_helper: KBHelper, uri: str
+    ) -> dict[str, Any] | None:
+        if not uri:
+            return None
+        docs = await kb_helper.vec_db.document_storage.get_documents(
+            metadata_filters={"uri": uri}, limit=1
+        )
+        return docs[0] if docs else None
+
+    @staticmethod
+    def _owner_identity(metadata: dict[str, Any]) -> tuple[str, set[str]]:
+        """返回主归属和完整归属者集合"""
+        primary = str(
+            metadata.get("owner_user_id") or metadata.get("user_id") or ""
+        ).strip()
+        owners = metadata.get("owner_user_ids")
+        if not isinstance(owners, list) or not owners:
+            owners = [primary]
+        return primary, {str(owner).strip() for owner in owners if str(owner).strip()}
+
+    def _matches_uri_doc(
+        self,
+        doc: dict[str, Any],
+        incoming: dict[str, Any],
+        content: str,
+        kb_id: str,
+    ) -> bool:
+        """校验同 URI 记录是否可复用"""
+        meta = _safe_parse_metadata(doc.get("metadata", {}))
+        scope = str(incoming.get("memory_scope") or "")
+        stored_kb_id = str(meta.get("kb_id") or "")
+        if (
+            meta.get("is_memory_record") is not True
+            or meta.get("deprecated") is not False
+            or (stored_kb_id and stored_kb_id != kb_id)
+            or not scope
+            or str(meta.get("memory_scope") or "") != scope
+            or str(meta.get("domain") or "") != str(incoming.get("domain") or "")
+        ):
+            return False
+        if scope == MemoryScope.PERSONAL:
+            stored_owner, stored_owners = self._owner_identity(meta)
+            incoming_owner, incoming_owners = self._owner_identity(incoming)
+            if (
+                not incoming_owner
+                or stored_owner != incoming_owner
+                or stored_owners != incoming_owners
+            ):
+                return False
+            if not self.config.get("global_memory", True):
+                if str(meta.get("umo") or "") != str(incoming.get("umo") or ""):
+                    return False
+        elif scope == MemoryScope.GROUP:
+            session_id = str(incoming.get("owner_session_id") or "")
+            if not session_id or str(meta.get("owner_session_id") or "") != session_id:
+                return False
+        elif scope == MemoryScope.CONVERSATION:
+            umo = str(incoming.get("umo") or "")
+            if not umo or str(meta.get("umo") or "") != umo:
+                return False
+        elif scope != MemoryScope.GLOBAL:
+            return False
+        old_content = str(meta.get("memory_content") or "").strip()
+        if not old_content:
+            old_content = self._memory_content_from_text(
+                str(doc.get("text") or ""), meta
+            )
+        return old_content == content.strip()
+
     async def _repair_kb_document_for_vector_doc(
         self,
         kb_helper: KBHelper,
@@ -1449,23 +1519,6 @@ class MemoryManager:
             if skipped_ready:
                 await self.ensure_kb_ready()
 
-            # URI 去重：同名 URI 已存在时，内容相同则跳过，内容不同则换新 URI
-            existing = await self.vec_db.document_storage.get_documents(
-                metadata_filters={"uri": uri}, limit=1
-            )
-            if existing:
-                old_meta = _safe_parse_metadata(existing[0].get("metadata", {}))
-                old_content = str(old_meta.get("memory_content") or "").strip()
-                if not old_content:
-                    old_content = self._memory_content_from_text(
-                        existing[0].get("text", "")
-                    )
-                if old_content == content.strip():
-                    logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
-                    return uri
-                uri = str(MemoryURI.generate(domain))
-                logger.debug(f"[简单长期记忆] URI 冲突且内容不同，已重新生成: {uri}")
-
             metadata = self._build_memory_metadata(
                 event,
                 domain=domain,
@@ -1486,6 +1539,17 @@ class MemoryManager:
             # 调用方附加的 provenance 字段（如 created_by）；系统字段以显式赋值为准
             if extra_metadata:
                 metadata.update(extra_metadata)
+
+            existing = await self._find_uri_doc(self._kb_helper, uri)
+            if existing and self._matches_uri_doc(
+                existing, metadata, content, self._kb_helper.kb.kb_id
+            ):
+                logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
+                return uri
+            if existing:
+                uri = str(MemoryURI.generate(domain))
+                metadata["uri"] = uri
+                logger.debug(f"[简单长期记忆] URI 冲突，已重新生成: {uri}")
 
             # 生成 KB 文档 ID 并关联到向量条目
             doc_id = str(uuid.uuid4())
@@ -3369,7 +3433,7 @@ class MemoryManager:
                     continue
             content = str(metadata.get("memory_content") or "").strip()
             if not content:
-                content = self._memory_content_from_text(str(text or ""))
+                content = self._memory_content_from_text(str(text or ""), metadata)
             resolved[uri] = {
                 "uri": uri,
                 "content": content,
@@ -4213,7 +4277,7 @@ class MemoryManager:
     ) -> dict[str, Any]:
         """将重建缓存中的旧记录规范化为当前 metadata 结构。"""
         meta = MemoryMetadata.from_dict(metadata)
-        content = meta.memory_content or self._memory_content_from_text(text)
+        content = meta.memory_content or self._memory_content_from_text(text, meta)
         now = datetime.now(timezone.utc).isoformat()
         created_at = meta.created_at or now
         owner_user_id = meta.owner_user_id or meta.user_id
@@ -4242,11 +4306,34 @@ class MemoryManager:
             normalized["visibility"] = MemoryVisibility.GROUP
         return normalized
 
-    def _memory_content_from_text(self, text: str) -> str:
-        for line in str(text).splitlines():
-            if line.startswith("memory: "):
-                return line.removeprefix("memory: ").strip()
-        return str(text).strip()
+    def _memory_content_from_text(
+        self,
+        text: str,
+        metadata: MemoryMetadata | dict[str, Any] | None = None,
+    ) -> str:
+        """按 format_memory_content 格式解析正文，保留多行与缩进。"""
+        raw = str(text)
+        lines = raw.splitlines()
+        start = next(
+            (index for index, line in enumerate(lines) if line.startswith("memory: ")),
+            None,
+        )
+        if start is None:
+            return raw.strip()
+        body = [lines[start].removeprefix("memory: ")]
+        rest = lines[start + 1 :]
+        if metadata is not None:
+            tail = format_memory_content("", metadata).splitlines()[2:]
+            if tail and rest[-len(tail) :] == tail:
+                rest = rest[: -len(tail)]
+        else:
+            end = len(rest)
+            for prefix in ("topics: ", "entities: ", "recall_when: "):
+                if end > 0 and rest[end - 1].startswith(prefix):
+                    end -= 1
+            rest = rest[:end]
+        body.extend(rest)
+        return "\n".join(body).strip()
 
     async def rebuild_memories(
         self,
@@ -5284,8 +5371,10 @@ class MemoryManager:
             content = item["content"]
             uri = item.get("uri", "")
             try:
-                existing_doc = await self._find_memory_doc_by_uri(write_kb, uri)
-                if existing_doc:
+                existing_doc = await self._find_uri_doc(write_kb, uri)
+                if existing_doc and self._matches_uri_doc(
+                    existing_doc, item, content, write_kb.kb.kb_id
+                ):
                     if await self._repair_kb_document_for_vector_doc(
                         write_kb,
                         existing_doc,
@@ -5295,6 +5384,11 @@ class MemoryManager:
                         continue
                     retry_pending.append(item)
                     continue
+                if existing_doc:
+                    uri = str(MemoryURI.generate(str(item["domain"])))
+                    item["uri"] = uri
+                    item["uri_conflict"] = True
+                    logger.debug(f"[简单长期记忆] URI 冲突，已重新生成: {uri}")
 
                 # 语义去重：召回相似记忆，高相似度则跳过
                 memory_scope = normalize_memory_scope(
@@ -5316,11 +5410,13 @@ class MemoryManager:
                     filters["owner_user_id"] = item.get(
                         "owner_user_id", item["user_id"]
                     )
-                candidates = await write_kb.vec_db.retrieve(
-                    query=content,
-                    k=1,
-                    metadata_filters=filters,
-                )
+                candidates = []
+                if not item.get("uri_conflict", False):
+                    candidates = await write_kb.vec_db.retrieve(
+                        query=content,
+                        k=1,
+                        metadata_filters=filters,
+                    )
                 if candidates and candidates[0].similarity >= SIMILARITY_THRESHOLD:
                     logger.debug(
                         f"[简单长期记忆] 缓冲写入去重跳过: {item['uri']}, "
