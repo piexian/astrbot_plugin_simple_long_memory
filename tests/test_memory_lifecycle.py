@@ -7,6 +7,7 @@ MemoryPlugin/MemoryManager 真实实例，Embedding 请求由 real_stack 的本�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -368,6 +369,35 @@ class PendingWriteRecoveryTests(_KvPluginCase):
         self.assertIn("手冲咖啡", docs[0]["text"])
         hits = await restarted.vec_db.retrieve("手冲咖啡", k=3)
         self.assertEqual({_doc_metadata(hit.data)["uri"] for hit in hits}, {uri})
+
+
+class PluginTerminateTests(_KvPluginCase):
+    async def test_terminate_cancels_running_background_tasks_and_clears_state(self):
+        await self.start_kv_stack()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def long_running():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        task = asyncio.create_task(long_running())
+        self.plugin._background_tasks.add(task)
+        task.add_done_callback(self.plugin._background_tasks.discard)
+        self.plugin._contact_write_times[("qq", "u1")] = 1.0
+        await asyncio.wait_for(started.wait(), 2)
+
+        await self.plugin.terminate()
+
+        self.assertTrue(task.cancelled() and cancelled.is_set())
+        self.assertEqual(
+            (self.plugin._background_tasks, self.plugin._contact_write_times),
+            (set(), {}),
+        )
 
 
 class RebuildLifecycleTests(_KvPluginCase):

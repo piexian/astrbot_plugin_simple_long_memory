@@ -1178,6 +1178,13 @@ class MemoryPlugin(Star):
         self._agent_run_states_fallback.clear()
         self._pending_event_snapshots.clear()
         self._pending_event_snapshots_fallback.clear()
+        tasks = tuple(self._background_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()
+        self._contact_write_times.clear()
         logger.info("[简单长期记忆] 插件已卸载")
 
     async def _start_scheduler(self) -> None:
