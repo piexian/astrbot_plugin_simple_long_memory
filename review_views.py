@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
+
+import astrbot.api.message_components as Comp
 
 REVIEW_VIEW_NAME = "memory_review"
 """ChatUI 审核列表卡片视图名，入口为 views/memory_review/index.html。"""
@@ -547,3 +551,58 @@ def format_review_detail_text(detail: dict[str, Any]) -> str:
     lines.append(f"\n/memory review approve {item_id} 批准")
     lines.append(f"/memory review reject {item_id} 废案")
     return "\n".join(lines)
+
+
+def review_item_fingerprint(item: dict[str, Any]) -> str:
+    """计算待审项 ID 与操作的规范化指纹，用于批量审批前复核状态。"""
+    raw = json.dumps(
+        {"id": item.get("id"), "op": item.get("op")},
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def build_review_action_row(
+    item: dict[str, Any],
+    *,
+    next_id: int | None = None,
+    prefix: str = "/",
+) -> Comp.ActionRow:
+    """构造外部 IM 审核按钮行；回调仅携带 ID 与指纹，正文经详情命令查看。"""
+    item_id = item.get("id")
+    fingerprint = review_item_fingerprint(item)
+    buttons = [
+        Comp.Button(
+            id=f"simple_long_memory:review_{suffix}",
+            label=label,
+            action=Comp.Button.CallbackAction(
+                data={"id": item_id, "fingerprint": fingerprint}
+            ),
+            style=style,
+        )
+        for suffix, label, style in [
+            ("approve", "通过", Comp.Button.Style.SUCCESS),
+            ("reject", "废案", Comp.Button.Style.DANGER),
+            ("detail", "查看详情", Comp.Button.Style.PRIMARY),
+            ("next", "下一条", Comp.Button.Style.DEFAULT),
+        ]
+    ]
+    if next_id is not None:
+        next_hint = f"下一条：{prefix}memory review detail {next_id}"
+    else:
+        next_hint = f"查看下一条：{prefix}memory review list"
+    fallback_text = "\n".join(
+        [
+            f"通过：{prefix}memory review approve {item_id}",
+            f"废案：{prefix}memory review reject {item_id}",
+            f"查看详情：{prefix}memory review detail {item_id}",
+            next_hint,
+        ]
+    )
+    return Comp.ActionRow(
+        buttons=buttons,
+        action_timeout=300,
+        fallback_text=fallback_text,
+    )

@@ -474,6 +474,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         )
 
     async def test_plain_platform_yields_text_listing(self):
+        import astrbot.api.message_components as Comp
         from astrbot.api.interactive_ui import ViewResult
 
         uri = await self._store_review_memory("旧事实", uri="facts://old")
@@ -489,6 +490,20 @@ class ReviewViewRealStackTests(RealStackTestCase):
         self.assertIn("#2", text)
         self.assertIn("archive", text)
         self.assertIn("/memory review approve <id>", text)
+        row = result.chain[1]
+        self.assertIsInstance(row, Comp.ActionRow)
+        self.assertIn("/memory review approve 2", row.fallback_text)
+        self.assertIn("/memory review reject 2", row.fallback_text)
+        button = next(b for b in row.buttons if b.id.endswith(":review_approve"))
+        click = real_message_event(sender_id="u2", admin=False)
+        click.message_obj.message = [
+            Comp.ButtonInteraction(
+                action_id=button.id, data=button.action.data, interaction_id="review-2"
+            )
+        ]
+        rejected = await self._collect(self.plugin.review_approve_button(click))
+        self.assertIn("仅管理员可操作待审队列", rejected[0].chain[0].text)
+        self.assertEqual((await self._queue())[0]["status"], "pending")
 
     async def test_overflow_is_visible_and_clearable(self):
         await self._seed_queue()

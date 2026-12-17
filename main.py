@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.agents import TextPart
 from astrbot.api.event import AstrMessageEvent, filter
@@ -94,7 +95,9 @@ from .recall_utils import bound_query, query_max_chars, recall_timeout
 from .review_views import (
     REVIEW_DETAIL_VIEW_NAME,
     REVIEW_VIEW_NAME,
+    build_review_action_row,
     build_review_card_data,
+    build_review_detail_item,
     build_review_workbench_data,
     collect_op_uris,
     collect_review_uris,
@@ -102,6 +105,9 @@ from .review_views import (
     review_item_summary,
     review_op_has_active_memory,
     review_op_stale_reason,
+)
+from .review_views import (
+    review_item_fingerprint as _review_item_fingerprint,
 )
 
 DEFAULT_RECALL_QUERY_OPTIMIZATION_TIMEOUT = 10
@@ -805,17 +811,6 @@ def _get_confirmation_waiters(plugin: Any) -> set[SessionWaiter]:
         waiters = set()
         setattr(plugin, "_confirmation_waiters", waiters)
     return waiters
-
-
-def _review_item_fingerprint(item: dict[str, Any]) -> str:
-    """计算待审项 ID 与操作的规范化指纹，用于批量审批前复核状态。"""
-    raw = json.dumps(
-        {"id": item.get("id"), "op": item.get("op")},
-        sort_keys=True,
-        ensure_ascii=False,
-        default=str,
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 _SUBAGENT_RESULTS_REMINDER_RE = re.compile(
@@ -2488,20 +2483,56 @@ class MemoryPlugin(Star):
                 title="记忆浏览",
             )
             return
+        text = self._render_memory_list_page(
+            event,
+            memories,
+            page=page,
+            total=total,
+            truncated=truncated,
+            all_users=spec["all_users"],
+            has_admin_filter=spec["has_admin_filter"],
+            filter_args=spec["filter_args"],
+            page_size=page_size,
+        )
+        row = self._build_list_page_row(
+            event,
+            page=page,
+            total=total,
+            all_users=spec["all_users"],
+            filters=spec["filters"] if spec["has_admin_filter"] else {},
+            filter_args=spec["filter_args"],
+            page_size=page_size,
+        )
+        yield event.chain_result(
+            [Comp.Plain(text), *([row] if row is not None else [])]
+        )
+
+    def _render_memory_list_page(
+        self,
+        event: AstrMessageEvent,
+        memories: list[dict[str, Any]],
+        *,
+        page: int,
+        total: int,
+        truncated: bool,
+        all_users: bool,
+        has_admin_filter: bool,
+        filter_args: str = "",
+        page_size: int = MEMORY_BROWSER_PAGE_SIZE,
+    ) -> str:
+        """渲染外部 IM 列表页文本，与原 /memory list 输出保持一致。"""
         cmd_prefix = self._get_cmd_prefix(event.unified_msg_origin)
-        if spec["has_admin_filter"]:
+        if has_admin_filter:
             result = format_memory_for_user(
                 memories,
                 page=page,
                 total=total,
                 page_size=page_size,
                 cmd_prefix=cmd_prefix,
-                filter_args=spec["filter_args"],
+                filter_args=filter_args,
                 management=True,
             )
-            yield event.plain_result(f"[管理记忆]\n{result}")
-            return
-        all_users = spec["all_users"]
+            return f"[管理记忆]\n{result}"
         scope = "全局" if all_users else "个人"
         result = format_memory_for_user(
             memories,
@@ -2515,7 +2546,158 @@ class MemoryPlugin(Star):
             result += (
                 "\n\n提示: 群聊可见记忆较多，当前总数受扫描上限影响，可能还有更多记录。"
             )
-        yield event.plain_result(f"[{scope}记忆]\n{result}")
+        return f"[{scope}记忆]\n{result}"
+
+    def _build_list_page_row(
+        self,
+        event: AstrMessageEvent,
+        *,
+        page: int,
+        total: int,
+        all_users: bool,
+        filters: dict[str, Any],
+        filter_args: str = "",
+        page_size: int = MEMORY_BROWSER_PAGE_SIZE,
+    ) -> Comp.ActionRow | None:
+        """为外部 IM 列表构造上一页/下一页按钮；仅一页时返回 None。"""
+        total_pages = max(1, math.ceil(total / page_size))
+        if total_pages <= 1 or page > total_pages:
+            return None
+        prefix = _render_cmd_prefix(self._get_cmd_prefix(event.unified_msg_origin))
+        base_data = {
+            "sender_id": str(event.get_sender_id()),
+            "umo": event.unified_msg_origin,
+            "all_users": all_users,
+            "filters": filters,
+        }
+        buttons: list[Comp.Button] = []
+        fallback_lines: list[str] = []
+        for label, target_page in (
+            ("上一页", page - 1),
+            ("下一页", page + 1),
+        ):
+            if not 1 <= target_page <= total_pages:
+                continue
+            buttons.append(
+                Comp.Button(
+                    id="simple_long_memory:list_page",
+                    label=label,
+                    action=Comp.Button.CallbackAction(
+                        data={**base_data, "page": target_page}
+                    ),
+                    style=Comp.Button.Style.PRIMARY,
+                )
+            )
+            command = " ".join(
+                part
+                for part in (f"{prefix}memory list", filter_args, str(target_page))
+                if part
+            )
+            fallback_lines.append(f"{label}：{command}")
+        if not buttons:
+            return None
+        return Comp.ActionRow(
+            buttons=buttons,
+            action_timeout=300,
+            fallback_text="\n".join(fallback_lines),
+        )
+
+    @staticmethod
+    def _parse_list_page_data(
+        event: AstrMessageEvent, data: Any
+    ) -> tuple[int, bool, dict[str, Any]]:
+        """校验外部 IM 分页按钮的发起者、会话与结构化筛选参数。"""
+        if not isinstance(data, dict) or set(data) != {
+            "sender_id",
+            "umo",
+            "page",
+            "all_users",
+            "filters",
+        }:
+            raise ValueError("无效的分页按钮数据")
+        if data.get("sender_id") != str(event.get_sender_id()):
+            raise PermissionError("仅原发起者可操作此分页按钮")
+        if data.get("umo") != event.unified_msg_origin:
+            raise PermissionError("会话已变化，请重新执行 /memory list")
+        page = data.get("page")
+        all_users = data.get("all_users")
+        filters = data.get("filters")
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            raise ValueError("页码必须是正整数")
+        if not isinstance(all_users, bool) or not isinstance(filters, dict):
+            raise ValueError("分页筛选参数无效")
+        if set(filters) - {"memory_scope", "domain", "owner_user_id", "deprecated"}:
+            raise ValueError("分页筛选参数无效")
+        scope = filters.get("memory_scope", "")
+        domain = filters.get("domain", "")
+        owner = filters.get("owner_user_id", "")
+        deprecated = filters.get("deprecated", False)
+        if (
+            not isinstance(scope, str)
+            or not isinstance(domain, str)
+            or not isinstance(owner, str)
+            or type(deprecated) is not bool
+            or (scope and scope not in ADMIN_MANAGED_SCOPES)
+            or (domain and domain not in VALID_TOOL_DOMAINS)
+        ):
+            raise ValueError("分页筛选参数无效")
+        return page, all_users, dict(filters)
+
+    @filter.button_action("simple_long_memory:list_page")
+    async def memory_list_page_button(self, event: AstrMessageEvent):
+        """外部 IM 记忆列表分页回调：复核发起者、会话与管理员权限后查询目标页。"""
+        interaction = event.get_button_interaction()
+        if interaction is None or _chatui_view_supported(event):
+            return
+        try:
+            page, all_users, filters = self._parse_list_page_data(
+                event, interaction.data
+            )
+            if err := _ensure_initialized(self.memory_mgr):
+                raise ValueError(err)
+            if (all_users or filters) and not event.is_admin():
+                raise PermissionError("该操作需要管理员权限")
+        except (ValueError, PermissionError) as exc:
+            yield event.plain_result(str(exc))
+            return
+        memories, total, truncated = await self._fetch_memory_page(
+            event, page=page, all_users=all_users, filters=filters or None
+        )
+        options = {
+            **({"--all": True} if all_users else {}),
+            **{
+                flag: filters[key]
+                for key, flag in (
+                    ("owner_user_id", "--user"),
+                    ("memory_scope", "--scope"),
+                    ("domain", "--domain"),
+                )
+                if filters.get(key)
+            },
+            **({"--deprecated": True} if filters.get("deprecated") else {}),
+        }
+        filter_args = _format_option_args(options)
+        text = self._render_memory_list_page(
+            event,
+            memories,
+            page=page,
+            total=total,
+            truncated=truncated,
+            all_users=all_users,
+            has_admin_filter=bool(filters),
+            filter_args=filter_args,
+        )
+        row = self._build_list_page_row(
+            event,
+            page=page,
+            total=total,
+            all_users=all_users,
+            filters=filters,
+            filter_args=filter_args,
+        )
+        yield event.chain_result(
+            [Comp.Plain(text), *([row] if row is not None else [])]
+        )
 
     @memory_group.command("search")
     async def cmd_search(self, event: AstrMessageEvent):
@@ -2610,7 +2792,114 @@ class MemoryPlugin(Star):
                 title="记忆详情",
             )
             return
-        yield event.plain_result(_format_memory_detail(detail))
+        text = _format_memory_detail(detail)
+        row = self._build_memory_toggle_row(event, detail)
+        if row is not None:
+            yield event.chain_result([Comp.Plain(text), row])
+            return
+        yield event.plain_result(text)
+
+    def _build_memory_toggle_row(
+        self, event: AstrMessageEvent, detail: dict[str, Any]
+    ) -> Comp.ActionRow | None:
+        """为外部 IM 记忆详情构造废弃/恢复按钮；无编辑权限时返回 None。"""
+        memory = detail["memory"]
+        raw_meta = memory.get("metadata") or {}
+        if not self.memory_mgr.can_edit_managed_memory(event, raw_meta):
+            return None
+        uri = str(MemoryMetadata.from_dict(raw_meta).uri or "").strip()
+        if not uri:
+            return None
+        target_deprecated = not bool(raw_meta.get("deprecated", False))
+        version = raw_meta.get("version", 1)
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            version = 1
+        label = "恢复此记忆" if not target_deprecated else "废弃此记忆"
+        prefix = _render_cmd_prefix(self._get_cmd_prefix(event.unified_msg_origin))
+        command = (
+            f"{prefix}memory restore {uri}"
+            if not target_deprecated
+            else f"{prefix}memory deprecate {uri}"
+        )
+        return Comp.ActionRow(
+            buttons=[
+                Comp.Button(
+                    id="simple_long_memory:toggle_deprecated",
+                    label=label,
+                    action=Comp.Button.CallbackAction(
+                        data={
+                            "uri": uri,
+                            "deprecated": target_deprecated,
+                            "version": version,
+                            "umo": event.unified_msg_origin,
+                            "sender_id": str(event.get_sender_id()),
+                        }
+                    ),
+                    style=(
+                        Comp.Button.Style.DEFAULT
+                        if not target_deprecated
+                        else Comp.Button.Style.DANGER
+                    ),
+                )
+            ],
+            action_timeout=120,
+            fallback_text=f"{label}：{command}",
+        )
+
+    @filter.button_action("simple_long_memory:toggle_deprecated")
+    async def memory_toggle_deprecated_button(self, event: AstrMessageEvent):
+        """外部 IM 详情按钮回调：复核发起者、会话、权限与版本后废弃或恢复记忆。"""
+        interaction = event.get_button_interaction()
+        if interaction is None or _chatui_view_supported(event):
+            return
+        data = interaction.data
+        try:
+            if not isinstance(data, dict) or set(data) != {
+                "uri",
+                "deprecated",
+                "version",
+                "umo",
+                "sender_id",
+            }:
+                raise ValueError("无效的记忆操作按钮数据")
+            if data.get("sender_id") != str(event.get_sender_id()):
+                raise PermissionError("仅原发起者可操作此按钮")
+            if data.get("umo") != event.unified_msg_origin:
+                raise PermissionError("会话已变化，请重新执行 /memory show")
+            uri = data.get("uri")
+            target_deprecated = data.get("deprecated")
+            version = data.get("version")
+            if (
+                not isinstance(uri, str)
+                or not uri.strip()
+                or not isinstance(target_deprecated, bool)
+                or not isinstance(version, int)
+                or isinstance(version, bool)
+                or version < 1
+            ):
+                raise ValueError("记忆操作参数无效")
+            if err := _ensure_initialized(self.memory_mgr):
+                raise ValueError(err)
+        except (ValueError, PermissionError) as exc:
+            yield event.plain_result(str(exc))
+            return
+        uri = uri.strip()
+        ok, err = await self.memory_mgr.set_managed_deprecated(
+            event, uri, target_deprecated, expected_version=version
+        )
+        if not ok:
+            yield event.plain_result(err or "操作失败，请重试")
+            return
+        notice = "已恢复记忆" if not target_deprecated else "已废弃记忆"
+        detail = await self.memory_mgr.get_memory_detail(event, uri)
+        if detail is None:
+            yield event.plain_result(f"{notice}: {uri}")
+            return
+        text = f"{notice}: {uri}\n\n{_format_memory_detail(detail)}"
+        row = self._build_memory_toggle_row(event, detail)
+        yield event.chain_result(
+            [Comp.Plain(text), *([row] if row is not None else [])]
+        )
 
     @memory_group.command("add")
     async def cmd_add(self, event: AstrMessageEvent):
@@ -3541,6 +3830,33 @@ class MemoryPlugin(Star):
             yield event.plain_result(err)
             return
         yield event.plain_result(f"已恢复记忆: {uri}")
+
+    @memory_group.command("deprecate")
+    async def cmd_deprecate(self, event: AstrMessageEvent):
+        """废弃记忆 /memory deprecate <URI>"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(
+            _parse_command_args(event, "memory deprecate")
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        uri = parsed["positional"]
+        if not uri or len(uri.split()) > 1:
+            yield event.plain_result("用法: /memory deprecate <URI>")
+            return
+        try:
+            MemoryURI.parse(uri)
+        except ValueError as exc:
+            yield event.plain_result(f"无效记忆 URI: {exc}")
+            return
+        ok, err = await self.memory_mgr.set_managed_deprecated(event, uri, True)
+        if not ok:
+            yield event.plain_result(err or "废弃失败，请重试")
+            return
+        yield event.plain_result(f"已废弃记忆: {uri}")
 
     @memory_group.command("stats")
     async def cmd_stats(self, event: AstrMessageEvent):
@@ -5233,7 +5549,11 @@ class MemoryPlugin(Star):
                     title="记忆待审列表",
                 )
             else:
-                yield event.plain_result(text)
+                yield event.chain_result(
+                    self._build_review_view_outcome(
+                        event, pending, pending[0], text=text
+                    )
+                )
 
         elif action == "detail":
             (
@@ -5275,7 +5595,14 @@ class MemoryPlugin(Star):
                     title="记忆审核详情",
                 )
             else:
-                yield event.plain_result(detail_text)
+                selected = next(
+                    q for q in pending if q.get("id") == workbench_data["selected_id"]
+                )
+                yield event.chain_result(
+                    self._build_review_view_outcome(
+                        event, pending, selected, text=detail_text
+                    )
+                )
 
         elif action == "clear":
             async with self._review_lock:
@@ -5343,7 +5670,11 @@ class MemoryPlugin(Star):
             )
 
     async def _decide_review_item(
-        self, action: str, target_id: int
+        self,
+        action: str,
+        target_id: int,
+        *,
+        expected_fingerprint: str | None = None,
     ) -> tuple[str, list[dict[str, Any]], int | None, int, dict[str, dict[str, Any]]]:
         """裁决一条待审项；approve 复用 runner.execute_approved，失败保留待审可重试。"""
         async with self._review_lock:
@@ -5356,6 +5687,30 @@ class MemoryPlugin(Star):
                 queue = []
             if not isinstance(overflow, list):
                 overflow = []
+            if expected_fingerprint is not None:
+                matches = [
+                    q
+                    for q in queue
+                    if isinstance(q, dict)
+                    and q.get("status") == "pending"
+                    and q.get("id") == target_id
+                ]
+                if len(matches) != 1:
+                    return (
+                        f"未找到唯一的待审项 #{target_id}（可能已被处理），请刷新列表",
+                        [],
+                        None,
+                        len(overflow),
+                        {},
+                    )
+                if _review_item_fingerprint(matches[0]) != expected_fingerprint:
+                    return (
+                        "待审项内容已变化，请重新执行 /memory review 查看",
+                        [],
+                        None,
+                        len(overflow),
+                        {},
+                    )
             return await self._decide_review_item_locked(
                 action, target_id, queue, overflow
             )
@@ -6079,6 +6434,170 @@ class MemoryPlugin(Star):
         """审核卡片与工作台回调：驳回一条待审操作。"""
         async for result in self._handle_review_action(event, "reject"):
             yield result
+
+    def _build_review_view_outcome(
+        self,
+        event: AstrMessageEvent,
+        pending: list[dict[str, Any]],
+        selected: dict[str, Any],
+        *,
+        text: str,
+        notice: str = "",
+    ) -> list[Any]:
+        """组装外部 IM 审核详情文本与按钮行，标示按钮对应的实际待审 ID。"""
+        selected_id = selected["id"]
+        index = pending.index(selected)
+        next_id = (
+            pending[(index + 1) % len(pending)]["id"] if len(pending) > 1 else None
+        )
+        prefix = _render_cmd_prefix(self._get_cmd_prefix(event.unified_msg_origin))
+        row = build_review_action_row(selected, next_id=next_id, prefix=prefix)
+        if notice:
+            text = f"{notice}\n\n{text}"
+        text = f"{text}\n\n当前按钮操作对象: #{selected_id}"
+        return [Comp.Plain(text), row]
+
+    @staticmethod
+    def _parse_review_button_data(data: Any) -> tuple[int, str]:
+        """校验审核按钮携带的待审 ID 与指纹。"""
+        if not isinstance(data, dict) or set(data) != {"id", "fingerprint"}:
+            raise ValueError("无效的审核按钮数据")
+        item_id = data.get("id")
+        fingerprint = data.get("fingerprint")
+        if not isinstance(item_id, int) or isinstance(item_id, bool) or item_id < 1:
+            raise ValueError("无效的待审 ID")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError("无效的待审指纹")
+        return item_id, fingerprint
+
+    @staticmethod
+    def _review_item_brief(
+        item: dict[str, Any], resolved: dict[str, dict[str, Any]]
+    ) -> str:
+        """生成待审项的一句话摘要，供按钮裁决后提示下一条。"""
+        op = item.get("op") if isinstance(item.get("op"), dict) else {}
+        op_type = item.get("op_type") or op.get("type") or "?"
+        summary = review_item_summary(op, resolved)
+        return f"#{item.get('id')} [{op_type}] {summary}".rstrip()
+
+    async def _load_review_button_view(
+        self, target_id: int, fingerprint: str, *, advance: bool = False
+    ) -> tuple[
+        list[dict[str, Any]], dict[str, Any] | None, dict[str, dict[str, Any]], str
+    ]:
+        """复用 _load_pending_review 校验按钮对应的待审项，并返回详情或循环下一条。"""
+        (
+            pending,
+            _overflow_count,
+            resolved,
+            pruned_count,
+        ) = await self._load_pending_review()
+        if not pending:
+            suffix = self._format_pruned_notice(pruned_count)
+            text = f"当前无待审争议项（{suffix}）" if suffix else "当前无待审争议项"
+            return [], None, {}, text
+        found = next((q for q in pending if q.get("id") == target_id), None)
+        notice = ""
+        if found is None:
+            selected = pending[0]
+            notice = f"原待审项 #{target_id} 已被处理或失效，已切换至当前待审项"
+        elif _review_item_fingerprint(found) != fingerprint:
+            return [], None, {}, "待审项内容已变化，请重新执行 /memory review 查看"
+        elif advance:
+            index = pending.index(found)
+            selected = pending[(index + 1) % len(pending)]
+        else:
+            selected = found
+        return pending, selected, resolved, notice
+
+    def _format_review_decision_outcome(
+        self,
+        event: AstrMessageEvent,
+        feedback: str,
+        pending: list[dict[str, Any]],
+        next_id: int | None,
+        resolved: dict[str, dict[str, Any]],
+        *,
+        target_id: int,
+    ) -> list[Any]:
+        """组装按钮裁决结果与下一条按钮行；无剩余待审项时只返回结果文本。"""
+        if not pending or next_id is None:
+            return [Comp.Plain(feedback)]
+        next_item = next((q for q in pending if q.get("id") == next_id), None)
+        if next_item is None:
+            return [Comp.Plain(feedback)]
+        label = "下一待审项" if next_id != target_id else "保留待审"
+        brief = self._review_item_brief(next_item, resolved)
+        return self._build_review_view_outcome(
+            event,
+            pending,
+            next_item,
+            text=f"{feedback}\n\n{label}: {brief}",
+        )
+
+    async def _handle_review_button(
+        self, event: AstrMessageEvent, action: str
+    ) -> list[Any]:
+        """处理外部 IM 审核按钮点击，统一校验平台、权限、交互与参数。"""
+        if _chatui_view_supported(event):
+            return []
+        if not event.is_admin():
+            return [Comp.Plain("仅管理员可操作待审队列")]
+        interaction = event.get_button_interaction()
+        if interaction is None:
+            return []
+        try:
+            target_id, fingerprint = self._parse_review_button_data(interaction.data)
+        except ValueError as exc:
+            return [Comp.Plain(str(exc))]
+        if action in {"approve", "reject"}:
+            (
+                feedback,
+                pending,
+                next_id,
+                _overflow_count,
+                resolved,
+            ) = await self._decide_review_item(
+                action, target_id, expected_fingerprint=fingerprint
+            )
+            return self._format_review_decision_outcome(
+                event, feedback, pending, next_id, resolved, target_id=target_id
+            )
+        pending, selected, resolved, notice = await self._load_review_button_view(
+            target_id, fingerprint, advance=action == "next"
+        )
+        if selected is None:
+            return [Comp.Plain(notice)]
+        detail_text = format_review_detail_text(
+            build_review_detail_item(selected, resolved)
+        )
+        return self._build_review_view_outcome(
+            event, pending, selected, text=detail_text, notice=notice
+        )
+
+    @filter.button_action("simple_long_memory:review_approve")
+    async def review_approve_button(self, event: AstrMessageEvent):
+        """外部 IM 审核按钮：批准当前指纹匹配的待审项并给出下一条。"""
+        if chain := await self._handle_review_button(event, "approve"):
+            yield event.chain_result(chain)
+
+    @filter.button_action("simple_long_memory:review_reject")
+    async def review_reject_button(self, event: AstrMessageEvent):
+        """外部 IM 审核按钮：驳回当前指纹匹配的待审项并给出下一条。"""
+        if chain := await self._handle_review_button(event, "reject"):
+            yield event.chain_result(chain)
+
+    @filter.button_action("simple_long_memory:review_detail")
+    async def review_detail_button(self, event: AstrMessageEvent):
+        """外部 IM 审核按钮：查看当前指纹匹配的待审项详情。"""
+        if chain := await self._handle_review_button(event, "detail"):
+            yield event.chain_result(chain)
+
+    @filter.button_action("simple_long_memory:review_next")
+    async def review_next_button(self, event: AstrMessageEvent):
+        """外部 IM 审核按钮：循环切换到下一条待审项并刷新按钮行。"""
+        if chain := await self._handle_review_button(event, "next"):
+            yield event.chain_result(chain)
 
     async def _run_memory_test(self, event: AstrMessageEvent) -> str:
         """执行一次记忆写入-读取测试并返回报告"""
