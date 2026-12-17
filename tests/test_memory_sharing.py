@@ -652,14 +652,14 @@ class LinkedRecallTests(RealStackTestCase):
         await self.add_edges(edges)
 
         recalled = await self.recall(top_k=10)
-        self.assertEqual(self.uris(recalled), [root, a, b, c])
+        self.assertEqual(self.uris(recalled), [root, a, b])
         self.assertEqual(recalled[1]["doc_id"], "a")
         self.assertEqual(recalled[1]["content"], "neighbor a")
         self.assertEqual(recalled[1]["text"], "neighbor a")
         admin = real_message_event(umo=PRIVATE_UMO, sender_id="bob", admin=True)
         self.assertEqual(
             self.uris(await self.recall(event=admin, all_users=True, top_k=10)),
-            [root, foreign, a, b],
+            [root, foreign, a],
         )
         self.assertEqual(await self.mgr.link_manager.count_links(), 14)
 
@@ -679,7 +679,8 @@ class LinkedRecallTests(RealStackTestCase):
                 (roots[2], shared, "context", 0.49),
                 (shared, roots[3], "supersedes", 1.0),
                 (best, roots[2], "context", 0.98),
-                (roots[4], fifth, "supports", 0.85),
+                (roots[4], shared, "supports", 0.85),
+                (roots[4], fifth, "supports", 0.5),
                 (roots[5], sixth, "supports", 1.0),
                 (roots[0], roots[5], "related", 1.0),
                 (shared, hop, "related", 1.0),
@@ -687,20 +688,20 @@ class LinkedRecallTests(RealStackTestCase):
         )
 
         recalled = await self.recall(top_k=10)
-        self.assertEqual(self.uris(recalled), [*roots, best, shared, fifth])
+        self.assertEqual(self.uris(recalled), [*roots, best, shared])
         self.assertFalse(any(m["metadata"].get("_is_linked") for m in recalled[:6]))
         for memory, sources, relations in zip(
             recalled[6:],
-            ([roots[2]], roots[:2], [roots[4]]),
-            (["context"], ["related", "supports"], ["supports"]),
+            ([roots[2]], roots[:2] + [roots[4]]),
+            (["context"], ["related", "supports"]),
             strict=True,
         ):
             meta = memory["metadata"]
             self.assertTrue(meta["_is_linked"])
             self.assertCountEqual(meta["_linked_from_uris"], sources)
             self.assertEqual(meta["_linked_relation_types"], relations)
-        self.assertEqual(self.uris(await self.recall(top_k=7)), [*roots, best])
-        self.assertEqual(self.uris(await self.recall(top_k=6)), roots)
+        self.assertEqual(self.uris(await self.recall(top_k=7)), [*roots, best, shared])
+        self.assertEqual(self.uris(await self.recall(top_k=6)), [*roots, best, shared])
 
     async def test_threshold_scope_and_admin_visibility(self):
         root = await self.add_doc("root", primary=True, scope="global")
@@ -741,4 +742,4 @@ class LinkedRecallTests(RealStackTestCase):
         await self.add_edges([(uri, root, "context", 0.99) for uri in private])
         await self.add_edges([(uri, root, "context", 0.5) for uri in reversed(visible)])
 
-        self.assertEqual(self.uris(await self.recall()), [root, *visible])
+        self.assertEqual(self.uris(await self.recall()), [root, *visible[:2]])

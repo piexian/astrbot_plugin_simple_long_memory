@@ -2176,14 +2176,14 @@ class MemoryManager:
                 trace_id,
             )
 
-        if self._link_manager and not memory_scope and len(memories) < top_k:
+        if self._link_manager and not memory_scope and memories:
             linked_memories = await self._run_recall_channel(
                 self._inject_linked_memories(
                     memories,
                     event,
                     all_users=all_users,
                     trace_id=trace_id,
-                    limit=top_k - len(memories),
+                    limit=2,
                 ),
                 deadline,
                 trace_id,
