@@ -425,6 +425,18 @@ class RebuildLifecycleTests(_KvPluginCase):
                 make_memory_meta(uri, kb_id=kb_id, created_at=RECENT_CREATED_AT),
                 doc_id,
             )
+        deprecated_at = "2026-11-02T00:00:00+00:00"
+        await self.mgr.vec_db.insert(
+            "用户曾经喜欢绿茶",
+            make_memory_meta(
+                "facts://deprecated",
+                kb_id=kb_id,
+                deprecated=True,
+                deprecated_at=deprecated_at,
+                deprecated_reason="superseded",
+            ),
+            "doc-deprecated",
+        )
         await self.mgr.link_manager.add_link(
             "facts://coffee", "facts://city", "related", reason="同一用户"
         )
@@ -433,11 +445,20 @@ class RebuildLifecycleTests(_KvPluginCase):
         result = await self.mgr.rebuild_memories()
 
         self.assertFalse(self.mgr.is_rebuilding)
-        self.assertEqual(result["total"], 2)
-        self.assertEqual(result["success"], 2)
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["success"], 3)
         self.assertEqual(result["failed"], 0)
         self.assertEqual(result["status"], "completed")
         self.assertTrue(result["verification"]["passed"])
+        deprecated_meta = await self.doc_meta("facts://deprecated")
+        self.assertEqual(
+            (
+                deprecated_meta["deprecated"],
+                deprecated_meta["deprecated_at"],
+                deprecated_meta["deprecated_reason"],
+            ),
+            (True, deprecated_at, "superseded"),
+        )
         documents = await self.active_docs()
         self.assertEqual(
             {_doc_metadata(doc)["uri"] for doc in documents},

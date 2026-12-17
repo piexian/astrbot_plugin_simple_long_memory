@@ -5040,7 +5040,6 @@ class MemoryManager:
             "kb_id": kb_id,
             "chunk_index": 0,
             "is_memory_record": True,
-            "deprecated": False,
         }
         if normalized["memory_scope"] in (MemoryScope.GLOBAL, MemoryScope.GROUP):
             normalized["visibility"] = MemoryVisibility.GROUP
