@@ -2628,8 +2628,11 @@ class MemoryManager:
             if key == "is_memory_record":
                 clauses.append("json_extract(metadata,'$.is_memory_record') = 1")
             elif key == "deprecated":
-                # deprecated=False 意为“未废弃”，NULL 也视为未废弃
-                clauses.append("json_extract(metadata,'$.deprecated') IS NOT 1")
+                if value:
+                    clauses.append("json_extract(metadata,'$.deprecated') = 1")
+                else:
+                    # deprecated=False 意为“未废弃”，NULL 也视为未废弃
+                    clauses.append("json_extract(metadata,'$.deprecated') IS NOT 1")
             else:
                 param_name = f"f_{key}"
                 clauses.append(f"json_extract(metadata,'$.{key}') = :{param_name}")
@@ -3263,6 +3266,106 @@ class MemoryManager:
         needed = max(1, page) * max(1, page_size)
         return min(configured, needed)
 
+    _ADMIN_QUERY_FILTERS = frozenset(
+        {"memory_scope", "domain", "owner_user_id", "deprecated"}
+    )
+
+    async def query_memories_admin(
+        self,
+        event: AstrMessageEvent,
+        *,
+        filters: dict[str, Any] | None = None,
+        page: int = 1,
+        page_size: int = 10,
+        keyword: str = "",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """管理员全库分页查询，支持归属/作用域/域/废弃状态与正文字面包含。"""
+        if not event.is_admin():
+            raise PermissionError("administrator permission required")
+        if page < 1 or not 1 <= page_size <= 100:
+            raise ValueError(
+                "page must be >= 1 and page_size must be between 1 and 100"
+            )
+        filters = dict(filters or {})
+        unknown = set(filters) - self._ADMIN_QUERY_FILTERS
+        if unknown:
+            raise ValueError(f"unsupported admin query filters: {sorted(unknown)}")
+        scope = filters.get("memory_scope")
+        if scope is not None and scope not in {
+            MemoryScope.GLOBAL,
+            MemoryScope.PERSONAL,
+            MemoryScope.GROUP,
+            MemoryScope.CONVERSATION,
+        }:
+            raise ValueError(f"invalid memory_scope: {scope}")
+        domain = filters.get("domain")
+        if domain is not None and (not isinstance(domain, str) or not domain.strip()):
+            raise ValueError("domain must be a non-empty string")
+        owner = filters.get("owner_user_id")
+        if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+            raise ValueError("owner_user_id must be a non-empty string")
+
+        await self.ensure_kb_ready()
+        sql_filters: dict[str, Any] = {
+            "is_memory_record": True,
+            "deprecated": bool(filters.get("deprecated", False)),
+        }
+        for key in ("memory_scope", "domain"):
+            if filters.get(key) is not None:
+                sql_filters[key] = filters[key]
+        where, params = self._filters_to_sql(sql_filters)
+        if owner is not None:
+            where += (
+                " AND (json_extract(metadata,'$.owner_user_id') = :owner_user_id"
+                " OR (COALESCE(json_extract(metadata,'$.owner_user_id'), '') = ''"
+                " AND json_extract(metadata,'$.user_id') = :owner_user_id)"
+                " OR (json_type(metadata,'$.owner_user_ids') = 'array'"
+                " AND EXISTS (SELECT 1 FROM json_each(metadata,'$.owner_user_ids')"
+                " WHERE value = :owner_user_id)))"
+            )
+            params["owner_user_id"] = owner.strip()
+        keyword = str(keyword or "").strip()
+        if keyword:
+            escaped = (
+                keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            where += (
+                " AND COALESCE(NULLIF(json_extract(metadata,'$.memory_content'), ''),"
+                " text) LIKE :keyword ESCAPE '\\'"
+            )
+            params["keyword"] = f"%{escaped}%"
+
+        from sqlalchemy import text as sa_text
+
+        offset = (page - 1) * page_size
+        doc_storage = self.vec_db.document_storage
+        async with doc_storage.get_session() as session:
+            total = int(
+                (
+                    await session.execute(
+                        sa_text(f"SELECT COUNT(*) FROM documents WHERE {where}"),
+                        params,
+                    )
+                ).scalar_one()
+            )
+            rows = (
+                await session.execute(
+                    sa_text(
+                        f"SELECT text, metadata FROM documents WHERE {where} "
+                        "ORDER BY id DESC LIMIT :limit OFFSET :offset"
+                    ),
+                    {**params, "limit": page_size, "offset": offset},
+                )
+            ).all()
+        memories = [
+            {
+                "text": row.text or "",
+                "metadata": _safe_parse_metadata(row.metadata),
+            }
+            for row in rows
+        ]
+        return memories, total
+
     async def get_memory_by_uri(
         self,
         event: AstrMessageEvent,
@@ -3375,6 +3478,73 @@ class MemoryManager:
             }
         return resolved
 
+    async def _visible_detail_edges(
+        self,
+        event: AstrMessageEvent,
+        edges: list[dict[str, Any]],
+        *,
+        peer_key: str,
+        is_admin: bool,
+    ) -> list[dict[str, Any]]:
+        """按调用者可见性过滤一跳关联，不可见端点不返回任何信息。"""
+        peers = await self.get_memories_by_uris(
+            [edge[peer_key] for edge in edges], include_deprecated=is_admin
+        )
+        visible: list[dict[str, Any]] = []
+        for edge in edges:
+            peer_uri = edge[peer_key]
+            peer = peers.get(peer_uri)
+            if peer is None or (
+                not is_admin and not self._is_memory_visible(event, peer)
+            ):
+                continue
+            visible.append(
+                {
+                    "peer_uri": peer_uri,
+                    "relation_type": edge["relation_type"],
+                    "confidence": float(edge.get("confidence") or 0.0),
+                    "reason": edge.get("reason") or "",
+                    "peer_deprecated": bool(peer["metadata"].get("deprecated", False)),
+                }
+            )
+        return visible
+
+    async def get_memory_detail(
+        self, event: AstrMessageEvent, uri: str
+    ) -> dict[str, Any] | None:
+        """读取单条记忆详情与双向一跳关联；非管理员仅返回可见活跃端点。"""
+        uri = str(uri or "").strip()
+        if not uri:
+            return None
+        is_admin = event.is_admin()
+        records = await self.get_memories_by_uris([uri], include_deprecated=is_admin)
+        memory = records.get(uri)
+        if memory is None:
+            return None
+        if not is_admin and not self._is_memory_visible(event, memory):
+            return None
+
+        outgoing: list[dict[str, Any]] = []
+        incoming: list[dict[str, Any]] = []
+        if self._link_manager is not None:
+            raw_outgoing, raw_incoming = await asyncio.gather(
+                self._link_manager.get_links_for_uri(
+                    uri, injectable_only=False, limit=0
+                ),
+                self._link_manager.get_links_to_uri(
+                    uri, injectable_only=False, limit=0
+                ),
+            )
+            outgoing, incoming = await asyncio.gather(
+                self._visible_detail_edges(
+                    event, raw_outgoing, peer_key="target_uri", is_admin=is_admin
+                ),
+                self._visible_detail_edges(
+                    event, raw_incoming, peer_key="source_uri", is_admin=is_admin
+                ),
+            )
+        return {"memory": memory, "outgoing": outgoing, "incoming": incoming}
+
     async def smart_update_memory(
         self,
         event: AstrMessageEvent,
@@ -3475,6 +3645,23 @@ class MemoryManager:
             "permanent": permanent,
             "normal": normal,
             "compressed": compressed,
+        }
+
+    async def get_admin_memory_stats(self) -> dict[str, Any]:
+        """返回全局附加统计：废弃记忆数、关联边数和提取缓冲概况。"""
+        vec_db = await self.ensure_kb_ready()
+        deprecated = await vec_db.count_documents(
+            metadata_filter={"is_memory_record": True, "deprecated": True}
+        )
+        links = await self._link_manager.count_links() if self._link_manager else 0
+        inbox_backlog, inbox_oldest_at = (0, None)
+        if self.inbox is not None:
+            inbox_backlog, inbox_oldest_at = await self.inbox.backlog()
+        return {
+            "deprecated": deprecated,
+            "links": links,
+            "inbox_backlog": inbox_backlog,
+            "inbox_oldest_at": inbox_oldest_at or "",
         }
 
     @staticmethod

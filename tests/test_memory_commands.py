@@ -417,6 +417,62 @@ class MemoryCommandTests(_PluginCase):
         self.assertIn(f"{prefix}memory rebuild --clear-cache", result[-1])
         self.assertEqual(set(await _active_uris(self.mgr)), before)
 
+    async def test_admin_filters_show_visibility_and_stats(self):
+        admin = {"sender": "admin", "admin": True}
+        await self.seed_record("facts://own", "alpha 正文", domain="facts")
+        await self.seed_record("facts://other", "alpha 他人", owner="qq_u2")
+        await self.seed_record(
+            "facts://secret", "私密", owner="qq_u2", umo=OTHER_PRIVATE_UMO
+        )
+        self.assertEqual(
+            await self.cmd(
+                "cmd_search",
+                _event(message_str="memory search --user u1 --domain facts alpha"),
+            ),
+            ["该操作需要管理员权限"],
+        )
+        listed = (
+            await self.cmd(
+                "cmd_list",
+                _event(
+                    **admin, message_str="memory list --all --user u1 --domain facts"
+                ),
+            )
+        )[0]
+        self.assertIn("facts://own", listed)
+        self.assertNotIn("facts://other", listed)
+        links = self.mgr.link_manager
+        await links.add_link("facts://own", "facts://secret", "related", confidence=0.9)
+        await links.add_link("facts://secret", "facts://own", "context", confidence=0.8)
+        detail = (
+            await self.cmd("cmd_show", _event(message_str="memory show facts://own"))
+        )[0]
+        self.assertIn("alpha 正文", detail)
+        self.assertNotIn("facts://secret", detail)
+        admin_detail = (
+            await self.cmd(
+                "cmd_show", _event(**admin, message_str="memory show facts://own")
+            )
+        )[0]
+        self.assertIn("facts://secret | related", admin_detail)
+        self.assertIn("facts://secret | context", admin_detail)
+
+        queue = [
+            {"id": 1, "status": "pending", "op": {"type": "add"}},
+            {"id": 2, "status": "approved", "op": {"type": "add"}},
+        ]
+        await self.plugin.put_kv_data("maintenance_pending_review", queue)
+        await self.plugin.put_kv_data(
+            "maintenance_pending_review_overflow", [{"op": {"type": "delete"}}]
+        )
+        stats = (
+            await self.cmd(
+                "cmd_stats", _event(**admin, message_str="memory stats --all")
+            )
+        )[0]
+        self.assertIn("  待审: 2（含溢出）\n", stats)
+        self.assertIn("  待审溢出: 1\n", stats)
+
 
 class AdministratorMemoryToolTests(_PluginCase):
     async def asyncSetUp(self):

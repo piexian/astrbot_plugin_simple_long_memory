@@ -59,6 +59,7 @@ from .memory_manager import (
     normalize_domain,
 )
 from .memory_protocol import (
+    MemoryMetadata,
     MemoryScope,
     MemoryType,
     MemoryURI,
@@ -66,6 +67,7 @@ from .memory_protocol import (
     build_user_id,
     format_memory_for_injection,
     format_memory_for_user,
+    memory_owner_label,
     validate_owner_ids,
 )
 from .prompts import (
@@ -513,16 +515,19 @@ def _render_cmd_prefix(prefix: str) -> str:
 
 
 def _parse_command_args(event: AstrMessageEvent, full_cmd: str) -> str:
-    """从 event.message_str 提取命令名之后的原始参数文本
+    """从 event.message_str 提取命令名之后的原始参数文本，保留引号内空白。
 
     AstrBot 在进入 handler 前已剥离 wake prefix（如 /），
     因此 event.message_str 实际格式为 "memory list 1" 而非 "/memory list 1"。
-    内部先做与 AstrBot 一致的空白规范化再截断命令名。
+    逐词剥离命令名并跳过词间空白，不折叠参数或引号内的空白。
     """
-    msg = re.sub(r"\s+", " ", event.message_str.strip())
-    if msg.startswith(full_cmd):
-        remainder = msg[len(full_cmd) :].strip()
-        return remainder
+    msg = event.message_str.strip()
+    for token in full_cmd.split():
+        if not msg.startswith(token) or (
+            len(msg) > len(token) and not msg[len(token)].isspace()
+        ):
+            return msg
+        msg = msg[len(token) :].lstrip()
     return msg
 
 
@@ -594,6 +599,157 @@ def _parse_memory_flags(args_text: str) -> dict[str, Any]:
         i += 1
     result["positional"] = " ".join(positional_parts).strip()
     return result
+
+
+_MEMORY_QUERY_VALUE_OPTIONS = frozenset({"--user", "--scope", "--domain"})
+_MEMORY_QUERY_FLAG_OPTIONS = frozenset({"--all", "--deprecated"})
+
+
+def _parse_strict_options(
+    args_text: str,
+    *,
+    value_options: frozenset[str] = frozenset(),
+    flag_options: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], str | None]:
+    """用 shlex 解析参数，拒绝重复、空值和未声明选项。"""
+    try:
+        tokens = shlex.split(args_text)
+    except ValueError as exc:
+        return {}, f"参数解析失败: {exc}"
+    options: dict[str, Any] = {}
+    positional: list[str] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token.startswith("--"):
+            if token not in value_options and token not in flag_options:
+                return {}, f"未知参数: {token}"
+            if token in options:
+                return {}, f"重复参数: {token}"
+            if token in value_options:
+                if i + 1 >= len(tokens) or tokens[i + 1].startswith("--"):
+                    return {}, f"{token} 需要指定值"
+                value = tokens[i + 1].strip()
+                if not value:
+                    return {}, f"{token} 的值不能为空"
+                options[token] = value
+                i += 1
+            else:
+                options[token] = True
+        else:
+            positional.append(token)
+        i += 1
+    return {"options": options, "positional": " ".join(positional).strip()}, None
+
+
+def _format_option_args(options: dict[str, Any]) -> str:
+    parts = [
+        f"{flag} {shlex.quote(value)}"
+        for flag, value in options.items()
+        if isinstance(value, str)
+    ]
+    parts.extend(flag for flag, value in options.items() if value is True)
+    return " ".join(parts)
+
+
+def _normalize_query_user_id(event: AstrMessageEvent, raw_user: str) -> str:
+    """把平台原始 ID 规范为当前平台归属 ID，已带当前平台前缀时保持不变。"""
+    platform_id = event.get_platform_id()
+    prefix = f"{platform_id}_"
+    return (
+        raw_user
+        if raw_user.startswith(prefix)
+        else build_user_id(platform_id, raw_user)
+    )
+
+
+def _parse_memory_query_args(
+    event: AstrMessageEvent, full_cmd: str
+) -> tuple[dict[str, Any], str | None]:
+    """解析 list/search 管理过滤项；任一管理过滤都要求管理员权限。"""
+    parsed, err = _parse_strict_options(
+        _parse_command_args(event, full_cmd),
+        value_options=_MEMORY_QUERY_VALUE_OPTIONS,
+        flag_options=_MEMORY_QUERY_FLAG_OPTIONS,
+    )
+    if err:
+        return {}, err
+    options = parsed["options"]
+    all_users = bool(options.get("--all", False))
+    if all_users and not event.is_admin():
+        return {}, "--all 标志需要管理员权限"
+    has_admin_filter = any(
+        key in options for key in ("--user", "--scope", "--domain", "--deprecated")
+    )
+    if has_admin_filter and not event.is_admin():
+        return {}, "该操作需要管理员权限"
+    filters: dict[str, Any] = {}
+    if "--scope" in options:
+        scope = options["--scope"].lower()
+        if scope not in ADMIN_MANAGED_SCOPES:
+            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+            return {}, f"无效作用域: {options['--scope']}（合法值: {valid}）"
+        filters["memory_scope"] = scope
+    if "--domain" in options:
+        domain = options["--domain"].lower()
+        if domain not in VALID_TOOL_DOMAINS:
+            valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
+            return {}, f"无效域: {options['--domain']}（合法值: {valid}）"
+        filters["domain"] = domain
+    if "--user" in options:
+        filters["owner_user_id"] = _normalize_query_user_id(event, options["--user"])
+    if options.get("--deprecated"):
+        filters["deprecated"] = True
+    return (
+        {
+            "all_users": all_users,
+            "has_admin_filter": has_admin_filter,
+            "filters": filters,
+            "filter_args": _format_option_args(options),
+            "positional": parsed["positional"],
+        },
+        None,
+    )
+
+
+def _format_memory_detail(detail: dict[str, Any]) -> str:
+    """把 get_memory_detail 结果渲染为完整正文、元数据与双向一跳关联。"""
+    memory = detail["memory"]
+    raw_meta = memory.get("metadata") or {}
+    meta = MemoryMetadata.from_dict(raw_meta)
+    lines = [
+        "[记忆详情]",
+        f"  URI: {meta.uri}",
+        f"  状态: {'已废弃' if meta.deprecated else '活跃'}",
+        f"  类型: {raw_meta.get('memory_type') or meta.memory_type}",
+        f"  废弃时间: {raw_meta.get('deprecated_at') or 'N/A'}",
+        f"  作用域: {meta.memory_scope}",
+        f"  域: {meta.domain or 'unknown'}",
+        f"  归属: {memory_owner_label(meta)}",
+        f"  重要度: {meta.importance}",
+        f"  召回次数: {meta.recall_count}",
+        f"  触发条件: {meta.disclosure or '无'}",
+        f"  创建时间: {raw_meta.get('created_at') or 'N/A'}",
+        f"  更新时间: {raw_meta.get('updated_at') or 'N/A'}",
+        f"  最后召回: {raw_meta.get('last_recalled_at') or 'N/A'}",
+        f"  正文:\n{memory.get('content') or ''}",
+    ]
+    for title, key in (("出边关联", "outgoing"), ("入边关联", "incoming")):
+        lines.append(f"{title}:")
+        edges = detail[key]
+        if not edges:
+            lines.append("  无")
+        for edge in edges:
+            line = (
+                f"  - {edge['peer_uri']} | {edge['relation_type']}"
+                f" | 置信度: {edge['confidence']:.2f}"
+            )
+            if edge["peer_deprecated"]:
+                line += " | 已废弃"
+            if edge["reason"]:
+                line += f" | {edge['reason']}"
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def _ensure_initialized(memory_mgr: MemoryManager | None) -> str | None:
@@ -2006,18 +2162,16 @@ class MemoryPlugin(Star):
 
     @memory_group.command("list")
     async def cmd_list(self, event: AstrMessageEvent):
-        """列出记忆 /memory list [--all] [页码]"""
+        """列出记忆 /memory list [--all] [页码]；管理员可加 --user/--scope/--domain/--deprecated"""
         if err := _ensure_initialized(self.memory_mgr):
             yield event.plain_result(err)
             return
-        args = _parse_memory_flags(_parse_command_args(event, "memory list"))
-        if err := _validate_command(event, args, cmd_name="list", allow_all=True):
+        spec, err = _parse_memory_query_args(event, "memory list")
+        if err:
             yield event.plain_result(err)
             return
-        all_users = args["all"]
-        # 解析页码
         page = 1
-        positional = args["positional"]
+        positional = spec["positional"]
         if positional:
             try:
                 page = int(positional)
@@ -2028,6 +2182,23 @@ class MemoryPlugin(Star):
                 yield event.plain_result("页码必须是正整数")
                 return
         page_size = 10
+        cmd_prefix = self._get_cmd_prefix(event.unified_msg_origin)
+        if spec["has_admin_filter"]:
+            memories, total = await self.memory_mgr.query_memories_admin(
+                event, filters=spec["filters"], page=page, page_size=page_size
+            )
+            result = format_memory_for_user(
+                memories,
+                page=page,
+                total=total,
+                page_size=page_size,
+                cmd_prefix=cmd_prefix,
+                filter_args=spec["filter_args"],
+                management=True,
+            )
+            yield event.plain_result(f"[管理记忆]\n{result}")
+            return
+        all_users = spec["all_users"]
         memories, total, truncated = await self.memory_mgr.list_memories(
             event, page=page, page_size=page_size, all_users=all_users
         )
@@ -2038,7 +2209,7 @@ class MemoryPlugin(Star):
             total=total,
             page_size=page_size,
             all_mode=all_users,
-            cmd_prefix=self._get_cmd_prefix(event.unified_msg_origin),
+            cmd_prefix=cmd_prefix,
         )
         if truncated:
             result += (
@@ -2048,19 +2219,35 @@ class MemoryPlugin(Star):
 
     @memory_group.command("search")
     async def cmd_search(self, event: AstrMessageEvent):
-        """搜索记忆 /memory search [--all] <关键词>"""
+        """搜索记忆 /memory search [--all] <关键词>；管理员可加 --user/--scope/--domain/--deprecated"""
         if err := _ensure_initialized(self.memory_mgr):
             yield event.plain_result(err)
             return
-        args = _parse_memory_flags(_parse_command_args(event, "memory search"))
-        if err := _validate_command(event, args, cmd_name="search", allow_all=True):
+        spec, err = _parse_memory_query_args(event, "memory search")
+        if err:
             yield event.plain_result(err)
             return
-        all_users = args["all"]
-        query = args["positional"]
+        query = spec["positional"]
         if not query:
             yield event.plain_result("请提供搜索关键词")
             return
+        cmd_prefix = self._get_cmd_prefix(event.unified_msg_origin)
+        if spec["has_admin_filter"]:
+            memories, total = await self.memory_mgr.query_memories_admin(
+                event, filters=spec["filters"], page=1, page_size=20, keyword=query
+            )
+            result = format_memory_for_user(
+                memories,
+                total=len(memories),
+                page_size=max(1, len(memories)),
+                cmd_prefix=cmd_prefix,
+                management=True,
+            )
+            if total > len(memories):
+                result += f"\n\n提示: 命中 {total} 条，仅显示前 {len(memories)} 条，请补充过滤条件。"
+            yield event.plain_result(f"[管理搜索]\n{result}")
+            return
+        all_users = spec["all_users"]
         memories = await self.memory_mgr.recall_memories(
             event, query, all_users=all_users, source="command_search"
         )
@@ -2069,9 +2256,29 @@ class MemoryPlugin(Star):
             memories,
             total=len(memories),
             page_size=max(1, len(memories)),
-            cmd_prefix=self._get_cmd_prefix(event.unified_msg_origin),
+            cmd_prefix=cmd_prefix,
         )
         yield event.plain_result(f"[{scope}搜索]\n{result}")
+
+    @memory_group.command("show")
+    async def cmd_show(self, event: AstrMessageEvent):
+        """查看记忆完整详情与双向一跳关联 /memory show <uri>"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(_parse_command_args(event, "memory show"))
+        if err:
+            yield event.plain_result(err)
+            return
+        uri = parsed["positional"]
+        if not uri or len(uri.split()) > 1:
+            yield event.plain_result("请提供单个记忆 URI，用法: /memory show <uri>")
+            return
+        detail = await self.memory_mgr.get_memory_detail(event, uri)
+        if detail is None:
+            yield event.plain_result(f"未找到或无权限查看记忆: {uri}")
+            return
+        yield event.plain_result(_format_memory_detail(detail))
 
     @memory_group.command("stats")
     async def cmd_stats(self, event: AstrMessageEvent):
@@ -2085,17 +2292,56 @@ class MemoryPlugin(Star):
         ):
             yield event.plain_result(err)
             return
-        all_users = args["all"]
+        yield event.plain_result(
+            await self._memory_stats_text(event, all_users=args["all"])
+        )
+
+    async def _memory_stats_text(
+        self, event: AstrMessageEvent, *, all_users: bool = False
+    ) -> str:
+        """生成个人或全局统计文本；全局模式读取插件 KV 中待审与溢出条目。"""
+        if all_users and not event.is_admin():
+            return "该操作需要管理员权限"
         stats = await self.memory_mgr.get_memory_stats(event, all_users=all_users)
         scope = "全局" if all_users else "个人"
-        result = (
-            f"[{scope}记忆统计]\n"
-            f"  总数: {stats['total']}\n"
-            f"  永久记忆: {stats['permanent']}\n"
-            f"  普通记忆: {stats['normal']}\n"
-            f"  历史已压缩: {stats['compressed']}"
-        )
-        yield event.plain_result(result)
+        lines = [
+            f"[{scope}记忆统计]",
+            f"  总数: {stats['total']}",
+            f"  永久记忆: {stats['permanent']}",
+            f"  普通记忆: {stats['normal']}",
+            f"  历史已压缩: {stats['compressed']}",
+        ]
+        if all_users:
+            admin_stats = await self.memory_mgr.get_admin_memory_stats()
+            pending = 0
+            queue = await self.get_kv_data("maintenance_pending_review", None)
+            if isinstance(queue, list):
+                pending = sum(
+                    1
+                    for item in queue
+                    if isinstance(item, dict) and item.get("status") == "pending"
+                )
+            overflow = 0
+            overflow_items = await self.get_kv_data(
+                "maintenance_pending_review_overflow", None
+            )
+            if isinstance(overflow_items, list):
+                overflow = sum(
+                    1
+                    for item in overflow_items
+                    if isinstance(item, dict) and isinstance(item.get("op"), dict)
+                )
+            lines.extend(
+                [
+                    f"  已废弃: {admin_stats['deprecated']}",
+                    f"  关联边: {admin_stats['links']}",
+                    f"  待审: {pending + overflow}（含溢出）",
+                    f"  待审溢出: {overflow}",
+                    f"  缓冲待提取: {admin_stats['inbox_backlog']}",
+                    f"  最老缓冲时间: {admin_stats['inbox_oldest_at'] or '无'}",
+                ]
+            )
+        return "\n".join(lines)
 
     @memory_group.command("test")
     async def cmd_test(self, event: AstrMessageEvent):
