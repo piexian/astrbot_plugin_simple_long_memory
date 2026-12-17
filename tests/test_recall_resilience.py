@@ -156,12 +156,15 @@ class NonEmptyPoolTests(RealStackTestCase):
             with_decision=False,
             with_plugin=True,
             config={
-                "optimize_recall_query": True,
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "recall_sparse_fusion": False,
-                "max_memories_per_inject": 3,
+                "recall": {
+                    "optimize_recall_query": True,
+                    "recall_sparse_fusion": False,
+                    "max_memories_per_inject": 3,
+                },
             },
         )
+        self.mgr.config = self.plugin.config
         await self.mgr.vec_db.insert(
             "用户喜欢喝手冲咖啡", _own_meta("facts://coffee"), "doc-coffee"
         )

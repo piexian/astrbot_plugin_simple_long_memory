@@ -51,23 +51,21 @@ def _group_event(umo=GROUP_UMO, sender="bob"):
     return real_message_event(umo=umo, sender_id=sender, group_id=umo.split(":", 2)[2])
 
 
-def _schema_defaults():
-    root = Path(__file__).resolve().parents[1]
-    schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
-    return schema, {key: item.get("default") for key, item in schema.items()}
-
-
 class SharingConfigTests(RealStackTestCase):
     async def test_legacy_key_and_new_defaults_are_preserved(self):
         root = Path(__file__).resolve().parents[1]
-        schema, upgraded = _schema_defaults()
-        self.assertEqual(schema["global_memory"]["type"], "bool")
+        schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
+        sharing = schema["sharing"]
+        self.assertEqual(sharing["type"], "object")
+        self.assertTrue(sharing["collapsed"])
+        items = sharing["items"]
+        self.assertEqual(items["global_memory"]["type"], "bool")
         self.assertNotIn("share_personal_across_sessions", schema)
-        self.assertIs(schema["share_group_across_groups"]["default"], False)
+        self.assertNotIn("share_personal_across_sessions", items)
+        self.assertIs(items["global_memory"]["default"], True)
+        self.assertIs(items["share_group_across_groups"]["default"], False)
 
-        upgraded.pop("kb_name")
-        upgraded["global_memory"] = False
-        await self.start_stack(with_decision=False, config=upgraded)
+        await self.start_stack(with_decision=False, config={"global_memory": False})
 
         group_event = _group_event()
         await self.mgr.store_memory(group_event, "喜欢咖啡", "facts")
@@ -84,14 +82,13 @@ class SharingConfigTests(RealStackTestCase):
                     encoding="utf-8"
                 )
             )["config"]
-            for key in (
-                "global_memory",
-                "share_group_across_groups",
-                "recall_query_max_chars",
-                "recall_timeout_seconds",
-            ):
-                self.assertTrue(translations[key]["description"])
-                self.assertTrue(translations[key]["hint"])
+            for key in ("global_memory", "share_group_across_groups"):
+                self.assertTrue(translations["sharing"][key]["description"])
+                self.assertTrue(translations["sharing"][key]["hint"])
+            recall = translations["recall"]
+            for key in ("recall_query_max_chars", "recall_timeout_seconds"):
+                self.assertTrue(recall[key]["description"], f"{locale}:{key}")
+                self.assertTrue(recall[key]["hint"], f"{locale}:{key}")
 
 
 class SharingPolicyTests(RealStackTestCase):

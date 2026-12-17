@@ -31,7 +31,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.util import SessionController, SessionWaiter
 from astrbot.core.utils.session_waiter import FILTERS
 
-from .config_compat import build_flat_config_view, migrate_maintenance_config
+from .config_compat import build_flat_config_view
 from .extraction_utils import parse_realtime_memories
 from .extraction_utils import (
     strip_json_fence as _strip_json_fence_text,
@@ -982,8 +982,7 @@ class MemoryPlugin(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context, config)
         raw_config = config or {}
-        migrate_maintenance_config(raw_config)
-        # 迁移后 self.config 即单一平面视图，卡片/命令/后台与 MemoryManager 读取同一来源
+        # self.config 为嵌套配置展平后的单一视图，卡片/命令/后台与 MemoryManager 读取同一来源
         self.config = build_flat_config_view(raw_config)
         self._flat_config = self.config
         # 命令与审核卡片的待审裁决互斥锁，覆盖读队列→执行→写回
@@ -993,7 +992,7 @@ class MemoryPlugin(Star):
         self._last_ttl_expire = 0.0
         self._background_tasks: set[asyncio.Task] = set()
         self._confirmation_waiters: set[SessionWaiter] = set()
-        # 原始 AstrBotConfig，用于把迁移结果写回插件配置
+        # 原始 AstrBotConfig，用于保存建库/迁移知识库时的知识库选择
         self._config_store = raw_config
         # 建库流程串行锁，避免双适配器重复投递时建出两个知识库
         self._kb_create_lock = asyncio.Lock()
@@ -4080,7 +4079,7 @@ class MemoryPlugin(Star):
         if scope != "user" and user_id:
             return "Error: user_id is only allowed when scope='user'"
         if scope == "user":
-            if not self.config.get("enable_admin_global_memory_tool", False):
+            if not self.config.get("enable_admin_tools", False):
                 return (
                     "Administrator memory management tool is disabled in plugin config"
                 )
@@ -4307,7 +4306,7 @@ class MemoryPlugin(Star):
             memory_type(string): memory type (fact/preference/event/context)
             disclosure(string): condition description for triggering recall
         """
-        if not self.config.get("enable_admin_global_memory_tool", False):
+        if not self.config.get("enable_admin_tools", False):
             return "Global memory tool is disabled in plugin config"
 
         if not event.is_admin():
@@ -4362,7 +4361,7 @@ class MemoryPlugin(Star):
             scope(string): optional exact scope (global/personal/group/conversation)
             top_k(int): number of results, from 1 to 20
         """
-        if not self.config.get("enable_admin_global_memory_tool", False):
+        if not self.config.get("enable_admin_tools", False):
             return "Administrator memory management tool is disabled in plugin config"
         if not event.is_admin():
             return "Only administrators can search memories across scopes"
@@ -4444,7 +4443,7 @@ class MemoryPlugin(Star):
             owner_id(string): required owner_user_id, owner_session_id, or umo for non-global scopes
             confirm(string): confirmation code from the removal preview
         """
-        if not self.config.get("enable_admin_global_memory_tool", False):
+        if not self.config.get("enable_admin_tools", False):
             return "Administrator memory management tool is disabled in plugin config"
         if not event.is_admin():
             return "Only administrators can remove memories across scopes"

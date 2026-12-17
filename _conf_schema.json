@@ -2,12 +2,13 @@
   "kb_name": {
     "description": "记忆知识库",
     "type": "list",
+    "default": [],
     "items": {
       "type": "string"
     },
-    "default": [],
     "_special": "select_knowledgebase",
-    "hint": "选择用于存储长期记忆的知识库（必填，请先在知识库管理中创建，知识库需配置嵌入模型）"
+    "obvious_hint": true,
+    "hint": "必填：请先在知识库管理中创建知识库并配置嵌入模型，再选择用于存储长期记忆的知识库"
   },
   "auto_memorize": {
     "description": "自动记忆模式",
@@ -15,225 +16,326 @@
     "default": true,
     "hint": "开启后会在对话后自动提取并存储记忆"
   },
-  "extraction_interval": {
-    "description": "记忆提取间隔(轮)",
-    "type": "int",
-    "default": 20,
-    "hint": "同一会话累计 N 个有效轮次后提取，重载后接续；内容较长时分批提取。",
-    "slider": {
-      "min": 5,
-      "max": 200,
-      "step": 1
-    },
-    "condition": {
-      "auto_memorize": true
-    }
-  },
   "extraction_provider_id": {
     "description": "记忆提取模型",
     "type": "string",
     "default": "",
     "_special": "select_provider",
-    "hint": "用于从对话中提取记忆的LLM模型（留空则使用会话主LLM）"
+    "hint": "用于从对话中提取记忆的 LLM 模型（留空则使用会话主 LLM）"
   },
   "decision_provider_id": {
-    "description": "记忆判定提供商 ID",
+    "description": "记忆判定提供商",
     "type": "string",
     "default": "",
-    "hint": "填写 AstrBot 中 Decision 类型提供商的实例 ID，不是上游模型名。留空使用全局 Decision 提供商；全局未配置时使用聊天模型判定。",
-    "condition": {
-      "show_advanced": true
+    "_special": "select_provider_decision",
+    "hint": "选择用于记忆准入与关系判定的 Decision 提供商；留空使用全局 Decision 提供商，全局未配置时使用聊天模型判定"
+  },
+  "sharing": {
+    "description": "共享与权限",
+    "type": "object",
+    "collapsed": true,
+    "hint": "个人记忆共享、跨群共享、接触记录与管理员工具边界",
+    "items": {
+      "global_memory": {
+        "description": "按人跨会话共享",
+        "type": "bool",
+        "default": true,
+        "hint": "同一平台实例内，个人记忆跟随本人跨群聊和私聊召回，并允许注入跨会话接触摘要；关闭后仅本会话可见且不注入接触摘要。不控制群记忆或 global 记忆"
+      },
+      "share_group_across_groups": {
+        "description": "跨群聊共用（仅 facts）",
+        "type": "bool",
+        "default": false,
+        "hint": "仅将 group 作用域的 facts 记忆共享给同一平台实例的其他群聊，不进入私聊，不扩展 personal 或 conversation 可见性，其他 domain 不跨群"
+      },
+      "share_contacts_across_bots": {
+        "description": "跨 Bot 共享接触记录",
+        "type": "bool",
+        "default": false,
+        "hint": "仅在同一平台实例内共享同一用户 ID 的已知会话记录；只影响接触索引，不改变记忆可见性，也不能绕过按人跨会话共享或管理员权限"
+      },
+      "enable_admin_tools": {
+        "description": "启用管理员全局记忆工具",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后提供管理员全局记忆写入，以及跨 global/personal/group/conversation 的精确搜索和确认删除工具"
+      },
+      "admin_delete_require_confirm": {
+        "description": "管理员删除二次确认",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "enable_admin_tools": true
+        },
+        "hint": "仅预留：当前管理员删除仍需确认，关闭此项暂不改变行为"
+      }
     }
   },
-  "global_memory": {
-    "description": "按人跨会话共享",
-    "type": "bool",
-    "default": true,
-    "hint": "同一平台实例内，个人记忆跟随本人跨群聊和私聊召回，并允许注入跨会话接触摘要；关闭后仅本会话可见且不注入接触摘要。保留旧配置键，不控制群公共记忆或 global 记忆"
-  },
-  "share_contacts_across_bots": {
-    "description": "跨 Bot 共享接触记录",
-    "type": "bool",
-    "default": false,
-    "hint": "仅在同一平台实例内共享同一用户 ID 的已知会话记录；只影响接触索引，不改变记忆可见性，也不能绕过按人跨会话共享或管理员权限"
-  },
-  "share_group_across_groups": {
-    "description": "跨群聊共用",
-    "type": "bool",
-    "default": false,
-    "hint": "仅将 group 公共记忆共享给同一平台实例的其他群聊，不进入私聊，不扩展 personal 或 conversation 可见性。开启前注意群间隐私边界"
-  },
-  "enable_admin_global_memory_tool": {
-    "description": "启用管理员全局记忆工具",
-    "type": "bool",
-    "default": false,
-    "hint": "开启后提供管理员全局记忆写入，以及跨 global/personal/group/conversation 的精确搜索和确认删除工具"
-  },
-  "max_memories_per_inject": {
-    "description": "每次注入的记忆数量",
-    "type": "int",
-    "default": 5,
-    "hint": "LLM请求时注入的最大记忆条数"
-  },
-  "show_advanced": {
-    "description": "显示高级配置",
-    "type": "bool",
-    "default": false,
-    "hint": "打开后显示召回参数、阈值、模型覆盖与清理策略等调优项；关闭只影响显示，已保存的值不会改变"
-  },
-  "extraction_min_content_length": {
-    "description": "最小提取内容长度",
-    "type": "int",
-    "default": 150,
-    "hint": "对话总内容低于此字符数时跳过记忆提取，避免无意义短对话被记忆",
-    "condition": {
-      "show_advanced": true,
-      "auto_memorize": true
+  "recall": {
+    "description": "召回",
+    "type": "object",
+    "collapsed": true,
+    "hint": "召回数量、检索融合、查询优化与排序权重",
+    "items": {
+      "max_memories_per_inject": {
+        "description": "每次注入的主记忆数",
+        "type": "int",
+        "default": 5,
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        },
+        "hint": "主召回注入的最大记忆条数；关联记忆由独立上限控制，不受此值影响"
+      },
+      "use_reranker": {
+        "description": "启用重排序",
+        "type": "bool",
+        "default": true,
+        "hint": "记忆召回时使用知识库配置的重排序模型优化结果排序。需先在知识库设置中配置重排序模型，未配置时此选项无效"
+      },
+      "recall_sparse_fusion": {
+        "description": "启用稀疏检索融合",
+        "type": "bool",
+        "default": true,
+        "hint": "召回时在稠密向量之外追加 FTS5 关键词稀疏检索，并用 RRF 融合两路结果，提升关键词/专有名词召回率。依赖知识库 FTS5 索引，不可用时自动回退纯稠密"
+      },
+      "recall_dense_weight": {
+        "description": "稠密检索权重",
+        "type": "float",
+        "default": 0.9,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        },
+        "condition": {
+          "recall_sparse_fusion": true
+        },
+        "hint": "启用稀疏检索融合时稠密向量通道的权重（0-1）"
+      },
+      "optimize_recall_query": {
+        "description": "启用检索优化",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后在每次记忆召回前调用记忆提取模型提炼检索关键词，提高召回准确率。每次对话都会调用，建议配置响应速度快的轻量模型"
+      },
+      "optimize_recall_query_timeout": {
+        "description": "检索优化超时（秒）",
+        "type": "int",
+        "default": 10,
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        },
+        "condition": {
+          "optimize_recall_query": true
+        },
+        "hint": "限制检索优化模型调用的最长等待时间。超时后将跳过优化并使用原始检索内容，避免阻塞对话响应"
+      },
+      "recall_query_max_chars": {
+        "description": "召回查询字符上限",
+        "type": "int",
+        "default": 1200,
+        "slider": {
+          "min": 128,
+          "max": 2048,
+          "step": 16
+        },
+        "hint": "限制自动注入与工具召回查询（128–2048 字符），优先保留当前提问；明确长度超限时全轮最多缩短重试一次"
+      },
+      "recall_timeout_seconds": {
+        "description": "召回总预算（秒）",
+        "type": "int",
+        "default": 12,
+        "slider": {
+          "min": 2,
+          "max": 30,
+          "step": 1
+        },
+        "hint": "召回通道共用截止时间（2–30 秒）；自动注入的查询优化最多占 40%。单通道失败保留其他结果，不重试整轮"
+      },
+      "weights": {
+        "description": "排序权重",
+        "type": "object",
+        "collapsed": true,
+        "hint": "融合相关性与重要性、频次、新近度及触发条件的二次排序参数",
+        "items": {
+          "recall_weight_importance": {
+            "description": "召回加权-重要性",
+            "type": "float",
+            "default": 0.4,
+            "slider": {
+              "min": 0,
+              "max": 1,
+              "step": 0.05
+            },
+            "hint": "召回结果二次排序中 importance 的权重（0-1）"
+          },
+          "recall_weight_frequency": {
+            "description": "召回加权-召回频次",
+            "type": "float",
+            "default": 0.3,
+            "slider": {
+              "min": 0,
+              "max": 1,
+              "step": 0.05
+            },
+            "hint": "召回结果二次排序中 recall_count 频次的权重（0-1）"
+          },
+          "recall_weight_recency": {
+            "description": "召回加权-时效",
+            "type": "float",
+            "default": 0.3,
+            "slider": {
+              "min": 0,
+              "max": 1,
+              "step": 0.05
+            },
+            "hint": "召回结果二次排序中时间衰减的权重（0-1）"
+          },
+          "recall_disclosure_bonus": {
+            "description": "触发条件匹配加分",
+            "type": "float",
+            "default": 0.25,
+            "slider": {
+              "min": 0,
+              "max": 1,
+              "step": 0.05
+            },
+            "hint": "查询关键词与记忆 disclosure 匹配时附加的权重（0-1）"
+          },
+          "recall_recency_halflife_days": {
+            "description": "召回时效半衰期（天）",
+            "type": "int",
+            "default": 14,
+            "slider": {
+              "min": 1,
+              "max": 60,
+              "step": 1
+            },
+            "hint": "时效衰减半衰期：距今 N 天的记忆时效分约为 0.5"
+          },
+          "disclosure_scan_limit": {
+            "description": "触发条件扫描上限",
+            "type": "int",
+            "default": 200,
+            "slider": {
+              "min": 10,
+              "max": 5000,
+              "step": 10
+            },
+            "hint": "计算触发条件匹配时扫描的最大候选记忆条数"
+          }
+        }
+      },
+      "links": {
+        "description": "关联召回",
+        "type": "object",
+        "collapsed": true,
+        "hint": "主召回后的关联记忆召回上限与置信度过滤",
+        "items": {
+          "linked_memories_max": {
+            "description": "关联记忆上限",
+            "type": "int",
+            "default": 2,
+            "slider": {
+              "min": 0,
+              "max": 3,
+              "step": 1
+            },
+            "hint": "每次召回的关联记忆最大条数（0-3），0 表示关闭关联召回"
+          },
+          "linked_min_confidence": {
+            "description": "关联最低置信度",
+            "type": "float",
+            "default": 0.5,
+            "slider": {
+              "min": 0,
+              "max": 1,
+              "step": 0.05
+            },
+            "hint": "关联边置信度低于此值时不再召回（0-1）"
+          }
+        }
+      }
     }
   },
-  "max_memory_list_scan": {
-    "description": "记忆列表扫描上限",
-    "type": "int",
-    "default": 200,
-    "hint": "限制 /memory list 为计算当前用户可见记忆而扫描的最大记录数。实际扫描量会按当前页码和每页数量推导，并不会超过此上限",
-    "slider": {
-      "min": 20,
-      "max": 2000,
-      "step": 20
-    },
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "memory_delete_scan_page_size": {
-    "description": "记忆删除扫描分页大小",
-    "type": "int",
-    "default": 1000,
-    "hint": "删除或清空记忆前，每页扫描多少条匹配记录用于同步清理知识库文档记录。数值越大速度越快但单次内存占用更高",
-    "slider": {
-      "min": 100,
-      "max": 5000,
-      "step": 100
-    },
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "recall_query_max_chars": {
-    "description": "召回查询字符上限",
-    "type": "int",
-    "default": 1200,
-    "hint": "限制自动注入与工具召回的查询长度（128–2048）；优先保留当前提问。字符预算不等于模型 token 限制，明确超限时全轮最多缩短重试一次",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "recall_timeout_seconds": {
-    "description": "召回总预算（秒）",
-    "type": "int",
-    "default": 12,
-    "hint": "召回通道共用截止时间（2–30 秒）；自动注入的查询优化最多占 40%。单通道失败保留其他可用结果，不重试整轮",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "use_reranker": {
-    "description": "启用重排序",
-    "type": "bool",
-    "default": true,
-    "hint": "记忆召回时使用知识库配置的重排序模型优化结果排序。需先在知识库设置中配置重排序模型，未配置时此选项无效",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "recall_sparse_fusion": {
-    "description": "启用稀疏检索融合",
-    "type": "bool",
-    "default": true,
-    "hint": "召回时在稠密向量之外追加 FTS5 关键词稀疏检索，并用 RRF 融合两路结果，提升关键词/专有名词召回率。依赖知识库 FTS5 索引，不可用时自动回退纯稠密",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "optimize_recall_query": {
-    "description": "启用检索优化",
-    "type": "bool",
-    "default": false,
-    "hint": "开启后在每次记忆召回前调用记忆提取模型提炼检索关键词，提高召回准确率。每次对话都会调用，建议配置响应速度快的轻量模型",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "optimize_recall_query_timeout": {
-    "description": "检索优化超时(秒)",
-    "type": "int",
-    "default": 10,
-    "hint": "限制检索优化模型调用的最长等待时间。超时后将跳过优化并使用原始检索内容，避免阻塞对话响应",
-    "slider": {
-      "min": 1,
-      "max": 20,
-      "step": 1
-    },
-    "condition": {
-      "show_advanced": true,
-      "optimize_recall_query": true
-    }
-  },
-  "recall_weight_importance": {
-    "description": "召回加权-重要性",
-    "type": "float",
-    "default": 0.4,
-    "hint": "召回结果二次排序中 importance 的权重（0-1）",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "recall_weight_frequency": {
-    "description": "召回加权-召回频次",
-    "type": "float",
-    "default": 0.3,
-    "hint": "召回结果二次排序中 recall_count 频次的权重（0-1）",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "recall_weight_recency": {
-    "description": "召回加权-时效",
-    "type": "float",
-    "default": 0.3,
-    "hint": "召回结果二次排序中时间衰减的权重（0-1）",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "recall_recency_halflife_days": {
-    "description": "召回时效半衰期(天)",
-    "type": "int",
-    "default": 14,
-    "hint": "时效衰减半衰期：距今 N 天的记忆时效分约为 0.5",
-    "condition": {
-      "show_advanced": true
-    }
-  },
-  "memory_ttl_days": {
-    "description": "记忆生命周期(天)",
-    "type": "int",
-    "default": 30,
-    "hint": "超过此天数的低频记忆将被压缩为印象",
-    "condition": {
-      "show_advanced": true
+  "extraction": {
+    "description": "提取与存储",
+    "type": "object",
+    "collapsed": true,
+    "hint": "自动提取间隔、最小内容长度、记忆生命周期与扫描分页",
+    "items": {
+      "extraction_interval": {
+        "description": "记忆提取间隔（轮）",
+        "type": "int",
+        "default": 20,
+        "slider": {
+          "min": 5,
+          "max": 200,
+          "step": 1
+        },
+        "hint": "同一会话累计 N 个有效轮次后提取，重载后接续；内容较长时分批提取。"
+      },
+      "extraction_min_content_length": {
+        "description": "最小提取内容长度",
+        "type": "int",
+        "default": 150,
+        "slider": {
+          "min": 0,
+          "max": 2000,
+          "step": 10
+        },
+        "hint": "对话总内容低于此字符数时跳过记忆提取，避免无意义短对话被记忆"
+      },
+      "memory_ttl_days": {
+        "description": "记忆生命周期（天）",
+        "type": "int",
+        "default": 30,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 1
+        },
+        "hint": "超过此天数未召回的低频记忆会被标记为过期；0 表示永不过期"
+      },
+      "max_memory_list_scan": {
+        "description": "记忆列表扫描上限",
+        "type": "int",
+        "default": 200,
+        "slider": {
+          "min": 20,
+          "max": 2000,
+          "step": 20
+        },
+        "hint": "限制 /memory list 为计算当前用户可见记忆而扫描的最大记录数。实际扫描量会按当前页码和每页数量推导，并不会超过此上限"
+      },
+      "memory_delete_scan_page_size": {
+        "description": "记忆删除扫描分页大小",
+        "type": "int",
+        "default": 1000,
+        "slider": {
+          "min": 100,
+          "max": 5000,
+          "step": 100
+        },
+        "hint": "删除或清空记忆前，每页扫描多少条匹配记录用于同步清理知识库文档记录。数值越大速度越快但单次内存占用更高"
+      }
     }
   },
   "maintenance": {
     "description": "后台记忆整理",
     "type": "object",
     "collapsed": true,
-    "hint": "折叠组：后台提取、存量巡检、关系分析、审核、自动清理与待审通知。旧版顶层 maintenance_* 等键在首次加载时自动迁入本组，无需手动搬移",
+    "hint": "后台定时提取、存量巡检、关系分析、审核、清理与通知；开启后按 cron 运行",
     "items": {
       "enabled": {
         "description": "后台整理总开关",
         "type": "bool",
         "default": false,
+        "obvious_hint": true,
         "hint": "开启后按 cron 定时执行记忆整理任务（需配置整理模型）"
       },
       "model_id": {
@@ -241,497 +343,448 @@
         "type": "string",
         "default": "",
         "_special": "select_provider",
-        "hint": "用于后台整理 Agent 的 LLM 模型，建议使用廉价模型（留空则使用会话主 LLM）",
         "condition": {
           "enabled": true
-        }
+        },
+        "hint": "用于后台整理 Agent 的 LLM 模型，建议使用廉价模型（留空则使用会话主 LLM）"
       },
       "window": {
         "description": "整理时间窗口",
         "type": "string",
         "default": "02:00-06:00",
-        "hint": "单时间点如 03:00，或范围如 02:00-06:00；整理 cron 命中窗口外时仅记 DEBUG 日志并跳过",
         "condition": {
           "enabled": true
-        }
+        },
+        "hint": "单时间点如 03:00，或范围如 02:00-06:00；整理 cron 命中窗口外时仅记 DEBUG 日志并跳过"
       },
       "cron": {
         "description": "整理周期定时表达式",
         "type": "string",
         "default": "0 3 * * *",
-        "hint": "标准 cron 表达式，默认每天 03:00 执行完整整理管线（purge + 提取 + 整理师 + 分析师 + 审核员）",
         "condition": {
           "enabled": true
-        }
+        },
+        "hint": "标准 cron 表达式，默认每天 03:00 执行完整整理管线（purge + 提取 + 整理师 + 分析师 + 审核员）"
       },
       "max_llm_calls": {
         "description": "每周期 LLM 调用上限",
         "type": "int",
         "default": 50,
-        "hint": "单个整理周期内所有 Agent 的 LLM 调用次数硬上限",
+        "slider": {
+          "min": 1,
+          "max": 500,
+          "step": 1
+        },
         "condition": {
           "enabled": true
-        }
+        },
+        "hint": "单个整理周期内所有 Agent 的 LLM 调用次数硬上限"
       },
       "llm_timeout": {
         "description": "LLM 调用超时(秒)",
         "type": "int",
         "default": 120,
-        "hint": "后台整理单次 LLM 请求的最长等待时间",
+        "slider": {
+          "min": 10,
+          "max": 600,
+          "step": 10
+        },
         "condition": {
           "enabled": true
-        }
+        },
+        "hint": "后台整理与实时提取单次 LLM 请求的最长等待时间"
       },
       "max_ops_per_cycle": {
         "description": "每周期操作数上限",
         "type": "int",
         "default": 100,
-        "hint": "整理师+分析师单周期产出的操作总数硬上限，超出部分本周期跳过（下周期重新评估），防止异常放大",
+        "slider": {
+          "min": 1,
+          "max": 1000,
+          "step": 1
+        },
         "condition": {
           "enabled": true
-        }
+        },
+        "hint": "整理师+分析师单周期产出的操作总数硬上限，超出部分本周期跳过（下周期重新评估），防止异常放大"
       },
-      "extract_enabled": {
-        "description": "启用对话提取",
-        "type": "bool",
-        "default": true,
-        "hint": "整理周期内从对话缓冲表按时间窗口纯规则切分对话块并提取新记忆，关闭后只做存量记忆整理",
+      "extract": {
+        "description": "对话提取",
+        "type": "object",
+        "collapsed": true,
         "condition": {
           "enabled": true
+        },
+        "hint": "按时间窗口切分缓冲对话并提取新记忆",
+        "items": {
+          "extract_enabled": {
+            "description": "启用对话提取",
+            "type": "bool",
+            "default": true,
+            "hint": "整理周期内从对话缓冲表按时间窗口纯规则切分对话块并提取新记忆，关闭后只做存量记忆整理"
+          },
+          "curator_model_id": {
+            "description": "提取整理模型",
+            "type": "string",
+            "default": "",
+            "_special": "select_provider",
+            "condition": {
+              "extract_enabled": true
+            },
+            "hint": "用于从对话块提取记忆的 LLM 模型，留空使用全局整理模型"
+          },
+          "segment_time_gap_minutes": {
+            "description": "对话块时间间隙(分钟)",
+            "type": "int",
+            "default": 30,
+            "slider": {
+              "min": 1,
+              "max": 1440,
+              "step": 1
+            },
+            "condition": {
+              "extract_enabled": true
+            },
+            "hint": "缓冲表相邻轮次间隔超过此值时切为不同对话块，纯规则切分不消耗 LLM"
+          },
+          "segment_max_chars": {
+            "description": "对话块最大字符数",
+            "type": "int",
+            "default": 8000,
+            "slider": {
+              "min": 500,
+              "max": 50000,
+              "step": 500
+            },
+            "condition": {
+              "extract_enabled": true
+            },
+            "hint": "单个对话块扁平化文本的最大字符数，超出后切为下一块"
+          },
+          "extract_max_blocks_per_cycle": {
+            "description": "每周期最大对话块数",
+            "type": "int",
+            "default": 20,
+            "slider": {
+              "min": 1,
+              "max": 200,
+              "step": 1
+            },
+            "condition": {
+              "extract_enabled": true
+            },
+            "hint": "单个整理周期内最多提取的对话块数量，超出部分下周期处理"
+          },
+          "extract_llm_budget_ratio": {
+            "description": "提取 LLM 预算占比",
+            "type": "float",
+            "default": 0.6,
+            "slider": {
+              "min": 0,
+              "max": 1,
+              "step": 0.05
+            },
+            "condition": {
+              "extract_enabled": true
+            },
+            "hint": "每周期 LLM 调用上限中分配给对话提取（闸门+提取）的比例，其余留给存量整理"
+          }
         }
       },
-      "curator_model_id": {
-        "description": "提取整理模型",
-        "type": "string",
-        "default": "",
-        "_special": "select_provider",
-        "hint": "用于从对话块提取记忆的 LLM 模型，留空使用全局整理模型",
-        "condition": {
-          "enabled": true,
-          "extract_enabled": true
-        }
-      },
-      "segment_time_gap_minutes": {
-        "description": "对话块时间间隙(分钟)",
-        "type": "int",
-        "default": 30,
-        "hint": "缓冲表相邻轮次间隔超过此值时切为不同对话块，纯规则切分不消耗 LLM",
-        "condition": {
-          "enabled": true,
-          "extract_enabled": true
-        }
-      },
-      "segment_max_chars": {
-        "description": "对话块最大字符数",
-        "type": "int",
-        "default": 8000,
-        "hint": "单个对话块扁平化文本的最大字符数，超出后切为下一块",
-        "condition": {
-          "enabled": true,
-          "extract_enabled": true
-        }
-      },
-      "extract_max_blocks_per_cycle": {
-        "description": "每周期最大对话块数",
-        "type": "int",
-        "default": 20,
-        "hint": "单个整理周期内最多提取的对话块数量，超出部分下周期处理",
-        "condition": {
-          "enabled": true,
-          "extract_enabled": true
-        }
-      },
-      "extract_llm_budget_ratio": {
-        "description": "提取 LLM 预算占比",
-        "type": "float",
-        "default": 0.6,
-        "hint": "每周期 LLM 调用上限中分配给对话提取（闸门+提取）的比例，其余留给存量整理",
-        "condition": {
-          "enabled": true,
-          "extract_enabled": true
-        }
-      },
-      "organizer_enabled": {
-        "description": "启用整理师",
-        "type": "bool",
-        "default": true,
-        "hint": "去重合并相似记忆、单条存量巡检、归档无价值条目并中性化改写",
-        "condition": {
-          "enabled": true
-        }
-      },
-      "organizer_model_id": {
-        "description": "整理师模型",
-        "type": "string",
-        "default": "",
-        "_special": "select_provider",
-        "hint": "用于存量巡检与清洗判定的 LLM 模型，留空使用全局整理模型",
-        "condition": {
-          "enabled": true,
-          "organizer_enabled": true
-        }
-      },
-      "organizer_batch_size": {
-        "description": "整理师巡检批量",
-        "type": "int",
-        "default": 30,
-        "hint": "每周期单条存量巡检选样的最大记忆条数",
-        "condition": {
-          "enabled": true,
-          "organizer_enabled": true
-        }
-      },
-      "organizer_merge_batch_size": {
-        "description": "整理师合并采样上限",
-        "type": "int",
-        "default": 200,
-        "hint": "merge 相似度候选预筛时采样的最大记忆条数，独立于巡检批量",
-        "condition": {
-          "enabled": true,
-          "organizer_enabled": true
-        }
-      },
-      "analyst_enabled": {
-        "description": "启用分析师",
-        "type": "bool",
-        "default": true,
-        "hint": "对同作用域记忆对做 merge/link/conflict/none 语义分类，发现隐含关联并检测矛盾",
+      "organizer": {
+        "description": "整理师",
+        "type": "object",
+        "collapsed": true,
         "condition": {
           "enabled": true
+        },
+        "hint": "去重合并、单条巡检与存量清洗",
+        "items": {
+          "organizer_enabled": {
+            "description": "启用整理师",
+            "type": "bool",
+            "default": true,
+            "hint": "去重合并相似记忆、单条存量巡检、归档无价值条目并中性化改写"
+          },
+          "organizer_model_id": {
+            "description": "整理师模型",
+            "type": "string",
+            "default": "",
+            "_special": "select_provider",
+            "condition": {
+              "organizer_enabled": true
+            },
+            "hint": "用于存量巡检与清洗判定的 LLM 模型，留空使用全局整理模型"
+          },
+          "organizer_batch_size": {
+            "description": "整理师巡检批量",
+            "type": "int",
+            "default": 30,
+            "slider": {
+              "min": 1,
+              "max": 200,
+              "step": 1
+            },
+            "condition": {
+              "organizer_enabled": true
+            },
+            "hint": "每周期单条存量巡检选样的最大记忆条数"
+          },
+          "organizer_merge_batch_size": {
+            "description": "整理师合并采样上限",
+            "type": "int",
+            "default": 200,
+            "slider": {
+              "min": 10,
+              "max": 1000,
+              "step": 10
+            },
+            "condition": {
+              "organizer_enabled": true
+            },
+            "hint": "merge 相似度候选预筛时采样的最大记忆条数，独立于巡检批量"
+          }
         }
       },
-      "analyst_max_new_links": {
-        "description": "分析师每次最多新建关联数",
-        "type": "int",
-        "default": 20,
-        "hint": "单个整理周期内分析师最多新建的关联边数量",
-        "condition": {
-          "enabled": true,
-          "analyst_enabled": true
-        }
-      },
-      "analyst_max_merges": {
-        "description": "分析师每次最多合并数",
-        "type": "int",
-        "default": 5,
-        "hint": "单个整理周期内分析师最多产出的 merge 操作数量",
-        "condition": {
-          "enabled": true,
-          "analyst_enabled": true
-        }
-      },
-      "analyst_max_contradictions": {
-        "description": "分析师每次最多报告矛盾数",
-        "type": "int",
-        "default": 20,
-        "hint": "单个整理周期内分析师最多报告的矛盾记忆对数量，超出部分截断",
-        "condition": {
-          "enabled": true,
-          "analyst_enabled": true
-        }
-      },
-      "analyst_batch_size": {
-        "description": "分析师采样上限",
-        "type": "int",
-        "default": 200,
-        "hint": "分析师相似度候选预筛的最大记忆条数，避免大知识库分配巨大相似度矩阵",
-        "condition": {
-          "enabled": true,
-          "analyst_enabled": true
-        }
-      },
-      "reviewer_enabled": {
-        "description": "启用审核员",
-        "type": "bool",
-        "default": true,
-        "hint": "复核整理师和分析师的操作建议，防止误删误改",
-        "condition": {
-          "enabled": true
-        }
-      },
-      "reviewer_model_id": {
-        "description": "审核模型",
-        "type": "string",
-        "default": "",
-        "_special": "select_provider",
-        "hint": "留空使用全局整理模型，建议用更可靠的模型做审核",
-        "condition": {
-          "enabled": true,
-          "reviewer_enabled": true
-        }
-      },
-      "reviewer_prompt_extra": {
-        "description": "审核附加提示",
-        "type": "text",
-        "default": "",
-        "hint": "追加到审核员提示词末尾的补充规则，留空不追加",
-        "condition": {
-          "enabled": true,
-          "reviewer_enabled": true
-        }
-      },
-      "verification_max_per_cycle": {
-        "description": "每周期核验上限",
-        "type": "int",
-        "default": 2,
-        "hint": "单个整理周期内受控核验代理最多核验的低置信操作数量",
+      "analyst": {
+        "description": "分析师",
+        "type": "object",
+        "collapsed": true,
         "condition": {
           "enabled": true
+        },
+        "hint": "记忆对语义分类、关联发现与矛盾检测",
+        "items": {
+          "analyst_enabled": {
+            "description": "启用分析师",
+            "type": "bool",
+            "default": true,
+            "hint": "对同作用域记忆对做 merge/link/conflict/none 语义分类，发现隐含关联并检测矛盾"
+          },
+          "analyst_max_new_links": {
+            "description": "分析师每次最多新建关联数",
+            "type": "int",
+            "default": 20,
+            "slider": {
+              "min": 0,
+              "max": 200,
+              "step": 1
+            },
+            "condition": {
+              "analyst_enabled": true
+            },
+            "hint": "单个整理周期内分析师最多新建的关联边数量"
+          },
+          "analyst_max_merges": {
+            "description": "分析师每次最多合并数",
+            "type": "int",
+            "default": 5,
+            "slider": {
+              "min": 0,
+              "max": 50,
+              "step": 1
+            },
+            "condition": {
+              "analyst_enabled": true
+            },
+            "hint": "单个整理周期内分析师最多产出的 merge 操作数量"
+          },
+          "analyst_max_contradictions": {
+            "description": "分析师每次最多报告矛盾数",
+            "type": "int",
+            "default": 20,
+            "slider": {
+              "min": 0,
+              "max": 200,
+              "step": 1
+            },
+            "condition": {
+              "analyst_enabled": true
+            },
+            "hint": "单个整理周期内分析师最多报告的矛盾记忆对数量，超出部分截断"
+          },
+          "analyst_batch_size": {
+            "description": "分析师采样上限",
+            "type": "int",
+            "default": 200,
+            "slider": {
+              "min": 10,
+              "max": 1000,
+              "step": 10
+            },
+            "condition": {
+              "analyst_enabled": true
+            },
+            "hint": "分析师相似度候选预筛的最大记忆条数，避免大知识库分配巨大相似度矩阵"
+          }
         }
       },
-      "verification_confidence_threshold": {
-        "description": "核验置信度阈值",
-        "type": "float",
-        "default": 0.6,
-        "hint": "清洗/分类置信度低于此值的操作转受控核验，达标才进入审核",
+      "reviewer": {
+        "description": "审核与核验",
+        "type": "object",
+        "collapsed": true,
         "condition": {
           "enabled": true
+        },
+        "hint": "逐条审核操作建议，并包含受控核验与待审队列设置",
+        "items": {
+          "reviewer_enabled": {
+            "description": "启用审核员",
+            "type": "bool",
+            "default": true,
+            "hint": "复核整理师和分析师的操作建议，防止误删误改"
+          },
+          "reviewer_model_id": {
+            "description": "审核模型",
+            "type": "string",
+            "default": "",
+            "_special": "select_provider",
+            "condition": {
+              "reviewer_enabled": true
+            },
+            "hint": "留空使用全局整理模型，建议用更可靠的模型做审核"
+          },
+          "reviewer_prompt_extra": {
+            "description": "审核附加提示",
+            "type": "text",
+            "default": "",
+            "condition": {
+              "reviewer_enabled": true
+            },
+            "hint": "追加到审核员提示词末尾的补充规则，留空不追加"
+          },
+          "verification_max_per_cycle": {
+            "description": "每周期核验上限",
+            "type": "int",
+            "default": 2,
+            "slider": {
+              "min": 0,
+              "max": 20,
+              "step": 1
+            },
+            "hint": "单个整理周期内受控核验代理最多核验的低置信操作数量"
+          },
+          "verification_confidence_threshold": {
+            "description": "核验置信度阈值",
+            "type": "float",
+            "default": 0.6,
+            "slider": {
+              "min": 0,
+              "max": 1,
+              "step": 0.05
+            },
+            "hint": "清洗/分类置信度低于此值的操作转受控核验，达标才进入审核"
+          },
+          "pending_queue_max": {
+            "description": "待审队列容量上限",
+            "type": "int",
+            "default": 500,
+            "slider": {
+              "min": 10,
+              "max": 5000,
+              "step": 10
+            },
+            "hint": "待人工审核队列的最大长度；满后保留提取日志或转存溢出队列，不再直接丢弃"
+          }
         }
       },
-      "pending_queue_max": {
-        "description": "待审队列容量上限",
-        "type": "int",
-        "default": 500,
-        "hint": "待人工审核队列的最大长度，满了之后新争议项直接丢弃并记日志，防止队列无限膨胀",
+      "purge": {
+        "description": "自动清理",
+        "type": "object",
+        "collapsed": true,
         "condition": {
           "enabled": true
-        }
-      },
-      "auto_purge_enabled": {
-        "description": "自动清理废弃记忆",
-        "type": "bool",
-        "default": true,
+        },
         "hint": "定期物理删除已标记废弃超期的记忆",
+        "items": {
+          "auto_purge_enabled": {
+            "description": "自动清理废弃记忆",
+            "type": "bool",
+            "default": true,
+            "hint": "定期物理删除已标记废弃超期的记忆"
+          },
+          "auto_purge_after_days": {
+            "description": "清理超期天数",
+            "type": "int",
+            "default": 7,
+            "slider": {
+              "min": 1,
+              "max": 365,
+              "step": 1
+            },
+            "condition": {
+              "auto_purge_enabled": true
+            },
+            "hint": "deprecated 标记超过此天数后物理删除"
+          },
+          "auto_purge_cron": {
+            "description": "清理定时表达式",
+            "type": "string",
+            "default": "0 5 * * *",
+            "condition": {
+              "auto_purge_enabled": true
+            },
+            "hint": "标准 cron 表达式，默认每天 05:00 执行"
+          }
+        }
+      },
+      "notify_and_persona": {
+        "description": "通知与人格",
+        "type": "object",
+        "collapsed": true,
         "condition": {
           "enabled": true
-        }
-      },
-      "auto_purge_after_days": {
-        "description": "清理超期天数",
-        "type": "int",
-        "default": 7,
-        "hint": "deprecated 标记超过此天数后物理删除",
-        "condition": {
-          "enabled": true,
-          "auto_purge_enabled": true
-        }
-      },
-      "auto_purge_cron": {
-        "description": "清理定时表达式",
-        "type": "string",
-        "default": "0 5 * * *",
-        "hint": "标准 cron 表达式，默认每天 05:00 执行",
-        "condition": {
-          "enabled": true,
-          "auto_purge_enabled": true
-        }
-      },
-      "review_notify_enabled": {
-        "description": "待审通知开关",
-        "type": "bool",
-        "default": true,
-        "hint": "争议操作产生时主动通知管理员",
-        "condition": {
-          "enabled": true
-        }
-      },
-      "review_notify_umo": {
-        "description": "通知目标 UMO",
-        "type": "string",
-        "default": "",
-        "_special": "umo",
-        "hint": "选择或填写接收待审通知的群聊或私聊 unified_msg_origin；留空则不发送主动通知",
-        "condition": {
-          "enabled": true,
-          "review_notify_enabled": true
-        }
-      },
-      "persona_mode": {
-        "description": "人格加载模式",
-        "type": "string",
-        "default": "auto",
-        "options": [
-          "auto",
-          "manual",
-          "off"
-        ],
-        "hint": "auto=自动从主人格提取摘要, manual=使用下方自定义, off=不加载",
-        "condition": {
-          "enabled": true
-        }
-      },
-      "persona_summary": {
-        "description": "自定义人格摘要",
-        "type": "text",
-        "default": "",
-        "hint": "manual 模式下填写，帮助整理 Agent 理解对话语境",
-        "condition": {
-          "enabled": true,
-          "persona_mode": "manual"
+        },
+        "hint": "待审通知与整理 Agent 使用的人格摘要",
+        "items": {
+          "review_notify_enabled": {
+            "description": "待审通知开关",
+            "type": "bool",
+            "default": true,
+            "hint": "争议操作产生时主动通知管理员"
+          },
+          "review_notify_umo": {
+            "description": "通知目标 UMO",
+            "type": "string",
+            "default": "",
+            "_special": "umo",
+            "condition": {
+              "review_notify_enabled": true
+            },
+            "hint": "选择或填写接收待审通知的群聊或私聊 unified_msg_origin；留空则不发送主动通知"
+          },
+          "persona_mode": {
+            "description": "人格加载模式",
+            "type": "string",
+            "default": "auto",
+            "options": [
+              "auto",
+              "manual",
+              "off"
+            ],
+            "labels": [
+              "自动",
+              "手动",
+              "关闭"
+            ],
+            "subtitles": [
+              "从默认人格提取摘要",
+              "使用下方自定义人格摘要",
+              "不加载人格摘要"
+            ],
+            "hint": "auto=自动提取主人格摘要，manual=使用下方自定义摘要，off=不加载"
+          },
+          "persona_summary": {
+            "description": "自定义人格摘要",
+            "type": "text",
+            "default": "",
+            "condition": {
+              "persona_mode": "manual"
+            },
+            "hint": "manual 模式下填写，帮助整理 Agent 理解对话语境"
+          }
         }
       }
     }
-  },
-  "maintenance_config_migrated": {
-    "description": "维护配置迁移标记",
-    "type": "bool",
-    "default": false,
-    "invisible": true
-  },
-  "maintenance_enabled": {
-    "description": "后台整理总开关（旧）",
-    "type": "bool",
-    "default": false,
-    "invisible": true
-  },
-  "maintenance_model_id": {
-    "description": "整理模型（旧）",
-    "type": "string",
-    "default": "",
-    "invisible": true
-  },
-  "maintenance_window": {
-    "description": "整理时间窗口（旧）",
-    "type": "string",
-    "default": "02:00-06:00",
-    "invisible": true
-  },
-  "maintenance_cron": {
-    "description": "整理周期定时表达式（旧）",
-    "type": "string",
-    "default": "0 3 * * *",
-    "invisible": true
-  },
-  "maintenance_max_llm_calls": {
-    "description": "每周期 LLM 调用上限（旧）",
-    "type": "int",
-    "default": 50,
-    "invisible": true
-  },
-  "maintenance_max_ops_per_cycle": {
-    "description": "每周期操作数上限（旧）",
-    "type": "int",
-    "default": 100,
-    "invisible": true
-  },
-  "maintenance_pending_queue_max": {
-    "description": "待审队列容量上限（旧）",
-    "type": "int",
-    "default": 500,
-    "invisible": true
-  },
-  "maintenance_analyst_max_new_links": {
-    "description": "分析师每次最多新建关联数（旧）",
-    "type": "int",
-    "default": 20,
-    "invisible": true
-  },
-  "maintenance_analyst_max_contradictions": {
-    "description": "分析师每次最多报告矛盾数（旧）",
-    "type": "int",
-    "default": 20,
-    "invisible": true
-  },
-  "maintenance_reviewer_enabled": {
-    "description": "启用审核员（旧）",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "maintenance_reviewer_model_id": {
-    "description": "审核模型（旧）",
-    "type": "string",
-    "default": "",
-    "invisible": true
-  },
-  "maintenance_organizer_enabled": {
-    "description": "启用整理师（旧）",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "maintenance_analyst_enabled": {
-    "description": "启用分析师（旧）",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "maintenance_extract_enabled": {
-    "description": "启用对话提取（旧）",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "maintenance_curator_model_id": {
-    "description": "提取整理模型（旧）",
-    "type": "string",
-    "default": "",
-    "invisible": true
-  },
-  "maintenance_segment_time_gap_minutes": {
-    "description": "对话块时间间隙(分钟)（旧）",
-    "type": "int",
-    "default": 30,
-    "invisible": true
-  },
-  "maintenance_segment_max_chars": {
-    "description": "对话块最大字符数（旧）",
-    "type": "int",
-    "default": 8000,
-    "invisible": true
-  },
-  "maintenance_extract_max_blocks_per_cycle": {
-    "description": "每周期最大对话块数（旧）",
-    "type": "int",
-    "default": 20,
-    "invisible": true
-  },
-  "maintenance_extract_llm_budget_ratio": {
-    "description": "提取 LLM 预算占比（旧）",
-    "type": "float",
-    "default": 0.6,
-    "invisible": true
-  },
-  "review_notify_enabled": {
-    "description": "待审通知开关（旧）",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "review_notify_umo": {
-    "description": "通知目标 UMO（旧）",
-    "type": "string",
-    "default": "",
-    "invisible": true
-  },
-  "auto_purge_enabled": {
-    "description": "自动清理废弃记忆（旧）",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "auto_purge_after_days": {
-    "description": "清理超期天数（旧）",
-    "type": "int",
-    "default": 7,
-    "invisible": true
-  },
-  "auto_purge_cron": {
-    "description": "清理定时表达式（旧）",
-    "type": "string",
-    "default": "0 5 * * *",
-    "invisible": true
-  },
-  "persona_mode": {
-    "description": "人格加载模式（旧）",
-    "type": "string",
-    "default": "auto",
-    "invisible": true
-  },
-  "persona_summary": {
-    "description": "自定义人格摘要（旧）",
-    "type": "text",
-    "default": "",
-    "invisible": true
   }
 }

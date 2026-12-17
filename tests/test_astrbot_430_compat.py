@@ -32,9 +32,11 @@ from maintenance.scheduler import MaintenanceScheduler
 SECOND_CHAT_PROVIDER_ID = "test-chat-secondary"
 PLUGIN_CONFIG = {
     "auto_memorize": True,
-    "maintenance_enabled": True,
-    "extraction_interval": 1,
-    "extraction_min_content_length": 1,
+    "maintenance": {"enabled": True},
+    "extraction": {
+        "extraction_interval": 1,
+        "extraction_min_content_length": 1,
+    },
     "extraction_provider_id": CHAT_PROVIDER_ID,
 }
 COFFEE_MEMORY = (
@@ -662,15 +664,6 @@ class MetadataAndI18nSchemaTests(unittest.TestCase):
         self.assertEqual(meta["astrbot_version"], ">=4.30.0")
 
         schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
-        maintenance = schema["maintenance"]
-        self.assertEqual(maintenance["type"], "object")
-        self.assertTrue(maintenance["collapsed"])
-        self.assertEqual(maintenance["items"]["review_notify_umo"]["_special"], "umo")
-        visible = {
-            key
-            for key, item in schema.items()
-            if not item.get("invisible") and key != "maintenance"
-        }
 
         for locale in ("zh-CN", "en-US"):
             cfg = json.loads(
@@ -678,22 +671,33 @@ class MetadataAndI18nSchemaTests(unittest.TestCase):
                     encoding="utf-8"
                 )
             )["config"]
-            group = cfg["maintenance"]
-            self.assertEqual(set(cfg.keys()), visible | {"maintenance"}, locale)
-            self.assertTrue(group.get("description") and group.get("hint"), locale)
-            self.assertEqual(
-                set(group) - {"description", "hint"}, set(maintenance["items"]), locale
-            )
-            for key in visible:
-                self.assertTrue(cfg[key].get("description"), f"{locale}:{key}")
-                self.assertTrue(cfg[key].get("hint"), f"{locale}:{key}")
-            for key, entry in maintenance["items"].items():
-                self.assertTrue(group[key].get("description"), f"{locale}:{key}")
-                self.assertTrue(group[key].get("hint"), f"{locale}:{key}")
-                if "options" in entry:
-                    self.assertEqual(
-                        len(entry["options"]), len(group[key]["labels"]), locale
-                    )
+
+            def assert_mirror(schema_items, translations, path=""):
+                self.assertEqual(
+                    set(translations) - {"description", "hint"},
+                    set(schema_items),
+                    f"{locale}:{path}",
+                )
+                for key, entry in schema_items.items():
+                    item_path = f"{path}.{key}" if path else key
+                    node = translations[key]
+                    self.assertTrue(node.get("description"), f"{locale}:{item_path}")
+                    self.assertTrue(node.get("hint"), f"{locale}:{item_path}")
+                    if entry["type"] == "object":
+                        assert_mirror(entry["items"], node, item_path)
+                    elif "options" in entry:
+                        self.assertEqual(
+                            len(entry["options"]),
+                            len(node["labels"]),
+                            f"{locale}:{item_path}",
+                        )
+                        self.assertEqual(
+                            len(entry["options"]),
+                            len(node["subtitles"]),
+                            f"{locale}:{item_path}",
+                        )
+
+            assert_mirror(schema, cfg)
 
 
 if __name__ == "__main__":

@@ -235,13 +235,15 @@ class MemoryCommandTests(_PluginCase):
             with_decision=False,
             with_plugin=True,
             config={
-                "use_reranker": False,
-                "max_memories_inject": 12,
-                "max_memories_per_inject": 12,
+                "recall": {
+                    "use_reranker": False,
+                    "max_memories_per_inject": 12,
+                },
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "maintenance_model_id": CHAT_PROVIDER_ID,
+                "maintenance": {"model_id": CHAT_PROVIDER_ID},
             },
         )
+        self.mgr.config = self.plugin.config
         self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
 
     async def seed(self, uri, content, *, sender="u1", **extra):
@@ -422,11 +424,14 @@ class AdministratorMemoryToolTests(_PluginCase):
             with_decision=False,
             with_plugin=True,
             config={
-                "use_reranker": False,
-                "enable_admin_global_memory_tool": True,
-                "global_memory": True,
+                "recall": {"use_reranker": False},
+                "sharing": {
+                    "enable_admin_tools": True,
+                    "global_memory": True,
+                },
             },
         )
+        self.mgr.config = self.plugin.config
         self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
         await self.seed_rules()
 
@@ -478,9 +483,9 @@ class AdministratorMemoryToolTests(_PluginCase):
 
     async def test_admin_search_requires_enabled_admin_and_searches_all_scopes(self):
         admin = _event(sender="admin", admin=True)
-        self.plugin.config["enable_admin_global_memory_tool"] = False
+        self.plugin.config["enable_admin_tools"] = False
         self.assertEqual(await self.search_admin(admin), ADMIN_SEARCH_DISABLED)
-        self.plugin.config["enable_admin_global_memory_tool"] = True
+        self.plugin.config["enable_admin_tools"] = True
         member = _event(sender="u1")
         self.assertEqual(await self.search_admin(member), ADMIN_SEARCH_ONLY)
 
@@ -658,11 +663,12 @@ class RebuildMigrationTests(_PluginCase):
             with_decision=False,
             with_plugin=True,
             config={
-                "use_reranker": False,
+                "recall": {"use_reranker": False},
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "maintenance_model_id": CHAT_PROVIDER_ID,
+                "maintenance": {"model_id": CHAT_PROVIDER_ID},
             },
         )
+        self.mgr.config = self.plugin.config
         self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
         self.plugin._config_store = _RecordingConfig(dict(self.plugin.config))
         self.mgr._kv_put = self.plugin.put_kv_data
@@ -1025,11 +1031,12 @@ class UserMemoryToolTests(_PluginCase):
             with_decision=True,
             with_plugin=True,
             config={
-                "use_reranker": False,
-                "enable_admin_global_memory_tool": True,
+                "recall": {"use_reranker": False},
+                "sharing": {"enable_admin_tools": True},
                 "extraction_provider_id": CHAT_PROVIDER_ID,
             },
         )
+        self.mgr.config = self.plugin.config
         self.plugin.plugin_id = f"test/{uuid.uuid4().hex}"
         self.server.set_decision_factory(
             decisions_by_request_probability(APPROVED_PROBABILITIES)
@@ -1061,9 +1068,9 @@ class UserMemoryToolTests(_PluginCase):
                 self.assertEqual(await store(member, "内容", **kwargs), expected)
 
         # 全局记忆工具：开关、管理员权限与类型校验都在写库前拒绝
-        self.plugin.config["enable_admin_global_memory_tool"] = False
+        self.plugin.config["enable_admin_tools"] = False
         self.assertEqual(await store_global(admin, "全局规则"), GLOBAL_DISABLED)
-        self.plugin.config["enable_admin_global_memory_tool"] = True
+        self.plugin.config["enable_admin_tools"] = True
         self.assertEqual(await store_global(member, "全局规则"), GLOBAL_ADMIN_ONLY)
         result = await store_global(admin, "全局规则", memory_type="invalid")
         self.assertEqual(result, STORE_INVALID_TYPE)

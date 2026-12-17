@@ -43,41 +43,44 @@ def _registered_view_actions() -> set[str]:
 class ReviewViewContractTests(unittest.TestCase):
     """schema 折叠组、metadata 视图声明、注册回调与视图资源的静态契约。"""
 
-    def test_schema_has_single_visible_maintenance_group(self):
+    def test_schema_groups_and_collapsed_contract(self):
         schema = json.loads(
             (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(schema["maintenance"]["type"], "object")
-        self.assertTrue(schema["maintenance"]["collapsed"])
-        visible = [
-            key
-            for key, item in schema.items()
-            if not item.get("invisible") and key != "maintenance"
-        ]
-        for key in visible:
-            self.assertFalse(key.startswith("maintenance_"), key)
-        # 废弃键不再出现在 schema 中，交由核心清理旧配置
+        all_keys = set()
+
+        def walk(items):
+            for key, item in items.items():
+                all_keys.add(key)
+                if item["type"] == "object":
+                    self.assertTrue(item["collapsed"], key)
+                    walk(item["items"])
+
+        walk(schema)
+        self.assertEqual(
+            schema["decision_provider_id"]["_special"], "select_provider_decision"
+        )
+        self.assertEqual(schema["kb_name"]["_special"], "select_knowledgebase")
+        items = schema["maintenance"]["items"]
+        self.assertEqual(items["model_id"]["_special"], "select_provider")
+        self.assertEqual(
+            items["notify_and_persona"]["items"]["review_notify_umo"]["_special"], "umo"
+        )
+        organizer = items["organizer"]["items"]
+        self.assertEqual(organizer["organizer_batch_size"]["default"], 30)
+        self.assertEqual(organizer["organizer_merge_batch_size"]["default"], 200)
         for legacy in (
             "maintenance_segmenter_model_id",
             "maintenance_extract_conv2_enabled",
             "maintenance_extract_conv2_chunk_messages",
             "maintenance_segment_max_extensions",
             "maintenance_tasks",
+            "maintenance_enabled",
+            "maintenance_config_migrated",
+            "show_advanced",
+            "enable_admin_global_memory_tool",
         ):
-            self.assertNotIn(legacy, schema)
-        # 旧顶层键仅作为 invisible 迁移入口存在
-        self.assertTrue(
-            schema["maintenance_enabled"].get("invisible"),
-        )
-        self.assertTrue(schema["maintenance_config_migrated"].get("invisible"))
-        # 对象内 _special 提示保留
-        items = schema["maintenance"]["items"]
-        self.assertEqual(items["model_id"]["_special"], "select_provider")
-        self.assertEqual(items["review_notify_umo"]["_special"], "umo")
-        # 巡检与 merge 采样是两个独立键，保留各自默认行为
-        self.assertEqual(items["organizer_batch_size"]["default"], 30)
-        self.assertEqual(items["organizer_merge_batch_size"]["default"], 200)
-        # 无代码读取的预留键已整键移除，schema 与迁移映射都不再保留
+            self.assertNotIn(legacy, all_keys)
         for removed in (
             "context_max_rounds",
             "context_max_chars",
@@ -86,11 +89,10 @@ class ReviewViewContractTests(unittest.TestCase):
             "review_notify_time",
             "analyst_detect_contradiction",
         ):
-            self.assertNotIn(removed, items)
+            self.assertNotIn(removed, all_keys)
             self.assertNotIn(f"maintenance_{removed}", schema)
 
-    def test_default_view_only_shows_basic_settings(self):
-        """默认配置下面板只暴露基础项，折叠组内只剩总开关。"""
+    def test_default_conditions_expose_groups_and_enabled_only(self):
         schema = json.loads(
             (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         )
@@ -119,21 +121,14 @@ class ReviewViewContractTests(unittest.TestCase):
             [
                 "kb_name",
                 "auto_memorize",
-                "extraction_interval",
                 "extraction_provider_id",
-                "global_memory",
-                "share_contacts_across_bots",
-                "share_group_across_groups",
-                "enable_admin_global_memory_tool",
-                "max_memories_per_inject",
-                "show_advanced",
+                "decision_provider_id",
+                "sharing",
+                "recall",
+                "extraction",
                 "maintenance",
             ],
         )
-
-        advanced = {**defaults(schema), "show_advanced": True, "auto_memorize": False}
-        self.assertIn("decision_provider_id", shown(schema, advanced))
-
         group = schema["maintenance"]["items"]
         self.assertEqual(shown(group, defaults(group)), ["enabled"])
 
@@ -352,10 +347,10 @@ class ReviewViewRealStackTests(RealStackTestCase):
             kb_name=f"review-{uuid.uuid4().hex[:10]}",
             with_decision=False,
             with_plugin=True,
-            config={"maintenance_enabled": False, "auto_memorize": False},
+            config={"maintenance": {"enabled": False}, "auto_memorize": False},
         )
         self.plugin.plugin_id = f"memory-review-{uuid.uuid4().hex[:12]}"
-        # 走真实启动路径：maintenance_enabled 关闭时不创建后台循环
+        # 走真实启动路径：maintenance.enabled 关闭时不创建后台循环
         await self.plugin._start_scheduler()
         self.assertIsNotNone(self.plugin._scheduler)
 

@@ -1,131 +1,132 @@
-"""maintenance 折叠配置的迁移与平面视图辅助。
-
-现有代码（Runner、Scheduler、Reviewer 等）继续读取 maintenance_* 等平面键，
-本模块把 _conf_schema.json 中 maintenance 嵌套对象的值映射回平面键，
-并在首次加载时把旧顶层配置键一次性迁入嵌套对象。
-"""
+"""把嵌套插件配置展平为内部代码读取的扁平键视图。"""
 
 from __future__ import annotations
 
 from typing import Any
 
-MAINTENANCE_OBJECT_KEY = "maintenance"
-"""唯一可见的后台整理配置折叠组。"""
-
-MIGRATION_MARKER_KEY = "maintenance_config_migrated"
-"""隐藏的迁移完成标记：置 True 后遗留旧键不再参与读取或覆盖。"""
-
-MAINTENANCE_KEY_MAP: dict[str, str] = {
-    # 现有代码使用的平面键 -> maintenance 对象内短键
-    "maintenance_enabled": "enabled",
-    "maintenance_model_id": "model_id",
-    "maintenance_window": "window",
-    "maintenance_cron": "cron",
-    "maintenance_max_llm_calls": "max_llm_calls",
-    "maintenance_max_ops_per_cycle": "max_ops_per_cycle",
-    "maintenance_llm_timeout": "llm_timeout",
-    "maintenance_pending_queue_max": "pending_queue_max",
-    "maintenance_extract_enabled": "extract_enabled",
-    "maintenance_curator_model_id": "curator_model_id",
-    "maintenance_segment_time_gap_minutes": "segment_time_gap_minutes",
-    "maintenance_segment_max_chars": "segment_max_chars",
-    "maintenance_extract_max_blocks_per_cycle": "extract_max_blocks_per_cycle",
-    "maintenance_extract_llm_budget_ratio": "extract_llm_budget_ratio",
-    "maintenance_organizer_enabled": "organizer_enabled",
-    "maintenance_organizer_model_id": "organizer_model_id",
-    "maintenance_organizer_batch_size": "organizer_batch_size",
-    "maintenance_organizer_merge_batch_size": "organizer_merge_batch_size",
-    "maintenance_analyst_enabled": "analyst_enabled",
-    "maintenance_analyst_max_new_links": "analyst_max_new_links",
-    "maintenance_analyst_max_contradictions": "analyst_max_contradictions",
-    "maintenance_analyst_max_merges": "analyst_max_merges",
-    "maintenance_analyst_batch_size": "analyst_batch_size",
-    "maintenance_reviewer_enabled": "reviewer_enabled",
-    "maintenance_reviewer_model_id": "reviewer_model_id",
-    "maintenance_reviewer_prompt_extra": "reviewer_prompt_extra",
-    "maintenance_verification_max_per_cycle": "verification_max_per_cycle",
-    "maintenance_verification_confidence_threshold": (
-        "verification_confidence_threshold"
+FIELD_PATHS: dict[tuple[str, ...], tuple[str, ...]] = {
+    (): (
+        "kb_name",
+        "auto_memorize",
+        "extraction_provider_id",
+        "decision_provider_id",
     ),
-    "auto_purge_enabled": "auto_purge_enabled",
-    "auto_purge_after_days": "auto_purge_after_days",
-    "auto_purge_cron": "auto_purge_cron",
-    "review_notify_enabled": "review_notify_enabled",
-    "review_notify_umo": "review_notify_umo",
-    "persona_mode": "persona_mode",
-    "persona_summary": "persona_summary",
+    ("sharing",): (
+        "global_memory",
+        "share_group_across_groups",
+        "share_contacts_across_bots",
+        "enable_admin_tools",
+        "admin_delete_require_confirm",
+    ),
+    ("recall",): (
+        "max_memories_per_inject",
+        "use_reranker",
+        "recall_sparse_fusion",
+        "recall_dense_weight",
+        "optimize_recall_query",
+        "optimize_recall_query_timeout",
+        "recall_query_max_chars",
+        "recall_timeout_seconds",
+    ),
+    ("recall", "weights"): (
+        "recall_weight_importance",
+        "recall_weight_frequency",
+        "recall_weight_recency",
+        "recall_disclosure_bonus",
+        "recall_recency_halflife_days",
+        "disclosure_scan_limit",
+    ),
+    ("recall", "links"): (
+        "linked_memories_max",
+        "linked_min_confidence",
+    ),
+    ("extraction",): (
+        "extraction_interval",
+        "extraction_min_content_length",
+        "memory_ttl_days",
+        "max_memory_list_scan",
+        "memory_delete_scan_page_size",
+    ),
+    ("maintenance",): (
+        "enabled",
+        "model_id",
+        "window",
+        "cron",
+        "max_llm_calls",
+        "llm_timeout",
+        "max_ops_per_cycle",
+    ),
+    ("maintenance", "extract"): (
+        "extract_enabled",
+        "curator_model_id",
+        "segment_time_gap_minutes",
+        "segment_max_chars",
+        "extract_max_blocks_per_cycle",
+        "extract_llm_budget_ratio",
+    ),
+    ("maintenance", "organizer"): (
+        "organizer_enabled",
+        "organizer_model_id",
+        "organizer_batch_size",
+        "organizer_merge_batch_size",
+    ),
+    ("maintenance", "analyst"): (
+        "analyst_enabled",
+        "analyst_max_new_links",
+        "analyst_max_merges",
+        "analyst_max_contradictions",
+        "analyst_batch_size",
+    ),
+    ("maintenance", "reviewer"): (
+        "reviewer_enabled",
+        "reviewer_model_id",
+        "reviewer_prompt_extra",
+        "verification_max_per_cycle",
+        "verification_confidence_threshold",
+        "pending_queue_max",
+    ),
+    ("maintenance", "purge"): (
+        "auto_purge_enabled",
+        "auto_purge_after_days",
+        "auto_purge_cron",
+    ),
+    ("maintenance", "notify_and_persona"): (
+        "review_notify_enabled",
+        "review_notify_umo",
+        "persona_mode",
+        "persona_summary",
+    ),
 }
+
+_NO_MAINTENANCE_PREFIX_SUBGROUPS = frozenset({"purge", "notify_and_persona"})
+
+
+def _group_at(config: dict[str, Any], path: tuple[str, ...]) -> Any:
+    current: Any = config
+    for part in path:
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _flat_key(path: tuple[str, ...], key: str) -> str:
+    if path and path[0] == "maintenance":
+        if len(path) == 1 or path[1] not in _NO_MAINTENANCE_PREFIX_SUBGROUPS:
+            return f"maintenance_{key}"
+    return key
 
 
 def build_flat_config_view(config: Any) -> dict[str, Any]:
-    """合并 maintenance 对象与顶层平面键，返回现有代码使用的平面配置字典。
-
-    对象中的值优先；对象缺失（旧配置或测试传入的平面 dict）时直接沿用平面键。
-    """
+    """仅从 4 个顶层键与 sharing/recall/extraction/maintenance 分组读取扁平键。"""
     if not isinstance(config, dict):
         return {}
-    flat = {
-        key: value
-        for key, value in config.items()
-        if key not in (MAINTENANCE_OBJECT_KEY, MIGRATION_MARKER_KEY)
-    }
-    obj = config.get(MAINTENANCE_OBJECT_KEY)
-    if isinstance(obj, dict):
-        for code_key, short_key in MAINTENANCE_KEY_MAP.items():
-            value = obj.get(short_key)
-            if value is not None:
-                flat[code_key] = value
+    flat: dict[str, Any] = {}
+    for path, keys in FIELD_PATHS.items():
+        group = _group_at(config, path)
+        if not isinstance(group, dict):
+            continue
+        for key in keys:
+            if key in group:
+                flat[_flat_key(path, key)] = group[key]
     return flat
-
-
-def _schema_defaults(config: Any) -> dict[str, Any]:
-    """从 AstrBotConfig 携带的 schema 读取 maintenance 对象内各键默认值。"""
-    schema = getattr(config, "schema", None)
-    if not isinstance(schema, dict):
-        return {}
-    items = (schema.get(MAINTENANCE_OBJECT_KEY) or {}).get("items")
-    if not isinstance(items, dict):
-        return {}
-    return {
-        short_key: item.get("default")
-        for short_key, item in items.items()
-        if isinstance(item, dict)
-    }
-
-
-def migrate_maintenance_config(
-    config: Any,
-    *,
-    defaults: dict[str, Any] | None = None,
-) -> bool:
-    """一次性把旧顶层维护键迁入 maintenance 对象，返回是否执行了本次迁移。
-
-    对象中已显式改为非默认值的键保留新值；迁移完成写入隐藏标记并保存配置，
-    之后用户把对象值改回默认也不会再被遗留旧值覆盖。无嵌套对象（旧版配置、
-    测试平面 dict）时无事可做，不写标记。
-    """
-    if not isinstance(config, dict) or config.get(MIGRATION_MARKER_KEY) is True:
-        return False
-    obj = config.get(MAINTENANCE_OBJECT_KEY)
-    if not isinstance(obj, dict):
-        return False
-    if defaults is None:
-        defaults = _schema_defaults(config)
-    for code_key, short_key in MAINTENANCE_KEY_MAP.items():
-        old_value = config.get(code_key)
-        if old_value is None:
-            continue
-        current = obj.get(short_key)
-        known_default = defaults.get(short_key)
-        if (
-            known_default is not None
-            and current is not None
-            and current != known_default
-        ):
-            continue
-        obj[short_key] = old_value
-    config[MIGRATION_MARKER_KEY] = True
-    save = getattr(config, "save_config", None)
-    if callable(save):
-        save()
-    return True
