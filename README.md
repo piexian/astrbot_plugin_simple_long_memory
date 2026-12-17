@@ -15,7 +15,7 @@
 
 ## 安装
 
-> 要求 AstrBot `>=4.30.0`。
+> 要求 AstrBot `>=4.30.5`。
 
 **方式一**：AstrBot 插件市场搜索「简单长期记忆」安装。
 
@@ -28,85 +28,78 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 ## 配置说明
 
-配置面板默认只显示标为基础设置的项；打开「显示高级配置」后展开调优项。「后台记忆整理」是独立折叠组，展开后才显示组内设置，配置文件中以 `maintenance` 对象保存。
+配置面板首屏显示 4 个基础项（`kb_name`、`auto_memorize`、`extraction_provider_id`、`decision_provider_id`）和 4 个折叠组（`sharing`、`recall`、`extraction`、`maintenance`）。直接编辑配置文件时，请按组写入嵌套路径，例如 `{"sharing": {"global_memory": false}}`。
 
-| 配置项 | 说明 | 默认值 | 显示 |
-|--------|------|--------|------|
-| kb_name | 记忆知识库（必填） | — | 基础 |
-| auto_memorize | 自动记忆模式开关 | `true` | 基础 |
-| extraction_interval | 每 N 轮对话触发一次记忆提取 | `20` | 基础 |
-| extraction_provider_id | 记忆提取 LLM 模型，检索优化与 `memory_store` 准入闸门共用 | 留空使用会话主 LLM | 基础 |
-| summarization_provider_id | 记忆巩固使用的 LLM 模型 | 留空使用会话主 LLM | 基础 |
-| global_memory | 按人跨会话共享 personal 记忆与当前用户接触摘要 | `true` | 基础 |
-| share_contacts_across_bots | 同一平台实例内跨 Bot 共享接触记录 | `false` | 基础 |
-| share_group_across_groups | 同一平台实例内跨群共用 group 记忆，不进入私聊 | `false` | 基础 |
-| enable_admin_global_memory_tool | 管理员全 scope 精确搜索与确认删除工具 | `false` | 基础 |
-| max_memories_per_inject | 每次 LLM 请求注入的最大记忆条数 | `5` | 基础 |
-| show_advanced | 显示高级配置，只影响面板显示，不改动已保存的值 | `false` | 基础 |
-| extraction_min_content_length | 对话总长度低于此值时跳过提取 | `150` | 高级 |
-| max_memory_list_scan | 记忆列表扫描上限 | `200` | 高级 |
-| memory_delete_scan_page_size | 记忆删除扫描分页大小 | `1000` | 高级 |
-| recall_query_max_chars | 召回查询字符上限（128–2048，当前提问优先） | `1200` | 高级 |
-| recall_timeout_seconds | 召回总预算，含自动注入的查询优化（2–30 秒） | `12` | 高级 |
-| use_reranker | 记忆召回时启用重排序（需知识库已配置重排序模型） | `true` | 高级 |
-| recall_sparse_fusion | 稀疏检索与稠密结果融合 | `true` | 高级 |
-| optimize_recall_query | 启用检索优化（LLM 提炼关键词） | `false` | 高级 |
-| optimize_recall_query_timeout | 检索优化超时（秒），仅开启检索优化时显示 | `10` | 高级 |
-| recall_weight_importance | 重要性权重 | `0.4` | 高级 |
-| recall_weight_frequency | 召回频率权重 | `0.3` | 高级 |
-| recall_weight_recency | 时间新近度权重 | `0.3` | 高级 |
-| recall_recency_halflife_days | 时间衰减半衰期（天） | `14` | 高级 |
-| memory_ttl_days | 记忆生命周期（天） | `30` | 高级 |
-| memory_consolidation_enabled | 记忆巩固总开关 | `true` | 高级 |
-| consolidation_min_age_days | 超过多少天未召回才进入巩固 | `14` | 高级 |
-| consolidation_max_recall | 召回次数低于此值才进入巩固 | `1` | 高级 |
-| consolidation_batch_size | 单次巩固处理的记忆条数 | `30` | 高级 |
+> **升级提示**：升级前请先备份插件配置。已经移入分组的旧键不会自动迁移，首次加载新版时 AstrBot 会移除未在新配置结构中声明的键；仍保留在顶层的 `kb_name`、`auto_memorize`、`extraction_provider_id`、`decision_provider_id` 无需调整，未按新路径配置的项加载后会使用默认值。启用前请重点确认以下三项是否已移到新路径：
+> - 旧 `global_memory=false` → `sharing.global_memory=false`（否则默认开启按人跨会话共享）
+> - 旧 `memory_ttl_days=0` → `extraction.memory_ttl_days=0`（否则恢复为 30 天过期）
+> - 旧 `maintenance.auto_purge_enabled=false` → `maintenance.purge.auto_purge_enabled=false`（否则恢复为 `true`）
 
-### 后台记忆整理
+**基础项**
 
-组内只有总开关常驻，开启后其余设置才显示；关闭总开关时自动清理同样不会运行。
+| 配置路径 | 说明 | 默认值 |
+|---|---|---|
+| `kb_name` | 记忆知识库。请先在「知识库管理」中创建知识库并配置嵌入模型，再在此下拉选择 | 未选择 |
+| `auto_memorize` | 自动记忆模式：对话后自动提取记忆，并记录跨会话接触索引 | `true` |
+| `extraction_provider_id` | 记忆提取模型下拉，用于对话提取、检索优化与 `memory_store`、`memory_update` 的聊天判定，不替代明确的 Decision 提供商 | 留空使用会话主 LLM |
+| `decision_provider_id` | Decision 提供商下拉，用于记忆准入与关系判定 | 留空用全局 Decision，未配置时回退聊天模型 |
 
-| 配置项 | 说明 | 默认值 |
-|--------|------|--------|
-| enabled | 后台记忆整理总开关，开启后按定时周期整理记忆 | `false` |
-| model_id | 整理模型，建议使用廉价模型 | 留空 |
-| window | 整理执行时间窗口，cron 命中窗口外时跳过并记 DEBUG | `02:00-06:00` |
-| cron | 整理周期 cron 表达式 | `0 3 * * *` |
-| max_llm_calls | 每周期 LLM 调用上限 | `50` |
-| llm_timeout | 单次 LLM 调用超时（秒） | `120` |
-| max_ops_per_cycle | 每周期操作数硬上限 | `100` |
-| extract_enabled | 启用对话提取 | `true` |
-| curator_model_id | 提取模型 | 留空 |
-| segment_time_gap_minutes | 对话块时间间隙（分钟） | `30` |
-| segment_max_chars | 对话块最大字符数 | `8000` |
-| extract_max_blocks_per_cycle | 每周期最大对话块数 | `20` |
-| extract_llm_budget_ratio | 提取预算占每周期 LLM 上限的比例 | `0.6` |
-| organizer_enabled | 启用整理师（单条巡检与去重合并） | `true` |
-| organizer_model_id | 整理师模型 | 留空 |
-| organizer_batch_size | 单次巡检条数 | `30` |
-| organizer_merge_batch_size | 合并候选采样上限 | `200` |
-| analyst_enabled | 启用分析师（关联与矛盾检测） | `true` |
-| analyst_max_new_links | 每周期最多新建关联数 | `20` |
-| analyst_max_merges | 每周期最多合并数 | `5` |
-| analyst_max_contradictions | 每周期最多报告矛盾数 | `20` |
-| analyst_batch_size | 分析师单次处理条数 | `200` |
-| reviewer_enabled | 启用审核员 | `true` |
-| reviewer_model_id | 审核模型 | 留空 |
-| reviewer_prompt_extra | 审核提示词附加要求 | 留空 |
-| verification_max_per_cycle | 每周期最多核验次数 | `2` |
-| verification_confidence_threshold | 需要人工核验的置信度阈值 | `0.6` |
-| pending_queue_max | 待审队列容量上限 | `500` |
-| auto_purge_enabled | 自动清理废弃记忆 | `true` |
-| auto_purge_after_days | 清理超期天数 | `7` |
-| auto_purge_cron | 清理 cron 表达式 | `0 5 * * *` |
-| review_notify_enabled | 待审通知开关 | `true` |
-| review_notify_umo | 待审通知目标会话 | 留空 |
-| persona_mode | 人格加载模式 | `auto` |
-| persona_summary | 自定义人格摘要，manual 模式下填写 | 留空 |
+**`sharing`（共享与权限）**
+
+| 配置路径 | 说明 | 默认值 |
+|---|---|---|
+| `sharing.global_memory` | 同一平台实例内按人跨会话共享 personal 记忆，并注入当前用户接触摘要 | `true` |
+| `sharing.share_group_across_groups` | 跨群聊共用 group 作用域的 `facts` 记忆，同群读取不受影响，不进入私聊 | `false` |
+| `sharing.share_contacts_across_bots` | 同一平台实例内跨 Bot 共享接触记录，不改变记忆可见性 | `false` |
+| `sharing.enable_admin_tools` | 启用管理员全局记忆工具（原 `enable_admin_global_memory_tool`） | `false` |
+| `sharing.admin_delete_require_confirm` | 管理员删除二次确认（预留项，当前管理员删除仍需确认） | `true` |
+
+**`recall`（召回）**
+
+| 配置路径 | 说明 | 默认值 |
+|---|---|---|
+| `recall.max_memories_per_inject` | 每次 LLM 请求注入的主记忆条数（关联记忆单独计数） | `5` |
+| `recall.use_reranker` | 启用重排序（需知识库已配置重排序模型） | `true` |
+| `recall.recall_sparse_fusion` | 启用 FTS5 稀疏检索并与稠密结果做加权 RRF 融合 | `true` |
+| `recall.recall_dense_weight` | 稀疏融合开启时稠密通道权重（0–1），稀疏通道为 `1 - w`；Disclosure 通道权重独立为 `1.0` | `0.9` |
+| `recall.optimize_recall_query` | 召回前调用提取模型提炼关键词 | `false` |
+| `recall.optimize_recall_query_timeout` | 检索优化超时（秒），仅开启检索优化时显示 | `10` |
+| `recall.recall_query_max_chars` | 召回查询字符上限（128–2048，优先保留当前提问） | `1200` |
+| `recall.recall_timeout_seconds` | 召回总预算（2–30 秒），单通道失败保留其他结果 | `12` |
+| `recall.weights.*` | 二次排序权重：重要性 `0.4`、频次 `0.3`、时效 `0.3`、Disclosure 加分 `0.25`、半衰期 `14` 天、扫描上限 `200` | 见组内各项 |
+| `recall.links.linked_memories_max` | 关联记忆召回上限（0–3），`0` 表示关闭关联召回 | `2` |
+| `recall.links.linked_min_confidence` | 关联边最低置信度（0–1，含边界） | `0.5` |
+
+**`extraction`（提取与存储）**
+
+| 配置路径 | 说明 | 默认值 |
+|---|---|---|
+| `extraction.extraction_interval` | 同一会话累计 N 个有效轮次后触发实时提取 | `20` |
+| `extraction.extraction_min_content_length` | 对话总长度低于此字符数时跳过提取 | `150` |
+| `extraction.memory_ttl_days` | 记忆生命周期（天），超期未召回的低频记忆标记过期；`0` 表示永不过期 | `30` |
+| `extraction.max_memory_list_scan` / `extraction.memory_delete_scan_page_size` | `/memory list` 扫描上限与删除扫描分页大小 | `200` / `1000` |
+
+**`maintenance`（后台记忆整理）**
+
+组内默认只显示总开关 `maintenance.enabled`（默认 `false`），开启后显示公共参数与 6 个子组。
+
+| 配置路径 | 说明 | 默认值 |
+|---|---|---|
+| `maintenance.enabled` / `maintenance.model_id` | 后台整理总开关与整理模型 | `false` / 留空 |
+| `maintenance.window` / `maintenance.cron` | 执行时间窗口与周期 cron | `02:00-06:00` / `0 3 * * *` |
+| `maintenance.max_llm_calls` / `maintenance.llm_timeout` / `maintenance.max_ops_per_cycle` | 每周期 LLM 调用上限、单次超时（秒，后台整理与实时提取共用）与操作数上限 | `50` / `120` / `100` |
+| `maintenance.extract.*` | 对话提取：开关、提取模型、时间间隙 `30` 分钟、块字符上限 `8000`、每周期块数 `20`、预算占比 `0.6` | 启用 |
+| `maintenance.organizer.*` | 整理师：开关、模型、巡检批量 `30`、合并采样上限 `200` | 启用 |
+| `maintenance.analyst.*` | 分析师：开关、新建关联 `20`、合并 `5`、矛盾 `20`、采样上限 `200` | 启用 |
+| `maintenance.reviewer.*` | 审核与核验：开关、模型、附加提示、每周期核验 `2` 次、阈值 `0.6`、待审队列 `500` | 启用 |
+| `maintenance.purge.*` | 自动清理：开关、超期天数 `7`、清理 cron `0 5 * * *` | 启用 |
+| `maintenance.notify_and_persona.*` | 待审通知开关 `true`、目标 UMO 留空、人格模式 `auto` 与自定义摘要 | 见组内各项 |
+
+子组内的 `curator_model_id`、`organizer_model_id`、`reviewer_model_id` 留空时使用 `maintenance.model_id`。
+
 ## 接触记录
 
-自动记忆开启时，插件记录 Bot 在哪些会话见过用户，每个用户每个 Bot 最多保留 20 个会话，不保存消息正文。`global_memory` 开启时注入当前发送者的简短接触摘要；`share_contacts_across_bots` 控制同一平台实例内是否跨 Bot 读取。
-
+自动记忆开启时，插件记录 Bot 在哪些会话见过用户，每个用户每个 Bot 最多保留 20 个会话，不保存消息正文。`sharing.global_memory` 开启时注入当前发送者的简短接触摘要；`sharing.share_contacts_across_bots` 控制同一平台实例内是否跨 Bot 读取。
 `memory_contacts` 支持查询本人、当前群已知联系人，或在管理员全局工具开启后由管理员查询指定用户。结果只表示历史接触，不是完整平台通讯录；全量清空记忆时同步清理对应接触记录。
 
 ## 使用方法
@@ -179,20 +172,20 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | `group` | 群共享记忆，群友都可见 | "群里约了每周五打游戏"、"这个群的固定梗" |
 | `conversation` | 当前会话临时上下文 | "刚才说的那个 bug 还没修完" |
 
-私聊可召回 global、本人的 personal 和当前私聊的 conversation；group 记忆不进入私聊。
+私聊可召回 global、本人的 personal 和当前私聊的 conversation；group 记忆不进入私聊。`sharing.share_group_across_groups` 仅将 group 作用域的 `facts` 记忆共享给同一平台实例的其他群聊，同群记忆读取不受影响，其他 domain 不跨群。
 
-个人记忆与群公共记忆的共享开关独立，旧 `global_memory=false` 不会因升级被改成开启：
+个人记忆与群公共记忆的共享开关独立，两个开关只改变读取范围，不改变记录归属：
 
 | 按人共享 | 跨群共用 | 可见范围（global 始终保持管理员显式共享语义） |
 |---|---|---|
 | 开 | 关 | personal 跟随本人跨群/私聊，group 仅本群 |
-| 开 | 开 | personal 跟随本人，group 另在同一平台实例各群共用 |
+| 开 | 开 | personal 跟随本人，group 的 facts 记忆另在同一平台实例各群共用 |
 | 关 | 关 | personal 和 conversation 留在原会话，group 仅本群 |
-| 关 | 开 | personal 留在原会话，仅 group 跨群共用 |
+| 关 | 开 | personal 留在原会话，仅 group 的 facts 记忆跨群共用 |
 
 - personal 只对所属用户可见，多主体记忆只对列出的成员可见；`visibility=group` 不代表全群公开。成员候选先做 SQL 精确筛选，再按扫描预算选取；共享读取不授予修改或删除权限。
 - conversation 永不跨会话；平台实例不同的个人 ID 不自动合并，昵称相同也不关联。
-- 提取只接受事件快照/平台历史中的结构化身份。群聊 ConversationV2 无可靠发送者时，不从 `User ID:` 文本猜人、不把未知个人事实改成群公共记忆；私聊可用有效 UMO 的对端 ID 校验明确主体。无效 UMO 保留提取进度待处理。
+- 提取只接受事件快照和对话缓冲中的结构化发送者身份，不从 `User ID:` 文本或昵称猜人；群聊无可靠身份时不写入 personal，也不把未知个人事实改成群公共记忆，私聊可用有效 UMO 的对端 ID 校验明确主体。无效 UMO 保留提取进度待处理。
 - 自动构建查询和公共召回入口均限长；明确长度错误全轮最多缩短重试一次。dense 失败仍尝试本地稀疏/触发条件检索，单通道失败不丢弃其他结果；网络、认证、限流错误不重试整轮。查询优化最多占总预算的 40%，并受自身超时配置限制。
 - 本次升级不回填历史 owner、不删疑似孤儿记录；旧错误归属需独立核验。回滚代码前关闭跨群共用，旧版本不能正确读取新产生的 group 记忆，不能以取消归属校验作为回滚办法。
 
@@ -233,8 +226,8 @@ AI 可以通过以下工具主动操作记忆：
 - `memory_store(content, memory_type, disclosure)` — 存储记忆
 - `memory_contacts(user_id, scope, limit)` — 查询已知接触会话或当前群联系人（`scope=self/current_group/user`，跨用户仅管理员）
 - `memory_update(uri, content, disclosure)` — 按 URI 更新记忆内容与触发条件（普通用户仅限自己的记忆；global 记忆仅管理员可改，管理员可跨用户更新）
-- `memory_store_global(content, memory_type, disclosure)` — 存储全局记忆（需开启 `enable_admin_global_memory_tool`，仅管理员可用）
-- `memory_search_admin(query, domain, scope, top_k)` — 搜索所有活跃记忆并返回精确管理目标（需开启 `enable_admin_global_memory_tool`，仅管理员；`domain`、`scope` 可选，`top_k` 为 1-20）
+- `memory_store_global(content, memory_type, disclosure)` — 存储全局记忆（需开启 `sharing.enable_admin_tools`，仅管理员可用）
+- `memory_search_admin(query, domain, scope, top_k)` — 搜索所有活跃记忆并返回精确管理目标（需开启 `sharing.enable_admin_tools`，仅管理员；`domain`、`scope` 可选，`top_k` 为 1-20）
 - `memory_remove_admin(uri, scope, owner_id, confirm)` — 预览后按 URI、scope 和归属确认删除（同一开关、仅管理员；global 不传 `owner_id`，personal 使用 `owner_user_id`，group 使用 `owner_session_id`，conversation 使用完整 `umo`）
 - `memory_forget(uri)` — 删除当前用户有权限的记忆（管理员可按 URI 删除全部匹配记录）
 
@@ -250,37 +243,35 @@ AI 可以通过以下工具主动操作记忆：
 
 ## 工作原理
 
-1. **记忆注入**：在每次 LLM 请求前，根据用户输入通过 embedding 检索召回相关记忆；AstrBot v4.24+ 优先注入到临时用户内容区（仅本轮请求生效），旧版回退到最早的 `user` 上下文位置（不占用 system prompt，不覆盖当前输入）
-2. **自动提取**：每隔 `extraction_interval` 轮对话，将累积的对话内容发送给 LLM 提取值得记忆的信息并自动存储
-3. **用户隔离**：所有记忆操作通过 metadata 中的 `user_id` 字段过滤，确保用户间记忆完全隔离
-4. **记忆存储**：记忆以向量形式存储在知识库中，支持语义检索
-4. **记忆存储**：记忆以向量形式存储在知识库中，支持语义检索
-5. **后台整理**（可选）：开启 `maintenance_enabled` 后，定时执行记忆去重合并、关联发现、矛盾检测和质量精炼，保持记忆池长期健康
-### 后台记忆整理
+1. **记忆注入**：在每次 LLM 请求前，根据用户输入检索相关记忆并注入本轮临时用户内容区（不占用 system prompt，不覆盖当前输入）。
+2. **实时提取**：按 `extraction.extraction_interval` 轮次将缓冲对话发送给提取模型，自动存储值得记忆的信息。
+3. **用户隔离**：通过 metadata 中的 scope、owner 和 UMO 过滤读写范围，确保用户间记忆隔离。
+4. **记忆存储**：记忆以向量形式存储在知识库中，支持语义检索。
+5. **后台整理**（可选）：开启 `maintenance.enabled` 后，按 cron 定时执行对话提取、去重合并、关联发现、矛盾检测、审核和清理。
 
-开启 `maintenance_enabled` 后，系统会在后台定时执行记忆整理任务，保持记忆池长期健康：
+### 后台记忆整理
 
 **整理团队角色**：
 
 | 角色 | 职责 | 默认状态 |
 |------|------|----------|
 | 📋 整理师 | 去重合并相似记忆、精炼措辞、归档无价值条目 | 启用 |
-| 🔍 分析师 | 拉取对话历史，发现记忆间隐含关联，检测矛盾 | 启用 |
+| 🔍 分析师 | 对同作用域记忆对做语义分类，发现隐含关联并检测矛盾 | 启用 |
 | ✅ 审核员 | 复核整理师和分析师的操作建议，防止误删误改 | 启用 |
 
 **整理流程**：
+
 1. **物理清理**：删除废弃超期的记忆（FAISS + SQLite + KB 文档记录）
 2. **整理师**：余弦 ≥0.9 预筛候选对，LLM 裁决 merge/none，merge 走 supersede 语义（不物理删除）
 3. **分析师**：余弦 ≥0.7 预筛候选对，排除已连边，发现关联和矛盾
 4. **审核员**：复核操作建议，approve 执行 / reject 跳过 / controversial 待人工审核
 
-**夜间对话提取**：整理周期先从平台消息历史按会话游标滚动切出闭环对话块，再由整理师对照同会话旧记忆提取新增或更新建议，闲聊可零产出。提取预算默认占每周期 LLM 上限的 60%（`maintenance_extract_llm_budget_ratio`），其中分段最多使用一半，保留其余调用用于提取。
+**夜间对话提取**：自动记忆开启或缓冲采集激活时，对话写入插件内的 MaintenanceInbox 缓冲表，不再读取平台消息历史或 ConversationV2。整理周期按 `maintenance.extract.segment_time_gap_minutes`（默认 30 分钟）和 `maintenance.extract.segment_max_chars`（默认 8000 字符）纯规则切分对话块，经准入闸门后提取新增或更新建议，闲聊可零产出。提取预算默认占每周期 LLM 上限的 60%（`maintenance.extract.extract_llm_budget_ratio`）。
 
-提案先保存到本地，写入成功、审核明确拒绝或可靠进入人工待审队列后才推进对应块的游标。写入失败、操作超限或队列满时会保留原提案，重启后继续处理；LLM 失败会重试，不算作“无需记忆”。未处理完的会话即使没有新消息也会继续扫描。可用 `maintenance_extract_enabled` 整体关闭。
-
-平台消息历史无数据的会话由 ConversationV2 对话记录兜底：按 `maintenance_extract_conv2_chunk_messages` 条预切，游标用内容锚点续跑，锚点丢失或首见会话只处理最新一段，可用 `maintenance_extract_conv2_enabled` 关闭。两种来源均遵守 `maintenance_segment_max_chars`；单条超长消息会拆分，并记录消息内位置以便续跑。分段字符上限至少为 64，ConversationV2 分段消息数至少为 1，低于下限的配置按下限处理。
+已产出操作的对话块在操作写入成功、审核明确拒绝或进入人工待审队列后才标记完成；写入失败、操作超限或预算不足时保留待处理，重启后继续。可用 `maintenance.extract.extract_enabled` 整体关闭。
 
 **安全机制**：
+
 - 两级预筛：候选先经向量余弦预筛，再交 LLM 裁决，不全量喂记忆池
 - 裁决缓存：候选对按内容 hash 磁盘缓存，同对同模型永不重判
 - 三态裁决：LLM 不可用/解析失败返回"不确定"，保持现状
@@ -288,9 +279,10 @@ AI 可以通过以下工具主动操作记忆：
 - 关联召回：只注入 related/supports/context，排除 contradicts/supersedes
 
 **配置建议**：
-- `maintenance_model_id`：建议使用廉价模型（如 gpt-4o-mini）
-- `maintenance_cron`：建议设置在低峰期（如凌晨 2 点）
-- `maintenance_max_llm_calls`：根据记忆数量调整，默认 50 次/周期
+
+- `maintenance.model_id`：建议使用廉价模型（如 gpt-4o-mini）
+- `maintenance.cron`：建议设置在低峰期（如凌晨 2 点）
+- `maintenance.max_llm_calls`：根据记忆数量调整，默认 50 次/周期
 
 ## 注意事项
 ### DEBUG 诊断日志
@@ -298,6 +290,7 @@ AI 可以通过以下工具主动操作记忆：
 将 AstrBot 日志级别设为 DEBUG 后，可按 `trace_id` 串联一次召回：过滤器、dense/sparse/disclosure 通道、权限过滤、去重、重排、反馈更新、关联补充及最终结果。自动注入额外记录实际注入目标、格式化长度和每条记忆摘要。
 
 每条召回或注入记忆摘要包含 `uri`、scope、是否关联、`content_len`、内容 SHA-256 短指纹及压缩后的前 80 个字符 `preview`；注入上下文还会显示 AstrBot 时区下的 `created`/`updated`/`curated` 状态，以及共享记忆的 `current user`、`associated users` 或 `current group` 身份标签。写入、替换和删除记录其存储阶段和统计；自动提取记录快照、解析、LLM 耗时与写入统计。日志不记录完整记忆正文、原始对话或 LLM prompt。
+
 - 请确保先创建知识库并配置嵌入模型
 - 记忆数据存储在知识库中，删除知识库将丢失所有记忆
 - **请勿将记忆知识库挂载到 AstrBot 全局知识库配置中**。本插件通过 `user_id` 实现用户级记忆隔离，而 AstrBot 原生知识库检索不支持用户隔离，挂载后会导致所有用户共享彼此的记忆。仅个人独占使用时可忽略此限制
@@ -307,11 +300,6 @@ AI 可以通过以下工具主动操作记忆：
   ```
 
 
-### 启用方法
-
-1. 在「使用电脑能力」中将运行环境设置为 `local` 或 `sandbox`
-2. 在本插件配置中开启 **安装记忆 Skill**
-3. 重启或重载插件，Skill 将自动安装到 AstrBot 的 skills 目录并激活
 
 
 <div align="center">

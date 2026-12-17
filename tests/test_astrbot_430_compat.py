@@ -1,4 +1,4 @@
-"""AstrBot 4.30.0 兼容性回归：真实 Context、真实事件与真实消息结构。"""
+"""AstrBot 4.30.5 兼容性回归：真实 Context、真实事件与真实消息结构。"""
 
 from __future__ import annotations
 
@@ -661,7 +661,7 @@ class MetadataAndI18nSchemaTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         meta = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
         self.assertEqual(meta["category"], "ai_context")
-        self.assertEqual(meta["astrbot_version"], ">=4.30.0")
+        self.assertEqual(meta["astrbot_version"], ">=4.30.5")
 
         schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
 
