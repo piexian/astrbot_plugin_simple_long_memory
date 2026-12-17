@@ -239,7 +239,7 @@ class ContactIndexTests(RealStackTestCase):
         disabled_admin = await self.plugin.tool_contacts(
             event, scope="user", user_id=USER_ID
         )
-        self.plugin.config["enable_admin_global_memory_tool"] = True
+        self.plugin.config["enable_admin_tools"] = True
         non_admin = await self.plugin.tool_contacts(
             event, scope="user", user_id=USER_ID
         )

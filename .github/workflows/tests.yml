@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   test-430:
-    name: Pytest (Python 3.12, AstrBot 4.30.0)
+    name: Pytest (Python 3.12, AstrBot 4.30.5)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -46,7 +46,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "astrbot==4.30.0" pytest
+          python -m pip install "astrbot==4.30.5" pytest
 
       - name: Run full test suite
         env:

@@ -254,8 +254,10 @@ class PluginDecisionProviderTests(RealStackTestCase):
             config={
                 "decision_provider_id": PLUGIN_DECISION_PROVIDER_ID,
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "extraction_interval": 1,
-                "extraction_min_content_length": 1,
+                "extraction": {
+                    "extraction_interval": 1,
+                    "extraction_min_content_length": 1,
+                },
             },
         )
         event = real_message_event(message_str="我每周三去游泳")
@@ -319,8 +321,10 @@ class PluginDecisionProviderTests(RealStackTestCase):
             with_plugin=True,
             config={
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "extraction_interval": 1,
-                "extraction_min_content_length": 1,
+                "extraction": {
+                    "extraction_interval": 1,
+                    "extraction_min_content_length": 1,
+                },
             },
         )
         event = real_message_event(message_str="我每周三游泳")

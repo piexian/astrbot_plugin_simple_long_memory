@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 import unittest
+from unittest.mock import patch
 
 from astrbot.api.provider import ProviderRequest
 from real_stack import (
@@ -156,13 +157,15 @@ class NonEmptyPoolTests(RealStackTestCase):
             with_decision=False,
             with_plugin=True,
             config={
-                "optimize_recall_query": True,
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "memory_consolidation_enabled": False,
-                "recall_sparse_fusion": False,
-                "max_memories_per_inject": 3,
+                "recall": {
+                    "optimize_recall_query": True,
+                    "recall_sparse_fusion": False,
+                    "max_memories_per_inject": 3,
+                },
             },
         )
+        self.mgr.config = self.plugin.config
         await self.mgr.vec_db.insert(
             "用户喜欢喝手冲咖啡", _own_meta("facts://coffee"), "doc-coffee"
         )
@@ -405,6 +408,72 @@ class RecallResilienceTests(RealStackTestCase):
         )
         self.assertEqual(shared_docs[0]["rrf_score"], 1 / 61)
 
+    async def test_weighted_rrf_flips_between_dense_and_sparse_first_hits(self):
+        self.mgr.config["recall_sparse_fusion"] = True
+        self.server.set_embedding_vectors(
+            {
+                "semantic": [1.0, 0.0] + [0.0] * (EMBED_DIM - 2),
+                "literal": [0.0, 1.0] + [0.0] * (EMBED_DIM - 2),
+                "coffee": [1.0, 0.0] + [0.0] * (EMBED_DIM - 2),
+            }
+        )
+        await self.mgr.vec_db.insert(
+            "semantic", _own_meta("facts://semantic"), "doc-semantic"
+        )
+        await self.mgr.vec_db.insert(
+            "literal coffee", _own_meta("facts://literal"), "doc-literal"
+        )
+        vector = await self.mgr.vec_db.embedding_provider.get_embedding("coffee")
+
+        dense_first = await self.mgr._retrieve_with_filter(
+            "coffee", 1, {"domain": "facts"}, vector
+        )
+        self.mgr.config["recall_dense_weight"] = 0.1
+        sparse_first = await self.mgr._retrieve_with_filter(
+            "coffee", 1, {"domain": "facts"}, vector
+        )
+
+        self.assertEqual(
+            (dense_first[0]["metadata"]["uri"], sparse_first[0]["metadata"]["uri"]),
+            ("facts://semantic", "facts://literal"),
+        )
+
+    async def test_linked_memories_respect_limit_and_min_confidence(self):
+        await self._seed()
+        for doc_id, confidence in (("equal", 0.75), ("below", 0.749)):
+            uri = f"context://{doc_id}"
+            await self.mgr.vec_db.insert(
+                "咖啡的上下文", _own_meta(uri, domain="context"), doc_id
+            )
+            self.assertTrue(
+                await self.mgr.link_manager.add_link(
+                    "facts://coffee", uri, "context", confidence=confidence
+                )
+            )
+
+        event = _private_event()
+        self.mgr.config["linked_memories_max"] = 0
+        with patch.object(
+            self.mgr,
+            "_inject_linked_memories",
+            wraps=self.mgr._inject_linked_memories,
+        ) as inject_spy:
+            disabled = await self.mgr.recall_memories(
+                event, "咖啡", domain="facts", top_k=1
+            )
+        inject_spy.assert_not_called()
+        self.assertEqual([m["metadata"]["uri"] for m in disabled], ["facts://coffee"])
+
+        self.mgr.config["linked_memories_max"] = 2
+        self.mgr.config["linked_min_confidence"] = 0.75
+        recalled = await self.mgr.recall_memories(
+            event, "咖啡", domain="facts", top_k=1
+        )
+        self.assertEqual(
+            [m["metadata"]["uri"] for m in recalled],
+            ["facts://coffee", "context://equal"],
+        )
+
 
 class SharedVectorDenseTests(RealStackTestCase):
     async def test_vector_adapter_matches_core_retrieve_result_order(self):
@@ -527,7 +596,7 @@ class ScopeFanOutTests(RealStackTestCase):
             entry for entry in self.server.request_log if entry["kind"] == "embeddings"
         ]
 
-    async def test_six_scope_channels_share_one_embedding_and_keep_isolation(self):
+    async def test_scope_channels_share_one_embedding_and_keep_isolation(self):
         before = len(self._embedding_requests())
 
         memories = await self.mgr.recall_memories(_group_event(), "咖啡", top_k=10)
@@ -539,7 +608,6 @@ class ScopeFanOutTests(RealStackTestCase):
             sorted(memory["metadata"]["uri"] for memory in memories),
             [
                 "facts://conversation",
-                "facts://cross-fact",
                 "facts://cross-facts",
                 "facts://global",
                 "facts://group-own",

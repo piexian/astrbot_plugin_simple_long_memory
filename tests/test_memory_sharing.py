@@ -18,6 +18,8 @@ from real_stack import (
     real_message_event,
 )
 
+from config_compat import build_flat_config_view
+
 UMOInfo = plugin_main.UMOInfo
 
 GROUP_UMO = "qq:GroupMessage:g1"
@@ -51,30 +53,41 @@ def _group_event(umo=GROUP_UMO, sender="bob"):
     return real_message_event(umo=umo, sender_id=sender, group_id=umo.split(":", 2)[2])
 
 
-def _schema_defaults():
-    root = Path(__file__).resolve().parents[1]
-    schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
-    return schema, {key: item.get("default") for key, item in schema.items()}
-
-
 class SharingConfigTests(RealStackTestCase):
-    async def test_legacy_key_and_new_defaults_are_preserved(self):
+    async def test_sharing_schema_defaults_and_nested_global_memory(self):
         root = Path(__file__).resolve().parents[1]
-        schema, upgraded = _schema_defaults()
-        self.assertEqual(schema["global_memory"]["type"], "bool")
+        schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
+        sharing = schema["sharing"]
+        self.assertEqual(sharing["type"], "object")
+        self.assertTrue(sharing["collapsed"])
+        items = sharing["items"]
+        self.assertEqual(items["global_memory"]["type"], "bool")
         self.assertNotIn("share_personal_across_sessions", schema)
-        self.assertIs(schema["share_group_across_groups"]["default"], False)
+        self.assertNotIn("share_personal_across_sessions", items)
+        self.assertIs(items["global_memory"]["default"], True)
+        self.assertIs(items["share_group_across_groups"]["default"], False)
 
-        upgraded.pop("kb_name")
-        upgraded["global_memory"] = False
-        await self.start_stack(with_decision=False, config=upgraded)
+        await self.start_stack(
+            with_decision=False,
+            config=build_flat_config_view({"sharing": {"global_memory": False}}),
+        )
 
         group_event = _group_event()
-        await self.mgr.store_memory(group_event, "喜欢咖啡", "facts")
+        uri = await self.mgr.store_memory(
+            group_event, "喜欢咖啡", "facts", memory_scope="personal"
+        )
         docs = await self.active_docs()
         self.assertEqual(len(docs), 1)
 
+        same_group = await self.mgr.recall_memories(group_event, "咖啡", top_k=5)
+        self.assertEqual([m["metadata"]["uri"] for m in same_group], [uri])
         self.assertTrue(self.mgr._is_memory_visible(group_event, docs[0]))
+
+        other_group = await self.mgr.recall_memories(
+            _group_event(OTHER_GROUP_UMO), "咖啡", top_k=5
+        )
+        self.assertEqual(other_group, [])
+
         stranger = real_message_event(umo="qq:private:u9", sender_id="u9")
         self.assertFalse(self.mgr._is_memory_visible(stranger, docs[0]))
 
@@ -84,14 +97,13 @@ class SharingConfigTests(RealStackTestCase):
                     encoding="utf-8"
                 )
             )["config"]
-            for key in (
-                "global_memory",
-                "share_group_across_groups",
-                "recall_query_max_chars",
-                "recall_timeout_seconds",
-            ):
-                self.assertTrue(translations[key]["description"])
-                self.assertTrue(translations[key]["hint"])
+            for key in ("global_memory", "share_group_across_groups"):
+                self.assertTrue(translations["sharing"][key]["description"])
+                self.assertTrue(translations["sharing"][key]["hint"])
+            recall = translations["recall"]
+            for key in ("recall_query_max_chars", "recall_timeout_seconds"):
+                self.assertTrue(recall[key]["description"], f"{locale}:{key}")
+                self.assertTrue(recall[key]["hint"], f"{locale}:{key}")
 
 
 class SharingPolicyTests(RealStackTestCase):
@@ -233,15 +245,12 @@ class SharingPolicyTests(RealStackTestCase):
 
         recall_filters = mgr._build_recall_filters(event, True)
         cross = [f for f in recall_filters if f.get("platform_id") == "qq"]
-        self.assertEqual({f["domain"] for f in cross}, {"fact", "facts"})
+        self.assertEqual({f["domain"] for f in cross}, {"facts"})
         self.assertTrue(all("owner_session_id" not in f for f in cross))
 
-        # 显式 domain 参数保持精确语义：fact 只查 fact，facts 只查 facts
+        # 显式 domain 参数保持精确语义：单数 fact 不跨群，facts 只查 facts
         fact_filters = mgr._build_recall_filters(event, True, domain="fact")
-        self.assertEqual(
-            {f["domain"] for f in fact_filters if f.get("platform_id") == "qq"},
-            {"fact"},
-        )
+        self.assertEqual([f for f in fact_filters if f.get("platform_id") == "qq"], [])
         facts_filters = mgr._build_recall_filters(event, True, domain="facts")
         self.assertEqual(
             {f["domain"] for f in facts_filters if f.get("platform_id") == "qq"},
@@ -541,21 +550,20 @@ class SharingReadTests(RealStackTestCase):
         event = _group_event(OTHER_GROUP_UMO)
         filters_list = self.mgr._build_recall_filters(event, True)
         hits = await run_filters(filters_list)
-        # 本群记忆不受限，跨群 fact/facts 新旧别名均可召回
+        # 本群记忆不受限，跨群仅 facts 域可召回，单数 fact 旧别名不跨群
         self.assertEqual(
             set(hits),
             {
                 "facts://own-pref",
                 "facts://own-fact",
                 "facts://other-fact",
-                "facts://other-fact-legacy",
             },
         )
         self.assertEqual(
             await run_filters(
                 self.mgr._build_recall_filters(event, True, domain="fact")
             ),
-            {"facts://other-fact-legacy": 1},
+            {},
         )
         self.assertEqual(
             set(

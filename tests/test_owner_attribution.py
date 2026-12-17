@@ -269,8 +269,10 @@ class RealtimeIdentityTests(RealStackTestCase):
             with_decision=False,
             config={
                 "auto_memorize": True,
-                "extraction_interval": 2,
-                "extraction_min_content_length": 1,
+                "extraction": {
+                    "extraction_interval": 2,
+                    "extraction_min_content_length": 1,
+                },
                 "extraction_provider_id": CHAT_PROVIDER_ID,
             },
             with_plugin=True,

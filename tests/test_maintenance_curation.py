@@ -399,8 +399,8 @@ class MaintenanceGateProviderTests(_CurationCase):
             with_plugin=True,
             config={
                 "decision_provider_id": PLUGIN_DECISION_PROVIDER_ID,
-                "extraction_min_content_length": 1,
-                "maintenance_max_llm_calls": 2,
+                "extraction": {"extraction_min_content_length": 1},
+                "maintenance": {"max_llm_calls": 2},
             },
             memories=[self.memory("facts://swim", "用户每周三游泳")],
         )
@@ -879,10 +879,12 @@ class VerifierToolLoopTests(_CurationCase):
         plugin = MemoryPlugin(
             self.context,
             {
-                "maintenance_enabled": True,
+                "maintenance": {"enabled": True},
                 "auto_memorize": True,
-                "extraction_interval": 1,
-                "extraction_min_content_length": 1,
+                "extraction": {
+                    "extraction_interval": 1,
+                    "extraction_min_content_length": 1,
+                },
                 "extraction_provider_id": CHAT_PROVIDER_ID,
             },
         )

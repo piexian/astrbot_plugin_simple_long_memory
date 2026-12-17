@@ -38,11 +38,12 @@ class RealtimeWindowTests(RealStackTestCase):
             with_plugin=True,
             config={
                 "auto_memorize": True,
-                "maintenance_enabled": True,
-                "extraction_interval": 2,
-                "extraction_min_content_length": 1,
+                "maintenance": {"enabled": True},
+                "extraction": {
+                    "extraction_interval": 2,
+                    "extraction_min_content_length": 1,
+                },
                 "extraction_provider_id": CHAT_PROVIDER_ID,
-                "memory_consolidation_enabled": False,
             },
         )
         self.plugin.plugin_id = f"test/{self.kb_name}"
@@ -50,7 +51,13 @@ class RealtimeWindowTests(RealStackTestCase):
         self.server.set_decision_factory(approve_gate_request)
 
     async def reload(self):
-        config = dict(self.plugin.config)
+        config = self.plugin._config_store
+        config.setdefault("extraction", {})["extraction_interval"] = self.plugin.config[
+            "extraction_interval"
+        ]
+        config.setdefault("maintenance", {})["enabled"] = self.plugin.config[
+            "maintenance_enabled"
+        ]
         await self.plugin.terminate()
         self.plugin = MemoryPlugin(self.context, config)
         self.plugin.plugin_id = f"test/{self.kb_name}"

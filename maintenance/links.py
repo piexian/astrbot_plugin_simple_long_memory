@@ -123,7 +123,10 @@ class MemoryLinkManager:
             return False
 
     async def iter_recall_neighbors(
-        self, seed_uris: list[str], primary_uris: list[str]
+        self,
+        seed_uris: list[str],
+        primary_uris: list[str],
+        min_confidence: float = 0.5,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """按最高有效边分数遍历一跳邻居，分批读取活跃端点。"""
         from sqlalchemy import bindparam, text
@@ -141,13 +144,14 @@ class MemoryLinkManager:
             FROM edges
             WHERE neighbor_uri != '' AND neighbor_uri NOT IN :primary
               AND relation_type IN :relations
-              AND confidence >= 0.5
+              AND confidence >= :min_confidence
             GROUP BY neighbor_uri
             ORDER BY MAX(confidence) DESC, neighbor_uri
         """).bindparams(
             bindparam("seeds", expanding=True),
             bindparam("primary", expanding=True),
             bindparam("relations", expanding=True),
+            bindparam("min_confidence"),
         )
         active_documents = text("""
             SELECT doc_id, text, metadata FROM documents
@@ -165,6 +169,7 @@ class MemoryLinkManager:
                     "seeds": seed_uris,
                     "primary": primary_uris,
                     "relations": sorted(INJECTABLE_RELATIONS),
+                    "min_confidence": min_confidence,
                 },
             )
             try:

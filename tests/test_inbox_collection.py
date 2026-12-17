@@ -77,10 +77,12 @@ class _RealChainCase(RealStackTestCase):
 
     def _config(self):
         return {
-            "maintenance_enabled": True,
+            "maintenance": {"enabled": True},
             "auto_memorize": False,
-            "extraction_interval": 1,
-            "extraction_min_content_length": 1,
+            "extraction": {
+                "extraction_interval": 1,
+                "extraction_min_content_length": 1,
+            },
             "extraction_provider_id": CHAT_PROVIDER_ID,
         }
 
