@@ -199,14 +199,12 @@ class OrganizerAgent:
                     text_a=mem_a["content"],
                     text_b=mem_b["content"],
                     cosine=cosine,
-                    model_id=self._config.get("maintenance_model_id", ""),
+                    model_id=self._cleaning_model_id(),
                 )
             except UpstreamRefused:
                 manifest["merge_upstream_refused"] += 1
                 consumed_uris.update((mem_a["uri"], mem_b["uri"]))
-                await self._refusals.remember(
-                    [self._refusals.signature(m) for m in (mem_a, mem_b)]
-                )
+                await self._refusals.remember([self._refusals.signature(mem_a, mem_b)])
                 continue
             manifest["llm_calls"] = self._llm.calls
 

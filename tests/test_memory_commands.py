@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
@@ -1150,6 +1151,30 @@ class UserMemoryToolTests(_PluginCase):
         self.assertEqual(result, f"Error: memory not found or not yours: {global_uri}")
         metadata = await self.doc_meta(global_uri)
         self.assertEqual(metadata["memory_content"], "所有会话都使用中文回答")
+
+    async def test_concurrent_updates_reject_stale_snapshot(self):
+        member = _event(sender="u1")
+        uri = await self.mgr.store_memory(member, "用户喜欢手冲咖啡", "facts")
+        barrier = threading.Barrier(2)
+        approve = decisions_by_request_probability(APPROVED_PROBABILITIES)
+
+        def factory(request):
+            barrier.wait(timeout=5)
+            return approve(request)
+
+        self.server.set_decision_factory(factory)
+        results = await asyncio.gather(
+            self.plugin.tool_update(member, uri, "用户喜欢意式咖啡"),
+            self.plugin.tool_update(member, uri, "用户喜欢冷萃咖啡"),
+        )
+        self.assertEqual(
+            (
+                sum(r.startswith("Memory updated: ") for r in results),
+                sum(r.startswith("Error: failed to update memory: ") for r in results),
+            ),
+            (1, 1),
+        )
+        self.assertEqual(len(await self.active_docs()), 1)
 
 
 if __name__ == "__main__":

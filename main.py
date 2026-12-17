@@ -2091,7 +2091,7 @@ class MemoryPlugin(Star):
     async def _gate_tool_content(
         self, event: AstrMessageEvent, content: str
     ) -> str | None:
-        """memory_store 工具的准入闸门；返回错误文案或 None（放行）。"""
+        """memory_store 与 memory_update 工具的准入闸门；返回错误文案或 None（放行）。"""
         provider_id = await self._get_llm_provider_id(event, "extraction")
         outcome: GateOutcome | None = None
         try:
@@ -4390,6 +4390,10 @@ class MemoryPlugin(Star):
         content = _sanitize_memory_content(content)
         if not content:
             return "Invalid memory content"
+
+        gate_error = await self._gate_tool_content(event, content)
+        if gate_error:
+            return gate_error
 
         # 使用 replace_memory 保留完整原始 metadata（租户/作用域/归属/关联）
         new_disclosure = (

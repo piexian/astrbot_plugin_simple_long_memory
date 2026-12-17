@@ -368,6 +368,30 @@ class OrganizerInspectionTests(_CurationCase):
         self.assertEqual(len(manifest["archive"]), 1)
         self.assertEqual(manifest["archive"][0]["uri"], "events://daily-noise")
 
+    async def test_merge_refusal_uses_organizer_model_and_records_pair_only(self):
+        await self.start_stack(
+            with_decision=False,
+            memories=[
+                self.memory("facts://m1", "用户在杭州工作"),
+                self.memory("facts://m2", "用户的工作地点是杭州"),
+            ],
+        )
+        self.server.queue_chat_error(403, {})
+        agent = _agent(
+            OrganizerAgent,
+            self,
+            self.make_llm(),
+            {
+                "maintenance_model_id": "missing-model",
+                "maintenance_organizer_model_id": CHAT_PROVIDER_ID,
+            },
+        )
+        await agent.run()
+        mem_a, mem_b = await self.mgr.get_all_active_memories()
+        self.assertEqual(
+            agent._refusals._keys, {agent._refusals.signature(mem_a, mem_b)}
+        )
+
 
 class MaintenanceGateProviderTests(_CurationCase):
     async def test_extraction_and_inspection_share_the_named_provider_and_budget(self):
@@ -639,6 +663,30 @@ class AnalystChineseClassificationTests(_CurationCase):
         dropped = await _agent(AnalystAgent, self, self.make_llm()).run()
         self.assertEqual(dropped["merges"], [])
         self.assertEqual(dropped["chat_fallback_calls"], 1)
+
+    async def test_link_keeps_fallback_pair_eligible_until_conflict_consumes_it(self):
+        memories = [self.memory(f"facts://a{i}", f"用户记忆 {i}") for i in range(3)]
+        await self.start_stack(with_decision=True, memories=memories)
+        await self.load_plugin_decision_provider()
+        self.server.queue_decision_error(500, {})
+        self.server.set_decision_factory(
+            decisions_by_request_choices(
+                [("link", 0.9), ("related", 0.5), ("conflict", 0.9), ("related", 0.5)]
+            )
+        )
+        manifest = await _agent(
+            AnalystAgent,
+            self,
+            self.make_llm(max_calls=4),
+            {"decision_provider_id": PLUGIN_DECISION_PROVIDER_ID},
+        ).run()
+        kinds = [
+            r["kind"] for r in self.server.request_log if r["kind"] != "embeddings"
+        ]
+        self.assertEqual(
+            (kinds, len(manifest["new_links"]), len(manifest["contradictions"])),
+            (["systemone"] * 3, 1, 1),
+        )
 
 
 class PersonaAutoTests(_CurationCase):

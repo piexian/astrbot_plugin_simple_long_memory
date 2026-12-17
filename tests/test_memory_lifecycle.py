@@ -455,5 +455,62 @@ class RebuildLifecycleTests(_KvPluginCase):
         )
 
 
+class StoreMemoryDedupTests(RealStackTestCase):
+    async def test_same_uri_multiline_content_reuses_existing_record(self):
+        await self.start_stack(with_decision=False)
+        event = real_message_event(umo="qq:FriendMessage:u1", sender_id="u1")
+        content = "  用户喜欢手冲咖啡\n每天早上喝一杯  "
+        first = await self.mgr.store_memory(
+            event, content, "facts", uri="facts://coffee"
+        )
+        second = await self.mgr.store_memory(
+            event, content.strip(), "facts", uri="facts://coffee"
+        )
+        self.assertEqual((first, second), ("facts://coffee", "facts://coffee"))
+        self.assertEqual(len(await self.active_docs()), 1)
+
+    async def test_uri_reuse_requires_owner_active_and_legacy_content(self):
+        content = "  用户喜欢手冲咖啡\n\n每天早上喝一杯  "
+        meta = make_memory_meta("facts://legacy", disclosure="早上", entities=["咖啡"])
+        meta.pop("owner_user_id")
+        meta["user_id"] = "qq_u1"
+        legacy = memory_manager_module.format_memory_content(content, meta)
+        await self.start_stack(
+            with_decision=False,
+            memories=[
+                ("legacy", legacy, meta),
+                ("other", content, make_memory_meta("facts://other", owner="qq_u2")),
+                ("old", content, make_memory_meta("facts://old", deprecated=True)),
+            ],
+        )
+        event = real_message_event(umo="qq:FriendMessage:u1", sender_id="u1")
+        results = [
+            await self.mgr.store_memory(event, content.strip(), "facts", uri=uri)
+            for uri in ("facts://legacy", "facts://other", "facts://old")
+        ]
+        self.assertEqual(results[0], "facts://legacy")
+        self.assertEqual(
+            (results[1] != "facts://other", results[2] != "facts://old"),
+            (True, True),
+        )
+
+    async def test_concurrent_same_uri_store_creates_one_record(self):
+        await self.start_stack(with_decision=False)
+        event = real_message_event(umo="qq:FriendMessage:u1", sender_id="u1")
+        uris = await asyncio.gather(
+            *[
+                self.mgr.store_memory(
+                    event, "用户喜欢手冲咖啡", "facts", uri="facts://same"
+                )
+                for _ in range(3)
+            ]
+        )
+        self.assertEqual(set(uris), {"facts://same"})
+        docs = await self.mgr.vec_db.document_storage.get_documents(
+            metadata_filters={"uri": "facts://same"}, limit=10
+        )
+        self.assertEqual(len(docs), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

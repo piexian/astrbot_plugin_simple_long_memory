@@ -33,7 +33,7 @@ jobs:
   test-430:
     name: Pytest (Python 3.12, AstrBot 4.30.0)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4

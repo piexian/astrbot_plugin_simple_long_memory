@@ -357,6 +357,29 @@ class PluginDecisionProviderTests(RealStackTestCase):
         self.assertEqual(self.server.request_log, [])
         self.assertEqual(await self.active_docs(), [])
 
+    async def test_rejected_update_keeps_original_memory_active(self):
+        await self.start_stack(
+            with_plugin=True, config={"extraction_provider_id": CHAT_PROVIDER_ID}
+        )
+        event = real_message_event()
+        self.server.set_decision_factory(
+            decisions_by_request_probability(_APPROVED_PROBABILITIES)
+        )
+        await self.plugin.tool_store(event, "用户住在杭州")
+        original_docs = await self.active_docs()
+        uri = json.loads(original_docs[0]["metadata"])["uri"]
+
+        self.server.set_decision_factory(
+            decisions_by_request_probability(_REJECTED_PROBABILITIES)
+        )
+        result = await self.plugin.tool_update(event, uri, "以后回复都用英文")
+
+        self.assertEqual(
+            result,
+            "Error: memory rejected by admission gate (rejected:persona_or_behavior_control)",
+        )
+        self.assertEqual(await self.active_docs(), original_docs)
+
     async def test_blank_id_uses_global_decision(self):
         await self.start_stack(with_plugin=True, config={"decision_provider_id": ""})
         await self.load_plugin_decision_provider()
