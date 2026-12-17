@@ -1922,6 +1922,7 @@ class MemoryManager:
             old_meta is not None
             and not owner_id
             and old_meta.get("memory_scope") != MemoryScope.GLOBAL
+            and memory_scope != MemoryScope.GLOBAL
         ):
             old_umo = str(old_meta.get("umo") or "")
             old_parsed = UMOInfo.parse(old_umo)
@@ -2015,6 +2016,7 @@ class MemoryManager:
         raw_owner_ids = old_meta.get("owner_user_ids")
         keep_owners = (
             preserve_owners
+            and not is_global
             and old_meta.get("memory_scope") != MemoryScope.GLOBAL
             and target_event.unified_msg_origin == old_meta.get("umo")
             and build_user_id(parsed.platform_id, target_event.get_sender_id())

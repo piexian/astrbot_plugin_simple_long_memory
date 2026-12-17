@@ -1514,6 +1514,28 @@ class UserMemoryToolTests(_PluginCase):
         self.assertEqual(global_meta["memory_type"], "permanent")
         self.assertEqual(global_meta["importance"], 3)
         self.assertEqual(
+            (global_meta["owner_user_id"], global_meta["umo"]),
+            ("qq_admin", admin.unified_msg_origin),
+        )
+        shared_uri = await self.mgr.store_memory(
+            admin,
+            "两人共享的值班安排",
+            "facts",
+            owner_sender_ids=["admin", "u2"],
+            allowed_sender_ids=["admin", "u2"],
+        )
+        shared_meta = await self.doc_meta(shared_uri)
+        self.assertEqual(shared_meta["owner_user_ids"], ["qq_admin", "qq_u2"])
+        self.assertEqual(
+            await self.plugin.tool_admin_mutate(
+                admin, "update", uri=shared_uri, scope="global"
+            ),
+            f"Memory updated: {shared_uri} -> {shared_uri}",
+        )
+        self.assertEqual(
+            (await self.doc_meta(shared_uri))["owner_user_ids"], ["qq_admin"]
+        )
+        self.assertEqual(
             await self.plugin.tool_update(admin, new_uri, importance=0.9),
             f"Error: memory not found or not yours: {new_uri}",
         )
