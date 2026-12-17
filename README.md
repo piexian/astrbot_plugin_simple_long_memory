@@ -115,6 +115,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 /memory add <内容> [--scope <范围>] [--type <类型>] [--importance 1-5] [--user <ID>] [--disclosure <触发条件>]
 /memory edit <URI> [--content <正文>] [--disclosure <触发条件>] [--importance 1-5] [--scope <范围>] [--domain <域>]
 /memory restore <URI>                                       - 恢复尚未物理清理的废弃记忆
+/memory deprecate <URI>                                     - 废弃本人 personal 记忆（管理员可废弃任意记录）
 /memory stats [--all]                                       - 查看记忆统计
 /memory run <purge|extract|organizer|analyst|reviewer|cycle> - 真实执行后台阶段（管理员）
 /memory test [purge|extract|organizer|analyst|reviewer|cycle] - 无阶段测试存储读写；指定阶段固定 dry-run
@@ -127,7 +128,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 - 所有命令前缀跟随 AstrBot 的 `wake_prefix` 配置，下面以 `/` 为例。参数中的 `<...>` 表示必填值，`[...]` 表示可选值。
 - 未知参数、缺少参数值或禁止的位置参数会直接报错；新增命令（`add`/`edit`/`restore`/`run`/`show`）与管理过滤还会拒绝重复参数。参数值含空格时请使用引号。
-- 管理员命令（`add`/`edit`/`restore` 的管理操作、`run`、`rebuild`、`review`、`stats --all` 及 `list`/`search` 管理过滤）只需管理员身份，不受 `sharing.enable_admin_tools` 开关影响；普通用户仅能在本人权限内操作。
+- 管理员命令（`add`/`edit`/`restore`/`deprecate` 的管理操作、`run`、`rebuild`、`review`、`stats --all` 及 `list`/`search` 管理过滤）只需管理员身份，不受 `sharing.enable_admin_tools` 开关影响；普通用户仅能在本人权限内操作。
 - `--all` 仅管理员可用；`--user` 在 `list`/`search` 中可与 `--all` 及其他过滤条件同用，在 `clear` 中与 `--all` 互斥。
 - 后台阶段 `purge`、`extract`、`organizer`、`analyst`、`reviewer`、`cycle` 在 `run` 下真实执行并落库（不受后台总开关与时间窗限制，重建或运行中拒绝并发）；在 `test` 下固定 dry-run，不写入记忆、向量、关联、待审队列或 LLM 磁盘缓存。
 - **不带阶段的 `/memory test` 会真实写入、召回并尝试删除测试记忆，不是只读检查。** 生产验证使用明确的维护阶段；真实读写回归应使用隔离测试库。
@@ -136,11 +137,12 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | 命令 | 参数说明 | 默认行为与限制 |
 |------|----------|----------------|
 | `list` | `[--all]`、`[页码]`、`[--user <ID>]`、`[--scope <范围>]`、`[--domain <域>]`、`[--deprecated]` | 每页 `10` 条；`--user`/`--scope`/`--domain`/`--deprecated` 任一出现即走全库过滤且需管理员；`--deprecated` 只查废弃记录；`--user` 支持当前平台原始 ID 或完整当前前缀。 |
-| `search` | `[--all]`、`<关键词>`、`[--user <ID>]`、`[--scope <范围>]`、`[--domain <域>]`、`[--deprecated]` | 无 `--user`/`--scope`/`--domain`/`--deprecated` 时（含单独 `--all`）按语义召回；四项任一出现即按正文字面包含与过滤条件检索，最多返回 `20` 条；`--deprecated` 只查废弃记录。 |
-| `show` | `<URI>` | 输出完整正文、scope、domain、归属、重要度、召回次数、触发条件、时间与双向一跳关联；普通用户只显示本人可见的活跃记录与端点，管理员可看废弃记录。 |
+| `search` | `[--all]`、`<关键词>`、`[--user <ID>]`、`[--scope <范围>]`、`[--domain <域>]`、`[--deprecated]` | 无 `--user`/`--scope`/`--domain`/`--deprecated` 时（含单独 `--all`）按语义召回；四项任一出现即按正文字面包含与过滤条件检索，纯文本最多返回 `20` 条（WebChat 浏览卡分页展示）；`--deprecated` 只查废弃记录。 |
+| `show` | `<URI>` | 输出完整正文、scope、domain、归属、重要度、召回次数、触发条件、时间与双向一跳关联；普通用户只显示本人可见的活跃记录与端点，也可按 URI 查看本人可恢复的废弃 personal 记录；管理员可看任意废弃记录。 |
 | `add` | `<内容>`、`[--scope <范围>]`、`[--type <类型>]`、`[--importance 1-5]`、`[--user <ID>]`、`[--disclosure <触发条件>]` | `--scope` 可选 `global`/`personal`/`group`/`conversation`，`--type` 可选 `fact`/`preference`/`event`/`context`。普通用户仅新增本人 `personal`（默认重要度 `3`）且需过准入闸门；管理员可写任意 scope，`global` 默认永久且重要度 `5`，`--user` 仅用于 personal 代写（群内保留当前群上下文，私聊写入目标对象私聊）。 |
 | `edit` | `<URI>`、`[--content <正文>]`、`[--disclosure <触发条件>]`、`[--importance 1-5]`、`[--scope <范围>]`、`[--domain <域>]` | 原地编辑保留 URI 与关联边；普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），不可改 scope/domain，所有修改均需过准入闸门；管理员可切换 scope/domain。切入或切出 `global` 时使用管理员当前会话；原会话不是群聊而目标为 `group` 时，使用管理员当前群聊。其他切换保留原用户和会话。 |
 | `restore` | `<URI>` | 仅恢复尚未物理清理的废弃记忆，不重嵌入；普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），管理员可恢复任意记录。 |
+| `deprecate` | `<URI>` | 废弃活跃记忆，保留记录与关联；权限与 `restore` 一致：普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），管理员可废弃任意记录。 |
 | `stats` | `[--all]` | 无参数时统计当前用户；`--all`（管理员）额外输出已废弃数、关联边数、待审（含溢出）与溢出条数、缓冲待提取行数及最老时间。 |
 | `run` | `<purge\|extract\|organizer\|analyst\|reviewer\|cycle>` | 管理员真实执行；`purge` 仅物理清理，不触碰提取日志与待审队列；`extract`/`organizer`/`analyst` 只跑指定提案来源并按审核开关审核落库；`reviewer` 用 organizer+analyst 生成提案并强制真实审核执行，不自动批准人工待审。 |
 | `test` | `[purge\|extract\|organizer\|analyst\|reviewer\|cycle]` | 无子参数执行真实存储读写、召回、删除测试；指定后台阶段时固定 dry-run；管理员专用。 |
@@ -163,8 +165,17 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 /memory stats --all
 ```
 
+#### 交互视图与按钮
+
+- **WebChat**：`/memory`、`list` 和 `search` 打开浏览卡。点选条目或使用 `show`、`add`、`edit` 打开右侧工作台，保存后才写入。`stats` 和 `run` 打开控制台，选择阶段后点击执行。审核卡和详情页均可批量批准，不附加 IM 按钮。
+- **原生按钮**：Telegram、QQ 官方机器人、飞书、钉钉、Discord、Slack、LINE、KOOK、企业微信等支持翻页（300 秒）和废弃或恢复记忆（120 秒）。管理员可从审核列表或待审通知连续处理条目。
+- **文字回退**：OneBot v11、个人微信、微信公众号、Misskey 等平台会自动显示 `fallback_text` 中的操作指令。
+
 #### 会话内确认
-`clear`、`rebuild`、`rebuild --clear-cache` 和 `review approve-all` 执行前先输出预览，随后在原会话等待原发送者回复：60 秒内发送“确认”执行，发送“取消”放弃，其他输入会收到重发提示；超时或取消均不执行，确认回复会再次核验身份与权限。预览到确认之间目标数量、知识库状态或待审队列变化时，需重新预览；同一发送者在同一会话同一时间只保留一个待确认操作。
+
+在 WebChat 中，管理员在控制台弹窗确认清空和原地重建，在审核视图确认批量批准。迁移与清理重建缓存仍按提示回复文字。控制台操作和批量审批超过 15 秒时会在后台继续，完成后向原会话发送结果。
+
+在外部 IM 中，`clear`、`rebuild` 和 `review approve-all` 先显示预览。原发送者可在原会话中点击按钮，或回复“确认”或“取消”。确认时会重新核对权限和操作目标；如果数量、知识库状态或待审内容有变化，就需要重新预览。取消或超过 60 秒均不执行。
 
 ### 群聊场景
 
