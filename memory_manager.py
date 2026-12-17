@@ -1454,8 +1454,13 @@ class MemoryManager:
                 metadata_filters={"uri": uri}, limit=1
             )
             if existing:
-                old_text = existing[0].get("text", "")
-                if old_text.strip() == content.strip():
+                old_meta = _safe_parse_metadata(existing[0].get("metadata", {}))
+                old_content = str(old_meta.get("memory_content") or "").strip()
+                if not old_content:
+                    old_content = self._memory_content_from_text(
+                        existing[0].get("text", "")
+                    )
+                if old_content == content.strip():
                     logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
                     return uri
                 uri = str(MemoryURI.generate(domain))

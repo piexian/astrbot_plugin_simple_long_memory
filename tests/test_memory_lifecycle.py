@@ -455,5 +455,20 @@ class RebuildLifecycleTests(_KvPluginCase):
         )
 
 
+class StoreMemoryDedupTests(RealStackTestCase):
+    async def test_same_uri_multiline_content_reuses_existing_record(self):
+        await self.start_stack(with_decision=False)
+        event = real_message_event(umo="qq:FriendMessage:u1", sender_id="u1")
+        content = "  用户喜欢手冲咖啡\n每天早上喝一杯  "
+        first = await self.mgr.store_memory(
+            event, content, "facts", uri="facts://coffee"
+        )
+        second = await self.mgr.store_memory(
+            event, content.strip(), "facts", uri="facts://coffee"
+        )
+        self.assertEqual((first, second), ("facts://coffee", "facts://coffee"))
+        self.assertEqual(len(await self.active_docs()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
