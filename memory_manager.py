@@ -771,10 +771,7 @@ class MemoryManager:
     def _rerank_by_signal(
         self, memories: list[dict[str, Any]], query: str = ""
     ) -> list[dict[str, Any]]:
-        """根据 importance/recall_count/recency/disclosure 对召回结果二次加权排序。
-
-        纯本地计算，不依赖 AstrBot。权重可经配置调整。
-        """
+        """融合相关性（rerank_score > rrf_score > 同源 similarity）与重要性/频次/新近度/disclosure 排序。"""
         if len(memories) <= 1:
             return memories
         now = time.time()
@@ -783,6 +780,7 @@ class MemoryManager:
         w_frequency = self.config.get("recall_weight_frequency", 0.3)
         w_recency = self.config.get("recall_weight_recency", 0.3)
         disclosure_bonus = self.config.get("recall_disclosure_bonus", 0.25)
+        relevance = self._normalized_relevance(memories)
 
         # 预计算 query tokens 用于 disclosure 匹配
         query_tokens: set[str] = set()
@@ -792,7 +790,8 @@ class MemoryManager:
                 tokens = [t for t in query.lower().split() if len(t) >= 2]
             query_tokens = set(tokens)
 
-        def _score(mem: dict[str, Any]) -> float:
+        def _score(item: tuple[int, dict[str, Any]]) -> float:
+            index, mem = item
             meta = mem.get("metadata", {})
             try:
                 _imp = meta.get("importance")
@@ -817,7 +816,8 @@ class MemoryManager:
                 except (ValueError, TypeError):
                     recency = 0.5
             score = (
-                w_importance * importance
+                relevance[index]
+                + w_importance * importance
                 + w_frequency * frequency
                 + w_recency * recency
             )
@@ -832,7 +832,33 @@ class MemoryManager:
                         score += disclosure_bonus
             return score
 
-        return sorted(memories, key=_score, reverse=True)
+        return [mem for _, mem in sorted(enumerate(memories), key=_score, reverse=True)]
+
+    @staticmethod
+    def _normalized_relevance(memories: list[dict[str, Any]]) -> list[float]:
+        """归一化候选池相关性：优先 rerank_score，缺失项回退 rrf_score，无 rerank 时用 rrf_score 或同源 similarity。"""
+
+        def _min_max(values: list[float]) -> list[float]:
+            low, high = min(values), max(values)
+            if high <= low:
+                return [1.0] * len(values)
+            return [(value - low) / (high - low) for value in values]
+
+        fallback = (
+            _min_max([float(mem.get("rrf_score") or 0.0) for mem in memories])
+            if any(mem.get("rrf_score") is not None for mem in memories)
+            else _min_max([float(mem.get("similarity") or 0.0) for mem in memories])
+        )
+        reranked = [
+            i for i, mem in enumerate(memories) if mem.get("rerank_score") is not None
+        ]
+        if not reranked:
+            return fallback
+        scores = _min_max([float(memories[i]["rerank_score"]) for i in reranked])
+        relevance = list(fallback)
+        for i, score in zip(reranked, scores, strict=True):
+            relevance[i] = score
+        return relevance
 
     # ==================== KB 文档注册 ====================
 
@@ -1116,7 +1142,8 @@ class MemoryManager:
                 len(tokens), 1
             )
         docs = [doc for doc in docs if self._is_memory_visible(event, doc)]
-        return self._rerank_by_signal(docs, query=query)[:top_k]
+        ranked = self._rerank_by_signal(docs, query=query)
+        return self._rrf_fuse(ranked, limit=top_k)
 
     def _scope_filter(
         self,
@@ -2010,7 +2037,6 @@ class MemoryManager:
                     filters,
                     query_vector,
                     trace_id=trace_id,
-                    final_top_k=top_k,
                     deadline=deadline,
                     vec_db=vec_db,
                 ),
@@ -2018,7 +2044,6 @@ class MemoryManager:
                 trace_id,
             )
             deduped = self._dedupe_memories(raw)
-            memories = deduped[:top_k]
             logger.debug(
                 "[简单长期记忆] 召回全局过滤完成: trace_id=%s, filter=%s, "
                 "raw=%s, deduped=%s, selected=%s",
@@ -2026,7 +2051,7 @@ class MemoryManager:
                 _debug_filter_summary(filters),
                 len(raw),
                 len(deduped),
-                len(memories),
+                min(len(deduped), top_k),
             )
         else:
             global_memory = self.config.get("global_memory", True)
@@ -2058,7 +2083,6 @@ class MemoryManager:
                     filters,
                     query_vector,
                     trace_id=trace_id,
-                    final_top_k=top_k,
                     event=event,
                     deadline=deadline,
                     vec_db=vec_db,
@@ -2078,7 +2102,6 @@ class MemoryManager:
             combined = [item for sublist in results_list for item in sublist]
             visible = self._filter_visible_shared_personal(event, combined)
             deduped = self._dedupe_memories(visible)
-            memories = deduped[:top_k]
             logger.debug(
                 "[简单长期记忆] 召回过滤完成: trace_id=%s, per_filter=%s, "
                 "combined=%s, visible=%s, visibility_dropped=%s, deduped=%s, selected=%s",
@@ -2088,14 +2111,18 @@ class MemoryManager:
                 len(visible),
                 len(combined) - len(visible),
                 len(deduped),
-                len(memories),
+                min(len(deduped), top_k),
             )
 
-        # P0.2 信号加权重排（importance / recall_count / recency / disclosure 匹配）
+        # 去重后的候选池先统一 rerank，再对整个候选池做信号加权，最后截断 top_k
+        if deduped and len(deduped) > top_k and self.config.get("use_reranker", True):
+            deduped = await self._apply_reranker(
+                query, deduped, deadline=deadline, trace_id=trace_id
+            )
         before_rerank = [
-            memory.get("metadata", {}).get("uri", "") for memory in memories
+            memory.get("metadata", {}).get("uri", "") for memory in deduped[:top_k]
         ]
-        memories = self._rerank_by_signal(memories, query=query)
+        memories = self._rerank_by_signal(deduped, query=query)[:top_k]
         after_rerank = [
             memory.get("metadata", {}).get("uri", "") for memory in memories
         ]
@@ -2332,7 +2359,6 @@ class MemoryManager:
         filters: dict[str, Any],
         query_vector: Any,
         trace_id: str = "",
-        final_top_k: int | None = None,
         event: AstrMessageEvent | None = None,
         deadline: float | None = None,
         vec_db: Any | None = None,
@@ -2346,7 +2372,6 @@ class MemoryManager:
             top_k,
             _debug_filter_summary(filters),
         )
-        use_rerank = self.config.get("use_reranker", True)
         # 稠密检索复用整轮共享向量（本阶段不 rerank，融合后再统一 rerank）
         deadline = deadline or time.monotonic() + recall_timeout(self.config)
         dense_results = []
@@ -2385,55 +2410,22 @@ class MemoryManager:
             query, top_k, filters, trace_id=trace_id, vec_db=vec_db
         )
 
-        # RRF 多通道融合（空列表自动跳过）
+        # RRF 多通道融合（含单路 dense，空列表自动跳过）
         channels = [dense_memories]
         if sparse_memories:
             channels.append(sparse_memories)
         if disclosure_memories:
             channels.append(disclosure_memories)
-        memories = (
-            self._rrf_fuse(*channels, limit=top_k)
-            if len(channels) > 1
-            else dense_memories
-        )
+        memories = self._rrf_fuse(*channels, limit=top_k)
         if event is not None:
             memories = [m for m in memories if self._is_memory_visible(event, m)]
-        # 融合后统一 rerank（复用知识库配置的 rerank provider）
-        # 候选数不超过最终 top_k 时 rerank 不影响截断，且排序会被信号重排覆盖，直接跳过
-        rerank_applied = False
-        if (
-            use_rerank
-            and memories
-            and (final_top_k is None or len(memories) > final_top_k)
-        ):
-            rerank_provider = await self._resolve_rerank_provider()
-            if rerank_provider:
-                try:
-                    docs = [m.get("text", "") for m in memories]
-                    reranked = await asyncio.wait_for(
-                        rerank_provider.rerank(query, docs),
-                        timeout=max(0.001, (deadline - time.monotonic()) * 0.8),
-                    )
-                    reranked = sorted(
-                        reranked, key=lambda x: x.relevance_score, reverse=True
-                    )
-                    memories = [
-                        memories[r.index]
-                        for r in reranked
-                        if 0 <= r.index < len(memories)
-                    ]
-                    rerank_applied = True
-                except Exception as e:
-                    logger.debug(f"[简单长期记忆] rerank 失败，使用融合结果: {e}")
         logger.debug(
             "[简单长期记忆] 检索通道完成: trace_id=%s, dense=%s, sparse=%s, "
-            "disclosure=%s, fused=%s, rerank_applied=%s, output=%s, elapsed_ms=%s",
+            "disclosure=%s, output=%s, elapsed_ms=%s",
             trace_id or "-",
             len(dense_memories),
             len(sparse_memories),
             len(disclosure_memories),
-            len(memories),
-            rerank_applied,
             len(memories),
             round((time.monotonic() - started_at) * 1000),
         )
@@ -2448,10 +2440,52 @@ class MemoryManager:
                 return await get_rp()
             except Exception as e:
                 logger.debug(
-                    "[简单长期记忆] 解析 rerank provider 失败，跳过重排序: %s", e
+                    "[简单长期记忆] 解析 rerank provider 失败，跳过重排序: error_type=%s",
+                    type(e).__name__,
                 )
                 return None
         return getattr(self.vec_db, "rerank_provider", None)
+
+    async def _apply_reranker(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        deadline: float,
+        trace_id: str,
+    ) -> list[dict[str, Any]]:
+        """对去重后的候选池统一调用一次 rerank，按 index 回写 rerank_score。"""
+        try:
+            rerank_provider = await asyncio.wait_for(
+                self._resolve_rerank_provider(),
+                timeout=max(0.001, deadline - time.monotonic()),
+            )
+            if rerank_provider is None:
+                return candidates
+            docs = [m.get("text", "") for m in candidates]
+            results = await asyncio.wait_for(
+                rerank_provider.rerank(query, docs),
+                timeout=max(0.001, (deadline - time.monotonic()) * 0.8),
+            )
+            for result in results:
+                if 0 <= result.index < len(candidates):
+                    candidates[result.index]["rerank_score"] = float(
+                        result.relevance_score
+                    )
+        except Exception as e:
+            logger.debug(
+                "[简单长期记忆] rerank 降级，保留候选池: trace_id=%s, error_type=%s",
+                trace_id or "-",
+                type(e).__name__,
+            )
+            return candidates
+        logger.debug(
+            "[简单长期记忆] rerank 完成: trace_id=%s, candidates=%s, scored=%s",
+            trace_id or "-",
+            len(candidates),
+            len(results),
+        )
+        return candidates
 
     async def _sparse_retrieve(
         self,
@@ -2674,7 +2708,7 @@ class MemoryManager:
         """Reciprocal Rank Fusion 融合多路检索结果。
 
         score(doc) = sum(1 / (k + rank))，同 AstrBot rank_fusion.py 公式；uri 作去重主键。
-        接受任意数量的排序列表（稠密/稀疏/disclosure 等），空列表自动跳过。
+        接受任意数量的排序列表（单路 dense、稠密/稀疏/disclosure、共享 personal 等），空列表自动跳过。
         """
         scores: dict[str, float] = {}
         mem_by_uri: dict[str, dict[str, Any]] = {}
@@ -2693,21 +2727,31 @@ class MemoryManager:
             mem = mem_by_uri.get(uri)
             if mem:
                 # 保留原始 similarity（dense cosine / sparse 负分），RRF 分独立存放；
-                # 勿覆盖 similarity，否则 smart_update_memory 的 0.85 阈值与 _dedupe 排序失效
+                # 勿覆盖 similarity，否则 smart_update_memory 的 0.85 阈值失效
                 fused.append({**mem, "rrf_score": scores[uri]})
         return fused
 
     def _dedupe_memories(self, memories: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        seen = set()
-        deduped = []
-        for mem in sorted(memories, key=lambda m: m.get("similarity", 0), reverse=True):
+        """按 URI 去重并累加各路 rrf_score，同分保持首次出现的稳定顺序。"""
+        merged: dict[str, dict[str, Any]] = {}
+        for mem in memories:
             metadata = mem.get("metadata", {})
             key = metadata.get("uri") or mem.get("text", "")
-            if key in seen:
+            if not key:
                 continue
-            seen.add(key)
-            deduped.append(mem)
-        return deduped
+            if key in merged:
+                existing = merged[key]
+                if "rrf_score" in mem or "rrf_score" in existing:
+                    existing["rrf_score"] = existing.get("rrf_score", 0.0) + mem.get(
+                        "rrf_score", 0.0
+                    )
+                continue
+            merged[key] = dict(mem)
+        return sorted(
+            merged.values(),
+            key=lambda m: m.get("rrf_score", 0.0),
+            reverse=True,
+        )
 
     async def forget_memory(
         self, event: AstrMessageEvent, uri: str, *, all_users: bool = False

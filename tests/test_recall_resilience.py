@@ -14,6 +14,7 @@ import unittest
 from astrbot.api.provider import ProviderRequest
 from real_stack import (
     CHAT_PROVIDER_ID,
+    EMBED_DIM,
     RERANK_PROVIDER_ID,
     RealStackTestCase,
     make_memory_meta,
@@ -198,6 +199,9 @@ class RerankShortCircuitTests(RealStackTestCase):
                 "recall_sparse_fusion": False,
             },
         )
+        unit = [0.0] * (EMBED_DIM - 2)
+        pairs = {"高相似": [1, 0], "次高": [0.8, 0.6], "低相似": [0, 1], "咖啡": [1, 0]}
+        self.server.set_embedding_vectors({k: v + unit for k, v in pairs.items()})
         for doc_id, content, meta in memories:
             await self.mgr.vec_db.insert(content, meta, doc_id)
 
@@ -226,7 +230,11 @@ class RerankShortCircuitTests(RealStackTestCase):
         await self._start(
             [
                 ("doc-1", "记忆一 咖啡", _own_meta("facts://m1")),
-                ("doc-2", "记忆二 咖啡", _own_meta("facts://m2")),
+                (
+                    "doc-2",
+                    "记忆二 咖啡",
+                    {**_own_meta("facts://m2"), "memory_scope": "global"},
+                ),
                 ("doc-3", "记忆三 咖啡", _own_meta("facts://m3")),
                 ("doc-4", "记忆四 咖啡", _own_meta("facts://m4")),
                 (
@@ -260,9 +268,26 @@ class RerankShortCircuitTests(RealStackTestCase):
         self.assertEqual(len(documents), 4)
         self.assertFalse(any("外人" in str(document) for document in documents))
         self.assertEqual(
-            [memory["metadata"]["uri"] for memory in memories],
-            ["facts://m3", "facts://m2"],
+            [(m["metadata"]["uri"], m["rerank_score"]) for m in memories],
+            [("facts://m3", 0.9), ("facts://m2", 0.6)],
         )
+
+    async def test_signal_fusion_overtakes_dense_before_top_k(self):
+        await self._start(
+            [
+                ("doc-1", "记忆一 高相似", _own_meta("facts://m1")),
+                ("doc-2", "记忆二 次高", _own_meta("facts://m2", disclosure="咖啡")),
+                ("doc-3", "记忆三 低相似", _own_meta("facts://m3", importance=5)),
+            ]
+        )
+        self.mgr.config["use_reranker"] = False
+
+        memories = await self.mgr.recall_memories(_private_event(), "咖啡", top_k=2)
+
+        self.assertEqual(
+            [m["metadata"]["uri"] for m in memories], ["facts://m2", "facts://m3"]
+        )
+        self.assertEqual(self._rerank_requests(), [])
 
 
 class RecallResilienceTests(RealStackTestCase):
