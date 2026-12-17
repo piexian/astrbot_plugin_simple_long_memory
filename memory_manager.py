@@ -1842,20 +1842,51 @@ class MemoryManager:
         )
         return new_uri
 
-    def _can_user_mutate_personal(
+    def _can_user_mutate_owned(
         self, event: AstrMessageEvent, metadata: dict[str, Any]
     ) -> bool:
-        """普通编辑/恢复仅限本人主归属 personal，关闭跨会话共享时限定原 UMO。"""
-        if metadata.get("memory_scope") != MemoryScope.PERSONAL:
+        """普通工具限本人主归属的 personal/group/conversation；global 与未知作用域拒绝。"""
+        scope = metadata.get("memory_scope")
+        if scope not in {
+            MemoryScope.PERSONAL,
+            MemoryScope.GROUP,
+            MemoryScope.CONVERSATION,
+        }:
             return False
         primary_owner = str(
             metadata.get("owner_user_id") or metadata.get("user_id") or ""
         )
         if not primary_owner or primary_owner != self._current_owner_user_id(event):
             return False
-        if not self.config.get("global_memory", True):
+        parsed = UMOInfo.parse(event.unified_msg_origin)
+        if scope == MemoryScope.GROUP:
+            origin = UMOInfo.parse(str(metadata.get("umo") or ""))
+            if (
+                not parsed.is_group
+                or not origin.is_group
+                or origin.platform_id != parsed.platform_id
+                or metadata.get("created_by") == "admin"
+                or metadata.get("owner_session_id")
+                != build_session_id(parsed.platform_id, parsed.session_id)
+            ):
+                return False
+        elif scope == MemoryScope.CONVERSATION:
+            if (
+                metadata.get("created_by") == "admin"
+                or metadata.get("umo") != event.unified_msg_origin
+            ):
+                return False
+        elif not self.config.get("global_memory", True):
             return metadata.get("umo") == event.unified_msg_origin
         return True
+
+    def _can_user_mutate_personal(
+        self, event: AstrMessageEvent, metadata: dict[str, Any]
+    ) -> bool:
+        """普通编辑/恢复仅限本人主归属 personal，关闭跨会话共享时限定原 UMO。"""
+        return metadata.get("memory_scope") == MemoryScope.PERSONAL and (
+            self._can_user_mutate_owned(event, metadata)
+        )
 
     def _resolve_admin_write_event(
         self, event: AstrMessageEvent, memory_scope: str, owner_id: str = ""
@@ -2007,6 +2038,7 @@ class MemoryManager:
                 allowed_sender_ids=(
                     [target_event.get_sender_id()] if is_personal_admin else None
                 ),
+                extra_metadata={"created_by": "admin"} if is_admin else None,
             )
         except Exception as exc:
             logger.warning(
@@ -2616,7 +2648,7 @@ class MemoryManager:
             linked_limit = 2
         if self._link_manager and not memory_scope and memories and linked_limit > 0:
             linked_domain = (
-                domain if source in ("tool_recall", "tool_search_admin") else None
+                domain if source in ("tool_recall", "tool_admin_query") else None
             )
             linked_memories = await self._run_recall_channel(
                 self._inject_linked_memories(
@@ -3255,6 +3287,38 @@ class MemoryManager:
             reverse=True,
         )
 
+    async def forget_owned_memory(self, event: AstrMessageEvent, uri: str) -> int:
+        """普通工具删除本人合法记录：URI 锁内要求记录唯一并按精确 kb_doc_id 删除。"""
+        uri = str(uri or "").strip()
+        if not uri:
+            return 0
+        async with self._uri_lock(uri):
+            vec_db = await self.ensure_kb_ready()
+            docs = await vec_db.document_storage.get_documents(
+                metadata_filters={
+                    "uri": uri,
+                    "is_memory_record": True,
+                    "deprecated": False,
+                },
+                limit=2,
+            )
+            if len(docs) != 1:
+                return 0
+            metadata = _safe_parse_metadata(docs[0].get("metadata", {}))
+            if not metadata.get("kb_doc_id") or not self._can_user_mutate_owned(
+                event, metadata
+            ):
+                return 0
+            return await self._delete_by_filters(
+                {
+                    "uri": uri,
+                    "kb_doc_id": str(metadata["kb_doc_id"]),
+                    "is_memory_record": True,
+                    "deprecated": False,
+                },
+                uri,
+            )
+
     async def forget_memory(
         self, event: AstrMessageEvent, uri: str, *, all_users: bool = False
     ) -> int:
@@ -3357,6 +3421,7 @@ class MemoryManager:
                         "scope": str(metadata.get("memory_scope", "")),
                         "owner": str(metadata.get(owner_field, "")),
                         "content_sha256": str(summary["content_sha256"]),
+                        "version": int(metadata.get("version", 1)),
                     }
                 )
             if len(docs) < page_size:
@@ -3370,6 +3435,7 @@ class MemoryManager:
                     item["scope"],
                     item["owner"],
                     item["content_sha256"],
+                    item["version"],
                 ),
             ),
             ensure_ascii=True,
@@ -3394,36 +3460,39 @@ class MemoryManager:
     async def forget_admin_memory_by_target(
         self, uri: str, memory_scope: str, owner_id: str, expected_fingerprint: str
     ) -> dict[str, Any]:
-        """按 URI、scope 和归属精确删除管理员选定的记忆。"""
-        preview = await self.preview_admin_memory_removal(uri, memory_scope, owner_id)
-        if preview["count"] == 0:
-            return {"status": "not_found", "deleted": 0, "preview": preview}
-        if preview["fingerprint"] != expected_fingerprint:
-            logger.warning(
-                "[简单长期记忆] 管理员记忆删除确认失效: uri=%s, scope=%s, "
-                "owner=%s, expected=%s, actual=%s",
-                uri,
-                memory_scope,
-                owner_id or "global",
-                expected_fingerprint[:12],
-                preview["fingerprint"][:12],
+        """按 URI、scope 和归属精确删除管理员选定的记忆，复核与删除共用 URI 锁。"""
+        async with self._uri_lock(uri):
+            preview = await self.preview_admin_memory_removal(
+                uri, memory_scope, owner_id
             )
-            return {"status": "changed", "deleted": 0, "preview": preview}
-        filters: dict[str, Any] = {
-            "uri": uri,
-            "memory_scope": memory_scope,
-            "is_memory_record": True,
-            "deprecated": False,
-        }
-        owner_field = {
-            MemoryScope.PERSONAL: "owner_user_id",
-            MemoryScope.GROUP: "owner_session_id",
-            MemoryScope.CONVERSATION: "umo",
-        }.get(memory_scope, "")
-        if owner_field:
-            filters[owner_field] = owner_id
-        deleted = await self._delete_by_filters(filters, uri)
-        return {"status": "deleted", "deleted": deleted, "preview": preview}
+            if preview["count"] == 0:
+                return {"status": "not_found", "deleted": 0, "preview": preview}
+            if preview["fingerprint"] != expected_fingerprint:
+                logger.warning(
+                    "[简单长期记忆] 管理员记忆删除确认失效: uri=%s, scope=%s, "
+                    "owner=%s, expected=%s, actual=%s",
+                    uri,
+                    memory_scope,
+                    owner_id or "global",
+                    expected_fingerprint[:12],
+                    preview["fingerprint"][:12],
+                )
+                return {"status": "changed", "deleted": 0, "preview": preview}
+            filters: dict[str, Any] = {
+                "uri": uri,
+                "memory_scope": memory_scope,
+                "is_memory_record": True,
+                "deprecated": False,
+            }
+            owner_field = {
+                MemoryScope.PERSONAL: "owner_user_id",
+                MemoryScope.GROUP: "owner_session_id",
+                MemoryScope.CONVERSATION: "umo",
+            }.get(memory_scope, "")
+            if owner_field:
+                filters[owner_field] = owner_id
+            deleted = await self._delete_by_filters(filters, uri)
+            return {"status": "deleted", "deleted": deleted, "preview": preview}
 
     async def _delete_by_filters(self, filters: dict[str, Any], uri: str) -> int:
         """按 filters 删除记忆并同步清理 KB 文档记录
@@ -3738,9 +3807,16 @@ class MemoryManager:
         """管理员全库分页查询，支持归属/作用域/域/废弃状态与正文字面包含。"""
         if not event.is_admin():
             raise PermissionError("administrator permission required")
-        if page < 1 or not 1 <= page_size <= 100:
+        if (
+            isinstance(page, bool)
+            or isinstance(page_size, bool)
+            or not isinstance(page, int)
+            or not isinstance(page_size, int)
+            or page < 1
+            or not 1 <= page_size <= 100
+        ):
             raise ValueError(
-                "page must be >= 1 and page_size must be between 1 and 100"
+                "page must be an integer >= 1 and page_size must be between 1 and 100"
             )
         filters = dict(filters or {})
         unknown = set(filters) - self._ADMIN_QUERY_FILTERS
@@ -3804,6 +3880,8 @@ class MemoryManager:
                     )
                 ).scalar_one()
             )
+            if total == 0 or offset >= total:
+                return [], total
             rows = (
                 await session.execute(
                     sa_text(

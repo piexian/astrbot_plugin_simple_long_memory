@@ -567,7 +567,7 @@ def format_memory_for_user(
         if meta.recall_count > 0:
             lines.append(f"   召回: {meta.recall_count}次")
 
-    if page < total_pages:
+    if command and page < total_pages:
         all_flag = " --all" if all_mode and not filter_args else ""
         suffix = f"{filter_args} {page + 1}" if filter_args else str(page + 1)
         lines.append(

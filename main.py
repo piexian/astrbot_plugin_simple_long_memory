@@ -511,7 +511,7 @@ def _format_admin_removal_preview(
         target_args += f", owner_id='{owner_id}'"
     lines.append(
         "No deletion has occurred. To confirm the exact current records, call "
-        f"memory_remove_admin({target_args}, confirm='{confirmation_code}')."
+        f"memory_admin_mutate(action='delete', {target_args}, confirm='{confirmation_code}')."
     )
     return "\n".join(lines)
 
@@ -652,6 +652,15 @@ def _parse_strict_options(
             positional.append(token)
         i += 1
     return {"options": options, "positional": " ".join(positional).strip()}, None
+
+
+def _strict_str(value: Any, name: str) -> tuple[str | None, str | None]:
+    """严格校验工具字符串参数，拒绝非字符串与纯空白值。"""
+    if not isinstance(value, str):
+        return None, f"Error: {name} must be a string, got '{type(value).__name__}'"
+    if value and not value.strip():
+        return None, f"Error: {name} is required"
+    return value.strip(), None
 
 
 def _parse_importance(raw: str | None) -> tuple[int | None, str | None]:
@@ -4827,7 +4836,7 @@ class MemoryPlugin(Star):
         if scope_lower == MemoryScope.GLOBAL:
             return (
                 "Error: scope 'global' is not allowed here. "
-                "Use the memory_store_global tool instead."
+                "Use the memory_admin_mutate tool instead."
             )
         if scope_lower not in VALID_TOOL_SCOPES:
             valid = ", ".join(sorted(VALID_TOOL_SCOPES))
@@ -4879,10 +4888,10 @@ class MemoryPlugin(Star):
         disclosure: str = "",
         importance: float | None = None,
     ) -> str:
-        """Update your own personal memory by URI; every update passes admission review
+        """Update your own memory by URI; every update passes admission review
 
         Args:
-            uri(string): URI of your personal memory to update
+            uri(string): URI of your personal, group or conversation memory to update
             content(string): optional new content to replace the old memory
             disclosure(string): optional new condition description for triggering recall
             importance(number): optional importance weight between 0.0 and 1.0 (mapped to 1-5)
@@ -4895,7 +4904,10 @@ class MemoryPlugin(Star):
         if importance is not None:
             if isinstance(importance, bool) or not isinstance(importance, (int, float)):
                 return f"Error: importance must be a number between 0.0 and 1.0, got '{importance}'"
-            weight = float(importance)
+            try:
+                weight = float(importance)
+            except (TypeError, ValueError, OverflowError):
+                return f"Error: importance must be a number between 0.0 and 1.0, got '{importance}'"
             if not math.isfinite(weight) or not 0.0 <= weight <= 1.0:
                 return (
                     f"Error: importance must be between 0.0 and 1.0, got '{importance}'"
@@ -4910,10 +4922,8 @@ class MemoryPlugin(Star):
         if old_memory is None:
             return f"Error: memory not found or not yours: {uri}"
         old_meta = old_memory.get("metadata", {})
-        if (
-            old_meta.get("deprecated")
-            or old_meta.get("memory_scope") != MemoryScope.PERSONAL
-            or not self.memory_mgr._can_user_mutate_personal(event, old_meta)
+        if old_meta.get("deprecated") or not self.memory_mgr._can_user_mutate_owned(
+            event, old_meta
         ):
             return f"Error: memory not found or not yours: {uri}"
 
@@ -4952,199 +4962,443 @@ class MemoryPlugin(Star):
             return f"Error: failed to update memory: {type(e).__name__}"
         return f"Memory updated: {uri} -> {new_uri}"
 
-    @filter.llm_tool(name="memory_store_global")
-    async def tool_store_global(
-        self,
-        event: AstrMessageEvent,
-        content: str,
-        memory_type: str = "fact",
-        disclosure: str = "",
-    ) -> str:
-        """Store a global long-term memory visible to all chats.
-
-        Only use this when the current user is an admin and explicitly asks to
-        add a global memory, global rule, shared fact, or bot-wide preference.
-
-        Args:
-            content(string): global content to remember for all users/chats
-            memory_type(string): memory type (fact/preference/event/context)
-            disclosure(string): condition description for triggering recall
-        """
-        if not self.config.get("enable_admin_tools", False):
-            return "Global memory tool is disabled in plugin config"
-
+    def _check_admin_tool_access(self, event: AstrMessageEvent) -> str | None:
+        """统一校验管理工具开关、管理员权限与插件初始化。"""
+        if self.config.get("enable_admin_tools") is not True:
+            return "Error: administrator memory tools are disabled in plugin config"
         if not event.is_admin():
-            return "Only administrators can store global memories"
+            return "Error: only administrators can use memory admin tools"
+        if err := _ensure_initialized(self.memory_mgr):
+            return f"Error: {err}"
+        return None
 
-        if not self.memory_mgr:
-            return "Memory plugin not initialized"
+    def _canonical_admin_owner_id(
+        self, event: AstrMessageEvent, scope: str, owner_id: str
+    ) -> str:
+        """按原工具严格匹配规范校验删除归属；global 不允许非空归属。"""
+        owner_id = owner_id.strip()
+        if scope == MemoryScope.GLOBAL:
+            if owner_id:
+                raise ValueError("owner_id must be empty for scope 'global'")
+            return ""
+        if not owner_id:
+            field = ADMIN_SCOPE_OWNER_FIELDS[scope]
+            raise ValueError(f"owner_id is required for scope '{scope}' ({field})")
+        if scope == MemoryScope.CONVERSATION and not UMOInfo.parse(owner_id).is_valid:
+            raise ValueError(f"invalid conversation UMO: '{owner_id}'")
+        return owner_id
 
-        # 参数校验
-        mem_type_lower = memory_type.lower().strip()
-        if mem_type_lower not in ALLOWED_MEMORY_TYPES:
-            valid = ", ".join(sorted(ALLOWED_MEMORY_TYPES))
-            return f"Error: invalid memory_type '{memory_type}'. Valid types: {valid}"
-
-        content = _sanitize_memory_content(content)
-        if not content:
-            return "Invalid memory content"
-
-        domain = normalize_domain(mem_type_lower)
-        uri = str(MemoryURI.generate(domain))
-
-        await self.memory_mgr.store_memory(
-            event=event,
-            content=content,
-            domain=domain,
-            uri=uri,
-            memory_type=MemoryType.PERMANENT,
-            disclosure=_sanitize_memory_content(disclosure)[:200] if disclosure else "",
-            importance=5,
-            memory_scope=MemoryScope.GLOBAL,
-            visibility="group",
-            subject="global",
-        )
-        return f"Global memory stored: {uri}"
-
-    @filter.llm_tool(name="memory_search_admin")
-    async def tool_search_admin(
+    def _build_admin_query_filters(
         self,
         event: AstrMessageEvent,
-        query: str,
+        user_id: str,
+        scope: str,
+        domain: str,
+        deprecated: bool,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """构造 search/list 共用的管理查询过滤器，拒绝非法范围。"""
+        filters: dict[str, Any] = {"deprecated": deprecated}
+        if scope:
+            scope_value = scope.lower()
+            if scope_value not in ADMIN_MANAGED_SCOPES:
+                valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+                return None, f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
+            filters["memory_scope"] = scope_value
+        if domain:
+            domain_value = domain.lower()
+            if domain_value not in VALID_TOOL_DOMAINS:
+                valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
+                return None, f"Error: invalid domain '{domain}'. Valid domains: {valid}"
+            filters["domain"] = domain_value
+        if user_id:
+            filters["owner_user_id"] = _normalize_query_user_id(event, user_id)
+        return filters, None
+
+    @staticmethod
+    def _admin_targets_text(memories: list[dict[str, Any]]) -> str:
+        targets = []
+        for mem in memories:
+            raw_meta = mem.get("metadata") or {}
+            meta = MemoryMetadata.from_dict(raw_meta)
+            if not meta.uri:
+                continue
+            if meta.memory_scope == MemoryScope.GLOBAL:
+                owner_label = "global (omit owner_id)"
+            elif meta.memory_scope == MemoryScope.GROUP:
+                owner_label = str(raw_meta.get("owner_session_id") or meta.umo)
+            elif meta.memory_scope == MemoryScope.CONVERSATION:
+                owner_label = str(raw_meta.get("umo") or "")
+            else:
+                owner_label = str(
+                    raw_meta.get("owner_user_id")
+                    or meta.owner_user_id
+                    or (meta.owner_user_ids[0] if meta.owner_user_ids else "")
+                )
+            status = "deprecated" if meta.deprecated else "active"
+            targets.append(
+                f"- uri={meta.uri}; scope={meta.memory_scope}; "
+                f"owner_id={owner_label}; status={status}"
+            )
+        return "\n".join(dict.fromkeys(targets))
+
+    @filter.llm_tool(name="memory_admin_query")
+    async def tool_admin_query(
+        self,
+        event: AstrMessageEvent,
+        action: str = "",
+        query: str = "",
+        uri: str = "",
+        user_id: str = "",
         domain: str = "",
         scope: str = "",
+        deprecated: bool = False,
+        page: int = 1,
+        page_size: int = 10,
         top_k: int = 5,
     ) -> str:
-        """Search active memories across scopes for an administrator.
-
-        Use only for an administrator's explicit memory-management request.
+        """Query memories, details, stats or pending reviews for an administrator
 
         Args:
-            query(string): search keywords or question
-            domain(string): optional filter (user_profile/preferences/facts/events/context)
-            scope(string): optional exact scope (global/personal/group/conversation)
-            top_k(int): number of results, from 1 to 20
+            action(string): query action: search, list, detail, stats, review_list
+            query(string): keyword for search action
+            uri(string): exact memory URI for detail action
+            user_id(string): optional owner user ID filter (raw platform ID or platform_user_id)
+            domain(string): optional domain filter (user_profile/preferences/facts/events/context)
+            scope(string): optional scope filter (global/personal/group/conversation)
+            deprecated(boolean): set true to query deprecated memories instead of active ones
+            page(int): page number starting from 1 for list action
+            page_size(int): items per page from 1 to 50 for list action
+            top_k(int): number of search results from 1 to 20 for search action
         """
-        if not self.config.get("enable_admin_tools", False):
-            return "Administrator memory management tool is disabled in plugin config"
-        if not event.is_admin():
-            return "Only administrators can search memories across scopes"
-        if not self.memory_mgr:
-            return "Memory plugin not initialized"
-        query = _sanitize_memory_content(query)
-        if not query:
-            return "Error: query is required"
-        domain_filter: str | None = None
-        if domain:
-            domain_filter = domain.lower().strip()
-            if domain_filter not in VALID_TOOL_DOMAINS:
-                valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
-                return f"Error: invalid domain '{domain}'. Valid domains: {valid}"
-        scope_filter: str | None = None
-        if scope:
-            scope_filter = scope.lower().strip()
-            if scope_filter not in ADMIN_MANAGED_SCOPES:
-                valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
-                return f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
-        if isinstance(top_k, bool):
-            return f"Error: top_k must be an integer between 1 and 20, got '{top_k}'"
-        try:
-            top_k_value = int(top_k)
-        except (TypeError, ValueError):
-            return f"Error: top_k must be an integer between 1 and 20, got '{top_k}'"
-        if not 1 <= top_k_value <= 20:
-            return f"Error: top_k must be between 1 and 20, got {top_k_value}"
-        memories = await self.memory_mgr.recall_memories(
+        if access_err := self._check_admin_tool_access(event):
+            return access_err
+        action = action.strip().lower() if isinstance(action, str) else ""
+        if action not in {"search", "list", "detail", "stats", "review_list"}:
+            return "Error: invalid action. Valid actions: search, list, detail, stats, review_list"
+        strings: dict[str, str] = {}
+        for name, value in (
+            ("query", query),
+            ("uri", uri),
+            ("user_id", user_id),
+            ("domain", domain),
+            ("scope", scope),
+        ):
+            cleaned, err = _strict_str(value, name)
+            if err:
+                return err
+            strings[name] = cleaned
+        if not isinstance(deprecated, bool):
+            return f"Error: deprecated must be a boolean, got '{deprecated}'"
+        filters, filter_err = self._build_admin_query_filters(
             event,
-            query,
-            domain=domain_filter,
-            top_k=top_k_value,
-            all_users=True,
-            memory_scope=scope_filter,
-            bump=False,
-            source="tool_search_admin",
+            strings["user_id"],
+            strings["scope"],
+            strings["domain"],
+            deprecated,
         )
-        if not memories:
-            return "No active memories found"
-        result = format_memory_for_injection(
-            memories,
-            timezone_name=self._get_display_timezone(event.unified_msg_origin),
-            viewer_user_id=self._get_viewer_user_id(event),
-        )
-        targets = []
-        for memory in memories:
-            metadata = memory.get("metadata")
-            if not isinstance(metadata, dict) or not metadata.get("uri"):
-                continue
-            memory_scope = str(metadata.get("memory_scope", ""))
-            owner_field = ADMIN_SCOPE_OWNER_FIELDS.get(memory_scope, "")
-            owner_id = str(metadata.get(owner_field, "")) if owner_field else ""
-            targets.append(
-                f"- uri={metadata['uri']}; scope={memory_scope}; "
-                f"owner_id={owner_id or 'global'}"
-            )
-        targets_section = "\n".join(dict.fromkeys(targets))
-        return (
-            "<administrator_memory_management_results>\n"
-            f"Exact management targets:\n{targets_section}\n"
-            f"{result}\n</administrator_memory_management_results>"
-        )
+        if filter_err:
+            return filter_err
+        filters = filters or {}
 
-    @filter.llm_tool(name="memory_remove_admin")
-    async def tool_remove_admin(
+        if action == "search":
+            query_text = strings["query"]
+            if not query_text:
+                return "Error: query is required"
+            if isinstance(top_k, bool) or not isinstance(top_k, int):
+                return (
+                    f"Error: top_k must be an integer between 1 and 20, got '{top_k}'"
+                )
+            if not 1 <= top_k <= 20:
+                return f"Error: top_k must be between 1 and 20, got {top_k}"
+            if strings["user_id"] or deprecated:
+                memories, _ = await self.memory_mgr.query_memories_admin(
+                    event, filters=filters, page=1, page_size=top_k, keyword=query_text
+                )
+            else:
+                memories = await self.memory_mgr.recall_memories(
+                    event,
+                    query_text,
+                    domain=filters.get("domain"),
+                    top_k=top_k,
+                    all_users=True,
+                    memory_scope=filters.get("memory_scope"),
+                    bump=False,
+                    source="tool_admin_query",
+                )
+            if not memories:
+                return (
+                    "No deprecated memories found"
+                    if deprecated
+                    else "No active memories found"
+                )
+            targets = self._admin_targets_text(memories)
+            body = format_memory_for_injection(
+                memories,
+                timezone_name=self._get_display_timezone(event.unified_msg_origin),
+                viewer_user_id=self._get_viewer_user_id(event),
+            )
+            return (
+                "<administrator_memory_management_results>\n"
+                f"Exact management targets:\n{targets}\n"
+                f"{body}\n</administrator_memory_management_results>"
+            )
+
+        if action == "list":
+            if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+                return f"Error: page must be an integer >= 1, got '{page}'"
+            if (
+                isinstance(page_size, bool)
+                or not isinstance(page_size, int)
+                or not 1 <= page_size <= 50
+            ):
+                return f"Error: page_size must be an integer between 1 and 50, got '{page_size}'"
+            memories, total = await self.memory_mgr.query_memories_admin(
+                event, filters=filters, page=page, page_size=page_size
+            )
+            if not memories and total == 0:
+                return (
+                    "No active memories found"
+                    if not deprecated
+                    else "No deprecated memories found"
+                )
+            targets = self._admin_targets_text(memories)
+            listing = format_memory_for_user(
+                memories,
+                page=page,
+                total=total,
+                page_size=page_size,
+                management=True,
+                command="",
+            )
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            return (
+                f"Total: {total} (page {page}/{total_pages}, page_size {page_size})\n"
+                f"Exact management targets:\n{targets}\n{listing}"
+            )
+
+        if action == "detail":
+            uri = strings["uri"]
+            if not uri:
+                return "Error: uri is required"
+            try:
+                MemoryURI.parse(uri)
+            except ValueError as exc:
+                return f"Error: invalid memory URI '{uri}': {exc}"
+            detail = await self.memory_mgr.get_memory_detail(event, uri)
+            if detail is None:
+                return f"Error: memory not found: {uri}"
+            return _format_memory_detail(detail)
+
+        if action == "stats":
+            return await self._memory_stats_text(event, all_users=True)
+
+        (
+            pending,
+            overflow_count,
+            resolved,
+            _,
+        ) = await self._load_pending_review(prune_stale=False)
+        if not pending:
+            return f"No pending review items (overflow: {overflow_count})"
+        lines = [f"Pending review items ({len(pending)}, overflow: {overflow_count}):"]
+        for item in pending:
+            op = item.get("op") if isinstance(item.get("op"), dict) else {}
+            summary = review_item_summary(op, resolved)
+            reason = str(item.get("verdict_reason") or "").strip()
+            lines.append(
+                f"#{item.get('id')} [{item.get('op_type', '?')}] {summary} | {reason}".rstrip(
+                    " |"
+                )
+            )
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="memory_admin_mutate")
+    async def tool_admin_mutate(
         self,
         event: AstrMessageEvent,
-        uri: str,
-        scope: str,
+        action: str = "",
+        uri: str = "",
+        content: str = "",
+        scope: str = "",
         owner_id: str = "",
+        domain: str = "",
+        memory_type: str = "",
+        importance: int | None = None,
+        disclosure: str = "",
         confirm: str = "",
     ) -> str:
-        """Preview then remove one exact-scope memory target for an administrator.
+        """Store, update, delete or restore memories for an administrator
 
         Args:
-            uri(string): exact memory URI returned by memory_search_admin
-            scope(string): exact scope (global/personal/group/conversation)
-            owner_id(string): required owner_user_id, owner_session_id, or umo for non-global scopes
-            confirm(string): confirmation code from the removal preview
+            action(string): mutate action: store, update, delete, restore
+            uri(string): target URI for update, delete or restore
+            content(string): memory content for store or new content for update
+            scope(string): global, personal, group or conversation
+            owner_id(string): exact target user ID for personal, group ID, or full UMO for conversation
+            domain(string): optional domain (user_profile/preferences/facts/events/context)
+            memory_type(string): optional type for store (fact/preference/event/context)
+            importance(int): optional importance from 1 to 5 (default 3, or 5 for global)
+            disclosure(string): optional recall trigger description
+            confirm(string): confirmation code returned by delete preview
         """
-        if not self.config.get("enable_admin_tools", False):
-            return "Administrator memory management tool is disabled in plugin config"
-        if not event.is_admin():
-            return "Only administrators can remove memories across scopes"
-        if not self.memory_mgr:
-            return "Memory plugin not initialized"
-        uri = (uri or "").strip()
-        if not uri:
-            return "Error: uri is required"
+        if access_err := self._check_admin_tool_access(event):
+            return access_err
+        action = action.strip().lower() if isinstance(action, str) else ""
+        if action not in {"store", "update", "delete", "restore"}:
+            return (
+                "Error: invalid action. Valid actions: store, update, delete, restore"
+            )
+        strings: dict[str, str] = {}
+        for name, value in (
+            ("uri", uri),
+            ("content", content),
+            ("scope", scope),
+            ("owner_id", owner_id),
+            ("domain", domain),
+            ("memory_type", memory_type),
+            ("disclosure", disclosure),
+            ("confirm", confirm),
+        ):
+            cleaned, err = _strict_str(value, name)
+            if err:
+                return err
+            strings[name] = cleaned
+        if importance is not None and (
+            isinstance(importance, bool)
+            or not isinstance(importance, int)
+            or not 1 <= importance <= 5
+        ):
+            return f"Error: importance must be an integer between 1 and 5, got '{importance}'"
+        scope_value = strings["scope"].lower()
+        if scope_value and scope_value not in ADMIN_MANAGED_SCOPES:
+            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+            return f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
+        domain_value = strings["domain"].lower()
+        if domain_value and domain_value not in VALID_TOOL_DOMAINS:
+            valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
+            return f"Error: invalid domain '{domain}'. Valid domains: {valid}"
+        uri = strings["uri"]
+        content = strings["content"]
+        owner_id = strings["owner_id"]
+        memory_type = strings["memory_type"]
+        disclosure = strings["disclosure"]
+        confirm = strings["confirm"]
+
+        if action == "store":
+            if uri or confirm:
+                return "Error: store does not accept uri or confirm"
+            cleaned = _sanitize_memory_content(content)
+            if not cleaned:
+                return "Error: content is required for store"
+            mem_type = memory_type.lower()
+            if not mem_type:
+                mem_type = "fact"
+            if mem_type not in ALLOWED_MEMORY_TYPES:
+                valid = ", ".join(sorted(ALLOWED_MEMORY_TYPES))
+                return (
+                    f"Error: invalid memory_type '{memory_type}'. Valid types: {valid}"
+                )
+            uri, err = await self.memory_mgr.add_managed_memory(
+                event,
+                content=cleaned,
+                memory_scope=scope_value or MemoryScope.PERSONAL,
+                domain=domain_value or normalize_domain(mem_type),
+                importance=importance,
+                disclosure=_sanitize_memory_content(disclosure)[:200]
+                if disclosure
+                else "",
+                owner_id=owner_id,
+            )
+            return f"Error: {err}" if err else f"Memory stored: {uri}"
+
+        if action == "update":
+            if memory_type or confirm:
+                return "Error: update does not accept memory_type or confirm"
+            uri = uri.strip() if isinstance(uri, str) else ""
+            if not uri:
+                return "Error: uri is required"
+            try:
+                MemoryURI.parse(uri)
+            except ValueError as exc:
+                return f"Error: invalid memory URI '{uri}': {exc}"
+            if owner_id and not scope_value:
+                return "Error: owner_id requires scope when updating"
+            cleaned_content = None
+            if content:
+                cleaned_content = _sanitize_memory_content(content)
+                if not cleaned_content:
+                    return "Invalid memory content"
+            cleaned_disclosure = (
+                _sanitize_memory_content(disclosure)[:200] if disclosure else None
+            )
+            updated_uri, err = await self.memory_mgr.edit_managed_memory(
+                event,
+                uri,
+                content=cleaned_content,
+                disclosure=cleaned_disclosure,
+                importance=importance,
+                memory_scope=scope_value or None,
+                domain=domain_value or None,
+                owner_id=owner_id,
+            )
+            if err:
+                return f"Error: {err}"
+            return f"Memory updated: {uri} -> {updated_uri}"
+
+        if action == "restore":
+            if (
+                any(
+                    (
+                        content,
+                        scope,
+                        owner_id,
+                        domain,
+                        memory_type,
+                        disclosure,
+                        confirm,
+                    )
+                )
+                or importance is not None
+            ):
+                return "Error: restore only accepts uri"
+            uri = strings["uri"]
+            if not uri:
+                return "Error: uri is required"
+            try:
+                MemoryURI.parse(uri)
+            except ValueError as exc:
+                return f"Error: invalid memory URI '{uri}': {exc}"
+            ok, err = await self.memory_mgr.restore_memory(event, uri)
+            return f"Error: {err}" if err else f"Memory restored: {uri}"
+
+        # delete: 精确 URI + scope + 归属，确认码绑定含版本号的记录指纹
+        if any((content, domain, memory_type, disclosure)) or importance is not None:
+            return "Error: delete only accepts uri, scope, owner_id and confirm"
+        if not uri or not scope_value:
+            return "Error: delete requires uri and scope"
         try:
             MemoryURI.parse(uri)
         except ValueError as exc:
             return f"Error: invalid memory URI '{uri}': {exc}"
-        scope_value = (scope or "").lower().strip()
-        if scope_value not in ADMIN_MANAGED_SCOPES:
-            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
-            return f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
-        owner_field = ADMIN_SCOPE_OWNER_FIELDS.get(scope_value, "")
-        owner_value = (owner_id or "").strip()
-        if owner_field and not owner_value:
-            return (
-                f"Error: owner_id is required for scope '{scope_value}' ({owner_field})"
-            )
-        if not owner_field and owner_value:
-            return "Error: owner_id must be empty for scope 'global'"
+        try:
+            owner_value = self._canonical_admin_owner_id(event, scope_value, owner_id)
+        except ValueError as exc:
+            return f"Error: {exc}"
         preview = await self.memory_mgr.preview_admin_memory_removal(
             uri, scope_value, owner_value
         )
         if preview["count"] == 0:
             return "Error: active memory not found for the exact URI, scope, and owner"
-        confirmation_code = _confirmation_code("remove-admin", preview["fingerprint"])
-        if str(confirm or "").strip() != confirmation_code:
+        expected_code = _confirmation_code("remove-admin", preview["fingerprint"])
+        require_confirm = self.config.get("admin_delete_require_confirm") is not False
+        if require_confirm and confirm != expected_code:
+            owner_field = ADMIN_SCOPE_OWNER_FIELDS.get(scope_value, "")
             return _format_admin_removal_preview(
                 uri,
                 scope_value,
                 owner_value,
                 preview,
-                confirmation_code,
+                expected_code,
                 owner_field,
             )
         outcome = await self.memory_mgr.forget_admin_memory_by_target(
@@ -5161,12 +5415,58 @@ class MemoryPlugin(Star):
                     owner_value,
                     current,
                     current_code,
-                    owner_field,
+                    ADMIN_SCOPE_OWNER_FIELDS.get(scope_value, ""),
                 )
             )
         if outcome["status"] == "not_found":
             return "Error: active memory not found for the exact URI, scope, and owner"
+        if outcome["status"] != "deleted" or outcome["deleted"] <= 0:
+            return "Error: active memory not found or already deleted"
         return f"Memory deleted: {uri} ({outcome['deleted']} record(s))"
+
+    @filter.llm_tool(name="memory_admin_ops")
+    async def tool_admin_ops(
+        self,
+        event: AstrMessageEvent,
+        action: str = "",
+        review_id: int = 0,
+        stage: str = "",
+    ) -> str:
+        """Execute review decisions or run a maintenance stage for an administrator
+
+        Args:
+            action(string): ops action: review_approve, review_reject, run_stage
+            review_id(int): pending review item ID for review_approve or review_reject
+            stage(string): maintenance stage for run_stage (purge/extract/organizer/analyst/reviewer/cycle)
+        """
+        if access_err := self._check_admin_tool_access(event):
+            return access_err
+        action = action.strip().lower() if isinstance(action, str) else ""
+        if action not in {"review_approve", "review_reject", "run_stage"}:
+            return "Error: invalid action. Valid actions: review_approve, review_reject, run_stage"
+        stage_value, stage_err = _strict_str(stage, "stage")
+        if stage_err:
+            return stage_err
+        if action == "run_stage":
+            if review_id:
+                return "Error: run_stage does not accept review_id"
+            stage = stage_value.lower()
+            if stage not in VALID_RUN_STAGES:
+                valid = ", ".join(sorted(VALID_RUN_STAGES))
+                return f"Error: invalid stage '{stage_value}'. Valid stages: {valid}"
+            return await self._run_maintenance_stage(event, stage)
+        if stage:
+            return f"Error: {action} does not accept stage"
+        if (
+            isinstance(review_id, bool)
+            or not isinstance(review_id, int)
+            or review_id < 1
+        ):
+            return f"Error: review_id must be an integer >= 1, got '{review_id}'"
+        feedback, *_ = await self._decide_review_item(
+            "approve" if action == "review_approve" else "reject", review_id
+        )
+        return feedback
 
     @filter.llm_tool(name="memory_forget")
     async def tool_forget(self, event: AstrMessageEvent, uri: str) -> str:
@@ -5178,9 +5478,10 @@ class MemoryPlugin(Star):
         if not self.memory_mgr:
             return "Memory plugin not initialized"
 
-        deleted = await self.memory_mgr.forget_memory(
-            event, uri, all_users=event.is_admin()
-        )
+        uri = (uri or "").strip() if isinstance(uri, str) else ""
+        if not uri:
+            return f"Memory not found or not permitted: {uri}"
+        deleted = await self.memory_mgr.forget_owned_memory(event, uri)
         if deleted == 0:
             return f"Memory not found or not permitted: {uri}"
         return f"Memory deleted: {uri} ({deleted} record(s))"
