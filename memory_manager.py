@@ -192,6 +192,15 @@ def _clamp_importance(importance: int) -> int:
         return 3
 
 
+def _read_ratio(value: Any, default: float) -> float:
+    """读取 [0, 1] 比例配置，转换失败或越界时回退默认值。"""
+    try:
+        ratio = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return ratio if 0.0 <= ratio <= 1.0 else default
+
+
 def _debug_content_summary(value: Any) -> dict[str, Any]:
     """日志只记录正文字符数和短哈希。"""
     text = str(value or "").replace("\x00", " ")
@@ -2145,7 +2154,11 @@ class MemoryManager:
                 trace_id,
             )
 
-        if self._link_manager and not memory_scope and memories:
+        try:
+            linked_limit = int(self.config.get("linked_memories_max", 2))
+        except (TypeError, ValueError, OverflowError):
+            linked_limit = 2
+        if self._link_manager and not memory_scope and memories and linked_limit > 0:
             linked_domain = (
                 domain if source in ("tool_recall", "tool_search_admin") else None
             )
@@ -2155,7 +2168,10 @@ class MemoryManager:
                     event,
                     all_users=all_users,
                     trace_id=trace_id,
-                    limit=2,
+                    limit=linked_limit,
+                    min_confidence=_read_ratio(
+                        self.config.get("linked_min_confidence"), 0.5
+                    ),
                     domain=linked_domain,
                 ),
                 deadline,
@@ -2183,9 +2199,10 @@ class MemoryManager:
         trace_id: str = "",
         *,
         limit: int = 3,
+        min_confidence: float = 0.5,
         domain: str | None = None,
     ) -> list[dict[str, Any]]:
-        """从前五条主命中扩展一跳，最多补入三条可见记忆，可选按域过滤。"""
+        """从前五条主命中扩展一跳，按置信度过滤后最多补入 limit 条可见记忆，可选按域过滤。"""
         primary_uris = [m.get("metadata", {}).get("uri") or "" for m in memories]
         seed_uris = [uri for uri in primary_uris[:5] if uri]
         if not self._link_manager or not seed_uris or limit <= 0:
@@ -2193,7 +2210,9 @@ class MemoryManager:
 
         limit = min(3, limit)
         linked: dict[str, dict[str, Any]] = {}
-        candidates = self._link_manager.iter_recall_neighbors(seed_uris, primary_uris)
+        candidates = self._link_manager.iter_recall_neighbors(
+            seed_uris, primary_uris, min_confidence=min_confidence
+        )
         async with aclosing(candidates):
             async for memory in candidates:
                 uri = memory["metadata"]["uri"]
@@ -2400,8 +2419,9 @@ class MemoryManager:
             )
 
         # P0.3 稀疏检索（FTS5）
+        sparse_enabled = bool(self.config.get("recall_sparse_fusion", True))
         sparse_memories: list[dict[str, Any]] = []
-        if self.config.get("recall_sparse_fusion", True):
+        if sparse_enabled:
             sparse_memories = await self._sparse_retrieve(
                 query, top_k, filters, trace_id=trace_id, vec_db=vec_db
             )
@@ -2411,13 +2431,19 @@ class MemoryManager:
             query, top_k, filters, trace_id=trace_id, vec_db=vec_db
         )
 
-        # RRF 多通道融合（含单路 dense，空列表自动跳过）
-        channels = [dense_memories]
-        if sparse_memories:
-            channels.append(sparse_memories)
-        if disclosure_memories:
-            channels.append(disclosure_memories)
-        memories = self._rrf_fuse(*channels, limit=top_k)
+        # 固定 dense/sparse/disclosure 三路，空通道不偏移权重；关闭稀疏时忽略隐藏权重
+        dense_weight = (
+            _read_ratio(self.config.get("recall_dense_weight"), 0.9)
+            if sparse_enabled
+            else 1.0
+        )
+        memories = self._rrf_fuse(
+            dense_memories,
+            sparse_memories,
+            disclosure_memories,
+            limit=top_k,
+            weights=(dense_weight, 1.0 - dense_weight, 1.0),
+        )
         if event is not None:
             memories = [m for m in memories if self._is_memory_visible(event, m)]
         logger.debug(
@@ -2715,23 +2741,29 @@ class MemoryManager:
         *channels: list[dict[str, Any]],
         k: int = 60,
         limit: int = 20,
+        weights: Sequence[float] | None = None,
     ) -> list[dict[str, Any]]:
-        """Reciprocal Rank Fusion 融合多路检索结果。
+        """按权重融合多路检索结果：score(doc) = sum(weight_i / (k + rank_i))，rank 从 1 开始。
 
-        score(doc) = sum(1 / (k + rank))，同 AstrBot rank_fusion.py 公式；uri 作去重主键。
-        接受任意数量的排序列表（单路 dense、稠密/稀疏/disclosure、共享 personal 等），空列表自动跳过。
+        保留原始 similarity，融合分独立写入 rrf_score。
         """
+        if weights is None:
+            channel_weights = (1.0,) * len(channels)
+        else:
+            channel_weights = weights
+
         scores: dict[str, float] = {}
         mem_by_uri: dict[str, dict[str, Any]] = {}
 
-        for channel in channels:
-            for rank, mem in enumerate(channel):
+        for channel, weight in zip(channels, channel_weights, strict=True):
+            if weight <= 0:
+                continue
+            for rank, mem in enumerate(channel, start=1):
                 uri = mem.get("metadata", {}).get("uri") or mem.get("text", "")
                 if not uri:
                     continue
-                scores[uri] = scores.get(uri, 0.0) + 1.0 / (k + rank + 1)
+                scores[uri] = scores.get(uri, 0.0) + weight / (k + rank)
                 mem_by_uri.setdefault(uri, mem)
-
         ordered = sorted(scores, key=lambda u: scores[u], reverse=True)[:limit]
         fused: list[dict[str, Any]] = []
         for uri in ordered:

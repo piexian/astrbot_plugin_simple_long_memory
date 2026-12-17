@@ -407,6 +407,36 @@ class RecallResilienceTests(RealStackTestCase):
         )
         self.assertEqual(shared_docs[0]["rrf_score"], 1 / 61)
 
+    async def test_weighted_rrf_flips_between_dense_and_sparse_first_hits(self):
+        self.mgr.config["recall_sparse_fusion"] = True
+        self.server.set_embedding_vectors(
+            {
+                "semantic": [1.0, 0.0] + [0.0] * (EMBED_DIM - 2),
+                "literal": [0.0, 1.0] + [0.0] * (EMBED_DIM - 2),
+                "coffee": [1.0, 0.0] + [0.0] * (EMBED_DIM - 2),
+            }
+        )
+        await self.mgr.vec_db.insert(
+            "semantic", _own_meta("facts://semantic"), "doc-semantic"
+        )
+        await self.mgr.vec_db.insert(
+            "literal coffee", _own_meta("facts://literal"), "doc-literal"
+        )
+        vector = await self.mgr.vec_db.embedding_provider.get_embedding("coffee")
+
+        dense_first = await self.mgr._retrieve_with_filter(
+            "coffee", 1, {"domain": "facts"}, vector
+        )
+        self.mgr.config["recall_dense_weight"] = 0.1
+        sparse_first = await self.mgr._retrieve_with_filter(
+            "coffee", 1, {"domain": "facts"}, vector
+        )
+
+        self.assertEqual(
+            (dense_first[0]["metadata"]["uri"], sparse_first[0]["metadata"]["uri"]),
+            ("facts://semantic", "facts://literal"),
+        )
+
 
 class SharedVectorDenseTests(RealStackTestCase):
     async def test_vector_adapter_matches_core_retrieve_result_order(self):
