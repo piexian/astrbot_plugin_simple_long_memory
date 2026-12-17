@@ -359,7 +359,9 @@ def approve_gate_request(request):
 
 def start_server():
     server = LocalAstrBotServer()
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     return server
 
@@ -613,6 +615,8 @@ class RealStackTestCase(unittest.IsolatedAsyncioTestCase):
             with_rerank=with_rerank,
             kb_name=self.kb_name,
         )
+        # 捕获本次创建的 manager 绑定方法，覆盖同用例多次 restart。
+        self.addAsyncCleanup(self.context.kb_manager.terminate)
         self.config = {"kb_name": self.kb_name, **(config or {})}
         self.mgr = MemoryManager(kb_mgr=self.context.kb_manager, config=self.config)
         self.mgr.initialize()

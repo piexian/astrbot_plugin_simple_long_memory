@@ -37,12 +37,12 @@
         "hint": "Share known session records for the same user ID across bots within the same platform instance. Affects only the contact index and does not change memory visibility or bypass sharing or admin checks."
       },
       "enable_admin_tools": {
-        "description": "Enable Admin Global Memory Tool",
-        "hint": "When enabled, provides administrator-only global-memory storage plus exact search and confirmed removal across global, personal, group, and conversation scopes."
+        "description": "Enable Admin Memory Tools",
+        "hint": "Exposes memory_admin_query, memory_admin_mutate, and memory_admin_ops to administrators for cross-scope queries, edits, restore, confirmed deletion, review decisions, and manual maintenance runs. Does not affect /memory admin commands."
       },
       "admin_delete_require_confirm": {
         "description": "Admin Deletion Confirmation",
-        "hint": "Reserved: administrator deletions currently still require confirmation; turning this off does not change behavior yet."
+        "hint": "When enabled, memory_admin_mutate delete requires a preview and confirmation code. Only when explicitly disabled can exact URI, scope, and owner targets be deleted in one step, still guarded by the record version fingerprint."
       }
     },
     "recall": {

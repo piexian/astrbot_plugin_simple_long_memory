@@ -141,6 +141,7 @@ class MaintenanceScheduler:
         config: dict[str, Any],
         kv_put: Any = None,
         kv_get: Any = None,
+        review_lock: asyncio.Lock | None = None,
     ) -> None:
         self._context = context
         self._memory_mgr = memory_mgr
@@ -178,6 +179,7 @@ class MaintenanceScheduler:
             config=config,
             kv_put=kv_put,
             kv_get=kv_get,
+            review_lock=review_lock,
         )
 
     @property
@@ -361,6 +363,9 @@ class MaintenanceScheduler:
         if "purge" in self._running_tasks:
             logger.debug("[简单长期记忆] 清理任务已在运行，跳过")
             return
+        if self._runner._running:
+            logger.debug("[简单长期记忆] purge 跳过: 整理任务正在运行")
+            return
         self._running_tasks.add("purge")
         started = time.monotonic()
         try:
@@ -378,20 +383,22 @@ class MaintenanceScheduler:
                 after_days,
                 getattr(self._memory_mgr, "current_kb_name", ""),
             )
-            result = await self._memory_mgr.purge_deprecated(after_days=after_days)
+            report = await self._runner.run_cycle(
+                stage="purge", purge_after_days=after_days
+            )
+            purged = report.purge_result.get("purged", 0)
+            links_cleaned = report.purge_result.get("links_cleaned", 0)
             logger.debug(
                 "[简单长期记忆] purge 结果: purged=%s, duration_ms=%.1f",
-                result.get("purged", 0),
+                purged,
                 (time.monotonic() - started) * 1000,
             )
-            if result["purged"] > 0:
+            if purged > 0:
                 logger.info(
-                    f"[简单长期记忆] 定时清理完成: "
-                    f"{result['purged']} 条记忆, "
-                    f"{result['links_cleaned']} 条关联"
+                    f"[简单长期记忆] 定时清理完成: {purged} 条记忆, {links_cleaned} 条关联"
                 )
-            if result.get("errors"):
-                raise RuntimeError("purge 部分失败")
+            if report.errors:
+                raise RuntimeError("purge failed")
         except Exception as exc:
             logger.warning("[简单长期记忆] 定时清理失败: %s", type(exc).__name__)
             raise

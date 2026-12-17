@@ -506,6 +506,25 @@ def format_memory_for_injection(
     )
 
 
+def memory_owner_label(metadata: dict[str, Any] | MemoryMetadata) -> str:
+    """按作用域返回准确归属，不把作者或发言人当作所有者。"""
+    meta = (
+        metadata
+        if isinstance(metadata, MemoryMetadata)
+        else MemoryMetadata.from_dict(metadata)
+    )
+    if meta.memory_scope == MemoryScope.GLOBAL:
+        return "global"
+    if meta.memory_scope == MemoryScope.GROUP:
+        return meta.owner_session_id or meta.umo or "unknown"
+    if meta.memory_scope == MemoryScope.CONVERSATION:
+        return meta.umo or "unknown"
+    owners = list(meta.owner_user_ids)
+    if meta.owner_user_id and meta.owner_user_id not in owners:
+        owners.insert(0, meta.owner_user_id)
+    return ", ".join(owners) if owners else "unknown"
+
+
 def format_memory_for_user(
     memories: list[dict[str, Any]],
     page: int = 1,
@@ -513,20 +532,12 @@ def format_memory_for_user(
     page_size: int = 10,
     all_mode: bool = False,
     cmd_prefix: str = "/",
+    *,
+    command: str = "list",
+    filter_args: str = "",
+    management: bool = False,
 ) -> str:
-    """格式化记忆用于用户展示
-
-    Args:
-        memories: 记忆列表
-        page: 当前页码
-        total: 总记忆数
-        page_size: 每页数量
-        all_mode: 是否为全局模式（--all）
-        cmd_prefix: 命令前缀
-
-    Returns:
-        格式化后的记忆列表
-    """
+    """格式化记忆用于用户展示，可选保留管理过滤条件的翻页参数。"""
     if not memories:
         return "当前分页不存在" if total > 0 else "暂无记忆"
 
@@ -546,14 +557,21 @@ def format_memory_for_user(
         lines.append(f"\n{i}. [{meta.uri}]")
         lines.append(f"   内容: {preview}")
         lines.append(f"   作用域: {meta.memory_scope}")
+        if management:
+            lines.append(f"   域: {meta.domain or 'unknown'}")
+            lines.append(f"   归属: {memory_owner_label(meta)}")
+            lines.append(f"   状态: {'已废弃' if meta.deprecated else '活跃'}")
         lines.append(f"   创建: {created}")
         if meta.disclosure:
             lines.append(f"   触发: {meta.disclosure}")
         if meta.recall_count > 0:
             lines.append(f"   召回: {meta.recall_count}次")
 
-    if page < total_pages:
-        all_flag = " --all" if all_mode else ""
-        lines.append(f"\n提示: {cmd_prefix}memory list{all_flag} {page + 1} 查看下一页")
+    if command and page < total_pages:
+        all_flag = " --all" if all_mode and not filter_args else ""
+        suffix = f"{filter_args} {page + 1}" if filter_args else str(page + 1)
+        lines.append(
+            f"\n提示: {cmd_prefix}memory {command}{all_flag} {suffix} 查看下一页"
+        )
 
     return "\n".join(lines)

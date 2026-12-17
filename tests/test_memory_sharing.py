@@ -780,6 +780,6 @@ class LinkedRecallTests(RealStackTestCase):
             domain="facts",
             top_k=1,
             all_users=True,
-            source="tool_search_admin",
+            source="tool_admin_query",
         )
         self.assertEqual(self.uris(admin_recalled), [root, *facts_uris])

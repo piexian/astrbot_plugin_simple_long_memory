@@ -18,8 +18,8 @@ import json
 import math
 import time
 import uuid
-from collections.abc import Callable, Sequence
-from contextlib import aclosing
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -45,6 +45,7 @@ from .memory_protocol import (
     normalize_memory_scope,
     validate_owner_ids,
 )
+from .prompts import VALID_TOOL_DOMAINS
 from .recall_utils import (
     bound_query,
     is_query_length_error,
@@ -62,6 +63,57 @@ KVPutFn = Callable[[str, Any], Any]
 KVGetFn = Callable[[str, Any], Any]
 KVDeleteFn = Callable[[str], Any]
 
+
+class MemoryRebuildingError(RuntimeError):
+    """记忆重建进行中，拒绝需要立即一致性的管理写入。"""
+
+
+def _current_platform_raw_id(platform_id: str, raw_id: str, target_label: str) -> str:
+    """仅接受当前平台原始 ID 或完整当前平台前缀，拒绝完整 UMO 与空主体。"""
+    if not platform_id:
+        raise ValueError("当前事件缺少平台实例，无法按当前平台解析")
+    hint = f"仅支持当前平台实例（{platform_id}）的原始 ID 或 {platform_id}_<ID> 格式"
+    if ":" in raw_id:
+        raise ValueError(f"无效的{target_label}：{hint}，不能传完整 UMO")
+    prefix = f"{platform_id}_"
+    if raw_id.startswith(prefix):
+        raw_id = raw_id[len(prefix) :]
+    if not raw_id:
+        raise ValueError(f"无效的{target_label}：{hint}，前缀后不能为空")
+    return raw_id
+
+
+_MANAGED_SCOPES = frozenset(
+    {
+        MemoryScope.GLOBAL,
+        MemoryScope.PERSONAL,
+        MemoryScope.GROUP,
+        MemoryScope.CONVERSATION,
+    }
+)
+_SCOPE_METADATA_FIELDS = frozenset(
+    {
+        "user_id",
+        "platform_id",
+        "sender_id",
+        "speaker_id",
+        "umo",
+        "session_type",
+        "session_id",
+        "memory_scope",
+        "owner_user_id",
+        "owner_user_ids",
+        "owner_session_id",
+        "visibility",
+        "subject",
+    }
+)
+_REPLACE_META_WHITELIST = _SCOPE_METADATA_FIELDS | {
+    "domain",
+    "importance",
+    "disclosure",
+    "memory_type",
+}
 SIMILARITY_THRESHOLD = 0.85  # 相似度阈值，用于记忆合并
 SCOPED_DEDUP_SIMILARITY_THRESHOLD = (
     0.9  # 自动提取落库前同归属查重阈值（与合并预筛一致）
@@ -283,6 +335,7 @@ class MemoryManager:
         self._pending_writes_lock = asyncio.Lock()
         self._flush_lock = asyncio.Lock()
         self._uri_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._purge_restore_lock = asyncio.Lock()
         # KV 持久化回调（由 Star 插件注入）
         self._kv_put = kv_put
         self._kv_get = kv_get
@@ -466,13 +519,14 @@ class MemoryManager:
             }
         from .maintenance.purge import purge_deprecated_memories
 
-        result = await purge_deprecated_memories(
-            vec_db=self.vec_db,
-            kb_helper=self._kb_helper,
-            link_manager=self._link_manager,
-            after_days=after_days,
-            dry_run=dry_run,
-        )
+        async with self._purge_restore_lock:
+            result = await purge_deprecated_memories(
+                vec_db=self.vec_db,
+                kb_helper=self._kb_helper,
+                link_manager=self._link_manager,
+                after_days=after_days,
+                dry_run=dry_run,
+            )
         # 超期终态的缓冲行一并清理；pending 行不因超期删除
         if self.inbox is not None:
             result["inbox"] = await self.inbox.purge_terminal(
@@ -1548,15 +1602,42 @@ class MemoryManager:
         new_content: str,
         new_disclosure: str | None = None,
         updated_by: str = "user",
+        *,
+        keep_uri: bool = False,
+        metadata_updates: dict[str, Any] | None = None,
     ) -> str:
-        """替换记忆内容，在旧 URI 锁内校验快照后再执行。"""
+        """替换记忆内容，在旧 URI 锁内校验快照后再执行；keep_uri 时保留原 URI 与关联边。"""
         old_uri = str(old_metadata.get("uri") or "")
         if not old_uri or not old_metadata.get("kb_doc_id"):
             raise RuntimeError("replace 失败：旧记忆缺少可定位的 URI 或 kb_doc_id")
-        async with self._uri_lock(old_uri):
+        updates = dict(metadata_updates or {})
+        unknown = set(updates) - _REPLACE_META_WHITELIST
+        if unknown:
+            raise ValueError(f"不支持的元数据更新字段: {sorted(unknown)}")
+        async with self._direct_write_guard(), self._uri_lock(old_uri):
             return await self._replace_memory_locked(
-                old_metadata, new_content, new_disclosure, updated_by
+                old_metadata,
+                new_content,
+                new_disclosure,
+                updated_by,
+                keep_uri=keep_uri,
+                metadata_updates=updates,
             )
+
+    @asynccontextmanager
+    async def _direct_write_guard(self) -> AsyncIterator[None]:
+        """登记直写计数并与重建互斥；重建进行中直接拒绝写入。"""
+        async with self._pending_writes_lock:
+            if self.is_rebuilding:
+                raise MemoryRebuildingError("记忆重建进行中，请稍后重试")
+            self._active_direct_writes += 1
+            self._direct_writes_idle.clear()
+        try:
+            yield
+        finally:
+            self._active_direct_writes -= 1
+            if self._active_direct_writes == 0:
+                self._direct_writes_idle.set()
 
     async def _replace_memory_locked(
         self,
@@ -1564,25 +1645,19 @@ class MemoryManager:
         new_content: str,
         new_disclosure: str | None = None,
         updated_by: str = "user",
+        *,
+        keep_uri: bool = False,
+        metadata_updates: dict[str, Any] | None = None,
     ) -> str:
         """替换记忆内容，完整保留原始租户/作用域/归属元数据。
 
         与 store_memory 不同，此方法不从 event 重建 owner/session/UMO，
-        而是直接复制旧 metadata，仅更新 content/disclosure/version/URI。
+        而是直接复制旧 metadata，仅更新白名单字段与 content/disclosure/version。
         先写入新记录，成功后再删除旧记录。
-
-        Args:
-            old_metadata: 旧记忆的完整 metadata dict
-            new_content: 新的记忆内容
-            new_disclosure: 新的触发条件（None 表示保留旧值）
-
-        Returns:
-            新的记忆 URI
-
-        Raises:
-            RuntimeError: 写入新记录失败
         """
-        old_domain = old_metadata.get("domain", "facts")
+        old_domain = (metadata_updates or {}).get("domain") or old_metadata.get(
+            "domain", "facts"
+        )
         old_uri = old_metadata.get("uri", "")
         await self.ensure_kb_ready()
         active_docs = await self.vec_db.document_storage.get_documents(
@@ -1591,16 +1666,20 @@ class MemoryManager:
                 "is_memory_record": True,
                 "deprecated": False,
             },
-            limit=1,
+            limit=2,
         )
-        if not active_docs:
-            raise RuntimeError("replace 失败：旧记忆不存在或已失效，请重新读取后再更新")
+        if len(active_docs) != 1:
+            raise RuntimeError(
+                "replace 失败：旧记忆不存在、不唯一或已失效，请重新读取后再更新"
+            )
         current_meta = _safe_parse_metadata(active_docs[0].get("metadata", {}))
         if str(current_meta.get("kb_doc_id") or "") != str(
             old_metadata.get("kb_doc_id") or ""
-        ) or current_meta.get("version", 1) != old_metadata.get("version", 1):
+        ):
+            raise RuntimeError("replace 失败：旧记忆文档标识不匹配，请重新读取后再更新")
+        if current_meta.get("version", 1) != old_metadata.get("version", 1):
             raise RuntimeError("replace 失败：旧记忆已变更，请重新读取后再更新")
-        new_uri = str(MemoryURI.generate(old_domain))
+        new_uri = old_uri if keep_uri else str(MemoryURI.generate(old_domain))
         new_doc_id = str(uuid.uuid4())
         existing_replacement = []
         if updated_by == "maintenance_curator" and old_metadata.get("extraction_id"):
@@ -1627,7 +1706,7 @@ class MemoryManager:
             new_disclosure is not None,
         )
         # 构建新 metadata：复制全部旧字段，只更新内容相关字段
-        new_metadata = {**old_metadata}
+        new_metadata = {**old_metadata, **(metadata_updates or {})}
         new_metadata["uri"] = new_uri
         new_metadata["kb_doc_id"] = new_doc_id
         new_metadata["memory_content"] = new_content
@@ -1645,11 +1724,16 @@ class MemoryManager:
 
         # 先写入新记录
         if not existing_replacement:
-            await self.vec_db.insert(
-                content=formatted_content,
-                metadata=new_metadata,
-                id=new_doc_id,
-            )
+            if keep_uri:
+                await self.vec_db.insert_batch(
+                    [formatted_content], [new_metadata], [new_doc_id]
+                )
+            else:
+                await self.vec_db.insert(
+                    content=formatted_content,
+                    metadata=new_metadata,
+                    id=new_doc_id,
+                )
         logger.debug(
             "[简单长期记忆] 替换新向量写入完成: new_uri=%s, new_doc_id=%s",
             new_uri,
@@ -1725,7 +1809,7 @@ class MemoryManager:
                 except Exception as e:
                     logger.warning(f"[简单长期记忆] replace 删除旧 KB 文档失败: {e}")
         # 迁移关联边
-        if self._link_manager and old_uri:
+        if not keep_uri and self._link_manager and old_uri:
             try:
                 out_links = await self._link_manager.get_links_for_uri(
                     old_uri, injectable_only=False, limit=0
@@ -1772,6 +1856,498 @@ class MemoryManager:
             new_doc_id,
         )
         return new_uri
+
+    def _can_user_mutate_owned(
+        self, event: AstrMessageEvent, metadata: dict[str, Any]
+    ) -> bool:
+        """普通工具限本人主归属的 personal/group/conversation；global 与未知作用域拒绝。"""
+        scope = metadata.get("memory_scope")
+        if scope not in {
+            MemoryScope.PERSONAL,
+            MemoryScope.GROUP,
+            MemoryScope.CONVERSATION,
+        }:
+            return False
+        primary_owner = str(
+            metadata.get("owner_user_id") or metadata.get("user_id") or ""
+        )
+        if not primary_owner or primary_owner != self._current_owner_user_id(event):
+            return False
+        parsed = UMOInfo.parse(event.unified_msg_origin)
+        if scope == MemoryScope.GROUP:
+            origin = UMOInfo.parse(str(metadata.get("umo") or ""))
+            if (
+                not parsed.is_group
+                or not origin.is_group
+                or origin.platform_id != parsed.platform_id
+                or metadata.get("created_by") == "admin"
+                or metadata.get("owner_session_id")
+                != build_session_id(parsed.platform_id, parsed.session_id)
+            ):
+                return False
+        elif scope == MemoryScope.CONVERSATION:
+            if (
+                metadata.get("created_by") == "admin"
+                or metadata.get("umo") != event.unified_msg_origin
+            ):
+                return False
+        elif not self.config.get("global_memory", True):
+            return metadata.get("umo") == event.unified_msg_origin
+        return True
+
+    def _can_user_mutate_personal(
+        self, event: AstrMessageEvent, metadata: dict[str, Any]
+    ) -> bool:
+        """普通编辑/恢复仅限本人主归属 personal，关闭跨会话共享时限定原 UMO。"""
+        return metadata.get("memory_scope") == MemoryScope.PERSONAL and (
+            self._can_user_mutate_owned(event, metadata)
+        )
+
+    def _resolve_admin_write_event(
+        self,
+        event: AstrMessageEvent,
+        memory_scope: str,
+        owner_id: str = "",
+        *,
+        old_meta: dict[str, Any] | None = None,
+    ) -> tuple[AstrMessageEvent, str | None]:
+        """解析管理员写入目标事件，不修改原事件；未指定归属时保持原会话与 UMO。"""
+        from .maintenance.runner import _MaintenanceEvent
+
+        umo = event.unified_msg_origin
+        parsed = UMOInfo.parse(umo)
+        raw_kind = umo.split(":", 2)[1] if ":" in umo else "FriendMessage"
+        owner_id = owner_id.strip()
+        if (
+            old_meta is not None
+            and not owner_id
+            and old_meta.get("memory_scope") != MemoryScope.GLOBAL
+            and memory_scope != MemoryScope.GLOBAL
+        ):
+            old_umo = str(old_meta.get("umo") or "")
+            old_parsed = UMOInfo.parse(old_umo)
+            if not old_parsed.is_valid:
+                return event, "原记忆会话归属缺失或无效，请显式指定目标归属"
+            platform_id = old_parsed.platform_id
+            old_platform_id = str(old_meta.get("platform_id") or "")
+            if old_platform_id and old_platform_id != platform_id:
+                return event, "原记忆平台归属不一致，请显式指定目标归属"
+            if memory_scope == MemoryScope.GROUP and not old_parsed.is_group:
+                if not parsed.is_group:
+                    return event, "group 作用域需要当前处于群聊或指定群 ID"
+                return event, None
+            owner_user_id = str(
+                old_meta.get("owner_user_id") or old_meta.get("user_id") or ""
+            )
+            sender_id = str(old_meta.get("sender_id") or "")
+            prefix = f"{platform_id}_"
+            if owner_user_id:
+                if not owner_user_id.startswith(prefix):
+                    return event, "原记忆用户归属不一致，请显式指定目标归属"
+                target_sender = owner_user_id[len(prefix) :]
+                if sender_id and sender_id != target_sender:
+                    return event, "原记忆用户归属不一致，请显式指定目标归属"
+            else:
+                target_sender = sender_id
+            if not target_sender:
+                return event, "原记忆用户归属缺失或无效，请显式指定目标归属"
+            old_session_id = str(old_meta.get("owner_session_id") or "")
+            if old_session_id and old_session_id != build_session_id(
+                platform_id, old_parsed.session_id
+            ):
+                return event, "原记忆会话归属不一致，请显式指定目标归属"
+            return _MaintenanceEvent(old_umo, target_sender), None
+        if memory_scope == MemoryScope.GLOBAL:
+            if owner_id:
+                return event, "global 作用域不能指定归属"
+            return event, None
+        if not owner_id:
+            if memory_scope == MemoryScope.GROUP and not parsed.is_group:
+                return event, "group 作用域需要当前处于群聊或指定群 ID"
+            return event, None
+        if memory_scope == MemoryScope.PERSONAL:
+            try:
+                target_sender = _current_platform_raw_id(
+                    parsed.platform_id, owner_id, "个人归属 ID"
+                )
+            except ValueError as exc:
+                return event, str(exc)
+            target_umo = (
+                umo
+                if parsed.is_group
+                else f"{parsed.platform_id}:{raw_kind}:{target_sender}"
+            )
+            return _MaintenanceEvent(target_umo, target_sender), None
+        if memory_scope == MemoryScope.GROUP:
+            try:
+                session_id = _current_platform_raw_id(
+                    parsed.platform_id, owner_id, "群归属 ID"
+                )
+            except ValueError as exc:
+                return event, str(exc)
+            kind = raw_kind if parsed.is_group else "GroupMessage"
+            return (
+                _MaintenanceEvent(
+                    f"{parsed.platform_id}:{kind}:{session_id}", event.get_sender_id()
+                ),
+                None,
+            )
+        if memory_scope == MemoryScope.CONVERSATION:
+            if not UMOInfo.parse(owner_id).is_valid:
+                return event, "无效的会话 UMO"
+            return _MaintenanceEvent(owner_id, event.get_sender_id()), None
+        return event, f"无效作用域: {memory_scope}"
+
+    def _scope_metadata_updates(
+        self,
+        target_event: AstrMessageEvent,
+        memory_scope: str,
+        old_meta: dict[str, Any],
+        *,
+        preserve_owners: bool = False,
+    ) -> tuple[dict[str, Any], str | None]:
+        """用 _build_memory_metadata 生成切换作用域后的标准归属与会话字段。"""
+        parsed = UMOInfo.parse(target_event.unified_msg_origin)
+        if not parsed.is_valid:
+            return {}, "无效的目标会话"
+        if memory_scope == MemoryScope.GROUP and not parsed.is_group:
+            return {}, "转为 group 作用域需要当前处于群聊或指定群目标"
+        is_global = memory_scope == MemoryScope.GLOBAL
+        raw_owner_ids = old_meta.get("owner_user_ids")
+        keep_owners = (
+            preserve_owners
+            and not is_global
+            and old_meta.get("memory_scope") != MemoryScope.GLOBAL
+            and target_event.unified_msg_origin == old_meta.get("umo")
+            and build_user_id(parsed.platform_id, target_event.get_sender_id())
+            == str(old_meta.get("owner_user_id") or old_meta.get("user_id") or "")
+            and isinstance(raw_owner_ids, list)
+            and bool(raw_owner_ids)
+        )
+        old_owner_ids = (
+            list(dict.fromkeys(str(uid) for uid in raw_owner_ids))
+            if keep_owners
+            else []
+        )
+        speaker_id = (
+            str(old_meta["speaker_id"])
+            if keep_owners and old_meta.get("speaker_id")
+            else None
+        )
+        built = self._build_memory_metadata(
+            target_event,
+            memory_scope=memory_scope,
+            visibility=(
+                MemoryVisibility.GROUP
+                if is_global
+                or memory_scope == MemoryScope.GROUP
+                or (memory_scope == MemoryScope.PERSONAL and len(old_owner_ids) > 1)
+                else ""
+            ),
+            subject="global" if is_global else "",
+            **({"speaker_id": speaker_id} if speaker_id else {}),
+        )
+        updates = {key: built[key] for key in sorted(_SCOPE_METADATA_FIELDS)}
+        if keep_owners:
+            updates["owner_user_ids"] = old_owner_ids
+        if is_global:
+            updates.update(
+                {
+                    "memory_type": MemoryType.PERMANENT,
+                    "importance": 5,
+                }
+            )
+        elif old_meta.get("memory_scope") == MemoryScope.GLOBAL:
+            updates["memory_type"] = MemoryType.NORMAL
+        return updates, None
+
+    async def add_managed_memory(
+        self,
+        event: AstrMessageEvent,
+        *,
+        content: str,
+        memory_scope: str = MemoryScope.PERSONAL,
+        domain: str = "facts",
+        importance: int | None = None,
+        disclosure: str = "",
+        owner_id: str = "",
+    ) -> tuple[str | None, str | None]:
+        """新增记忆：普通用户仅本人 personal；管理员可按作用域与归属代写。"""
+        if self.is_rebuilding:
+            return None, "记忆重建进行中，请稍后重试"
+        is_admin = event.is_admin()
+        if memory_scope not in _MANAGED_SCOPES:
+            return None, f"无效作用域: {memory_scope}"
+        if not is_admin and (memory_scope != MemoryScope.PERSONAL or owner_id):
+            return None, "普通用户只能新增本人 personal 记忆"
+        if domain not in VALID_TOOL_DOMAINS:
+            return None, f"无效域: {domain}"
+        if importance is not None and not 1 <= importance <= 5:
+            return None, f"重要度必须在 1 到 5 之间，收到 {importance}"
+        target_event = event
+        if is_admin:
+            target_event, err = self._resolve_admin_write_event(
+                event, memory_scope, owner_id
+            )
+            if err:
+                return None, err
+        if (
+            memory_scope == MemoryScope.GROUP
+            and not UMOInfo.parse(target_event.unified_msg_origin).is_group
+        ):
+            return None, "group 作用域需要当前处于群聊或指定群 ID"
+        is_global = memory_scope == MemoryScope.GLOBAL
+        is_personal_admin = is_admin and memory_scope == MemoryScope.PERSONAL
+        uri = str(MemoryURI.generate(domain))
+        try:
+            await self.store_memory(
+                target_event,
+                content,
+                domain,
+                uri=uri,
+                memory_type=MemoryType.PERMANENT if is_global else MemoryType.NORMAL,
+                disclosure=disclosure,
+                importance=(5 if is_global else 3)
+                if importance is None
+                else importance,
+                memory_scope=memory_scope,
+                visibility=(
+                    MemoryVisibility.GROUP
+                    if is_global or memory_scope == MemoryScope.GROUP
+                    else ""
+                ),
+                subject="global" if is_global else "",
+                owner_sender_id=(
+                    target_event.get_sender_id() if is_personal_admin else None
+                ),
+                allowed_sender_ids=(
+                    [target_event.get_sender_id()] if is_personal_admin else None
+                ),
+                extra_metadata={"created_by": "admin"} if is_admin else None,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[简单长期记忆] 管理新增失败: error_type=%s", type(exc).__name__
+            )
+            return None, f"新增记忆失败: {type(exc).__name__}"
+        return uri, None
+
+    async def edit_managed_memory(
+        self,
+        event: AstrMessageEvent,
+        uri: str,
+        *,
+        content: str | None = None,
+        disclosure: str | None = None,
+        importance: int | None = None,
+        memory_scope: str | None = None,
+        domain: str | None = None,
+        owner_id: str = "",
+        gate: Callable[[str, str], Awaitable[str | None]] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """原地编辑记忆：普通用户仅本人 personal 且须先过 gate，管理员保持 URI 与关联。"""
+        if self.is_rebuilding:
+            return None, "记忆重建进行中，请稍后重试"
+        is_admin = event.is_admin()
+        if not is_admin and (
+            memory_scope is not None or domain is not None or owner_id
+        ):
+            return None, "普通用户编辑不能指定作用域、归属或域"
+        if not is_admin and gate is None:
+            return None, "普通用户编辑必须经过准入审核"
+        if memory_scope is not None and memory_scope not in _MANAGED_SCOPES:
+            return None, f"无效作用域: {memory_scope}"
+        if domain is not None and domain not in VALID_TOOL_DOMAINS:
+            return None, f"无效域: {domain}"
+        if importance is not None and not 1 <= importance <= 5:
+            return None, f"重要度必须在 1 到 5 之间，收到 {importance}"
+
+        records = await self.get_memories_by_uris([uri], include_deprecated=True)
+        old_memory = records.get(uri)
+        if not is_admin:
+            if (
+                old_memory is None
+                or old_memory["metadata"].get("deprecated")
+                or not self._can_user_mutate_personal(event, old_memory["metadata"])
+            ):
+                return None, "未找到或无权限编辑记忆"
+        elif old_memory is None:
+            return None, f"未找到记忆: {uri}"
+        old_meta = old_memory["metadata"]
+        if old_meta.get("deprecated"):
+            return None, "记忆已废弃，请先恢复"
+        if not old_meta.get("kb_doc_id"):
+            return None, "记忆缺少文档标识，无法编辑"
+
+        updates: dict[str, Any] = {}
+        if memory_scope is not None and (
+            memory_scope != old_meta.get("memory_scope") or owner_id
+        ):
+            target_event, err = self._resolve_admin_write_event(
+                event, memory_scope, owner_id, old_meta=old_meta
+            )
+            if err:
+                return None, err
+            scope_updates, err = self._scope_metadata_updates(
+                target_event,
+                memory_scope,
+                old_meta,
+                preserve_owners=not owner_id.strip(),
+            )
+            if err:
+                return None, err
+            updates.update(scope_updates)
+        if domain is not None and domain != old_meta.get("domain"):
+            updates["domain"] = domain
+        if importance is not None and (
+            memory_scope == MemoryScope.GLOBAL
+            or importance != old_meta.get("importance", 3)
+        ):
+            updates["importance"] = importance
+        if content is None and disclosure is None and not updates:
+            return None, "没有需要修改的内容"
+
+        new_content = content if content is not None else str(old_memory["content"])
+        final_disclosure = (
+            disclosure
+            if disclosure is not None
+            else str(old_meta.get("disclosure") or "")
+        )
+        if not is_admin and gate is not None:
+            if gate_err := await gate(new_content, final_disclosure):
+                return None, gate_err
+        updated_by = "admin" if is_admin else "user"
+        try:
+            if content is not None or disclosure is not None or "domain" in updates:
+                new_uri = await self.replace_memory(
+                    old_meta,
+                    new_content,
+                    new_disclosure=disclosure,
+                    updated_by=updated_by,
+                    keep_uri=True,
+                    metadata_updates=updates,
+                )
+                return new_uri, None
+            ok = await self._update_memory_metadata_atomic(
+                uri=uri,
+                kb_doc_id=str(old_meta["kb_doc_id"]),
+                expected_version=int(old_meta.get("version", 1)),
+                updates=updates,
+                updated_by=updated_by,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[简单长期记忆] 编辑记忆失败: error_type=%s", type(exc).__name__
+            )
+            return None, "编辑记忆失败，请重试"
+        if not ok:
+            return None, "记忆状态或版本已变化，请重试"
+        return uri, None
+
+    async def restore_memory(
+        self, event: AstrMessageEvent, uri: str
+    ) -> tuple[bool, str | None]:
+        """恢复尚未物理清理的废弃记忆：普通用户限本人 personal，不重嵌入。"""
+        if self.is_rebuilding:
+            return False, "记忆重建进行中，请稍后重试"
+        uri = str(uri or "").strip()
+        if not uri:
+            return False, "请提供记忆 URI"
+        is_admin = event.is_admin()
+        async with self._purge_restore_lock:
+            records = await self.get_memories_by_uris([uri], include_deprecated=True)
+            memory = records.get(uri)
+            if not is_admin:
+                if (
+                    memory is None
+                    or not memory["metadata"].get("deprecated")
+                    or not self._can_user_mutate_personal(event, memory["metadata"])
+                ):
+                    return False, "未找到或无权限恢复记忆"
+            elif memory is None:
+                return False, f"未找到可恢复的废弃记忆: {uri}"
+            meta = memory["metadata"]
+            if not meta.get("deprecated"):
+                return False, f"记忆未处于废弃状态: {uri}"
+            if not meta.get("kb_doc_id"):
+                return False, "记忆缺少文档标识，无法恢复"
+            try:
+                ok = await self._update_memory_metadata_atomic(
+                    uri=uri,
+                    kb_doc_id=str(meta["kb_doc_id"]),
+                    expected_version=int(meta.get("version", 1)),
+                    restore=True,
+                    updated_by="admin" if is_admin else "user",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[简单长期记忆] 恢复记忆失败: error_type=%s", type(exc).__name__
+                )
+                return False, "恢复记忆失败，请重试"
+            if not ok:
+                return False, "记忆不存在、不唯一或状态已变化，请重试"
+        return True, None
+
+    async def _update_memory_metadata_atomic(
+        self,
+        *,
+        uri: str,
+        kb_doc_id: str,
+        expected_version: int,
+        updates: dict[str, Any] | None = None,
+        restore: bool = False,
+        updated_by: str = "user",
+    ) -> bool:
+        """原子更新白名单元数据或清除废弃标记并递增版本，不重新生成向量。"""
+        updates = dict(updates or {})
+        unknown = set(updates) - _REPLACE_META_WHITELIST
+        if unknown:
+            raise ValueError(f"不支持的元数据更新字段: {sorted(unknown)}")
+        if not kb_doc_id:
+            raise ValueError("缺少 kb_doc_id，无法定位记忆")
+        patch = {
+            **updates,
+            "version": expected_version + 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_by": updated_by,
+        }
+        if restore:
+            patch.update(deprecated=False, deprecated_at=None, deprecated_reason=None)
+        where_clause = (
+            "json_extract(metadata,'$.is_memory_record') = 1 "
+            "AND json_extract(metadata,'$.uri') = :uri "
+            "AND json_extract(metadata,'$.kb_doc_id') = :doc_id "
+            "AND CAST(COALESCE(json_extract(metadata,'$.version'), 1) AS INTEGER) = :version "
+            "AND (SELECT COUNT(*) FROM documents d2 "
+            "WHERE json_extract(d2.metadata,'$.uri') = :uri "
+            "AND json_extract(d2.metadata,'$.is_memory_record') = 1) = 1"
+        )
+        if restore:
+            where_clause += " AND json_extract(metadata,'$.deprecated') = 1"
+        else:
+            where_clause += (
+                " AND COALESCE(json_extract(metadata,'$.deprecated'), 0) = 0"
+            )
+        from sqlalchemy import text as sa_text
+
+        async with self._direct_write_guard(), self._uri_lock(uri):
+            async with (
+                self.vec_db.document_storage.get_session() as session,
+                session.begin(),
+            ):
+                result = await session.execute(
+                    sa_text(
+                        "UPDATE documents SET metadata = "
+                        f"json_patch(metadata, :patch_json) WHERE {where_clause}"
+                    ),
+                    {
+                        "uri": uri,
+                        "doc_id": kb_doc_id,
+                        "version": expected_version,
+                        "patch_json": json.dumps(patch, ensure_ascii=False),
+                    },
+                )
+                return result.rowcount == 1
 
     async def has_any_active_memory(self, vec_db: Any | None = None) -> bool:
         """知识库中是否仍有活跃（未废弃）记忆。"""
@@ -2160,7 +2736,7 @@ class MemoryManager:
             linked_limit = 2
         if self._link_manager and not memory_scope and memories and linked_limit > 0:
             linked_domain = (
-                domain if source in ("tool_recall", "tool_search_admin") else None
+                domain if source in ("tool_recall", "tool_admin_query") else None
             )
             linked_memories = await self._run_recall_channel(
                 self._inject_linked_memories(
@@ -2628,8 +3204,11 @@ class MemoryManager:
             if key == "is_memory_record":
                 clauses.append("json_extract(metadata,'$.is_memory_record') = 1")
             elif key == "deprecated":
-                # deprecated=False 意为“未废弃”，NULL 也视为未废弃
-                clauses.append("json_extract(metadata,'$.deprecated') IS NOT 1")
+                if value:
+                    clauses.append("json_extract(metadata,'$.deprecated') = 1")
+                else:
+                    # deprecated=False 意为“未废弃”，NULL 也视为未废弃
+                    clauses.append("json_extract(metadata,'$.deprecated') IS NOT 1")
             else:
                 param_name = f"f_{key}"
                 clauses.append(f"json_extract(metadata,'$.{key}') = :{param_name}")
@@ -2796,6 +3375,38 @@ class MemoryManager:
             reverse=True,
         )
 
+    async def forget_owned_memory(self, event: AstrMessageEvent, uri: str) -> int:
+        """普通工具删除本人合法记录：URI 锁内要求记录唯一并按精确 kb_doc_id 删除。"""
+        uri = str(uri or "").strip()
+        if not uri:
+            return 0
+        async with self._direct_write_guard(), self._uri_lock(uri):
+            vec_db = await self.ensure_kb_ready()
+            docs = await vec_db.document_storage.get_documents(
+                metadata_filters={
+                    "uri": uri,
+                    "is_memory_record": True,
+                    "deprecated": False,
+                },
+                limit=2,
+            )
+            if len(docs) != 1:
+                return 0
+            metadata = _safe_parse_metadata(docs[0].get("metadata", {}))
+            if not metadata.get("kb_doc_id") or not self._can_user_mutate_owned(
+                event, metadata
+            ):
+                return 0
+            return await self._delete_by_filters(
+                {
+                    "uri": uri,
+                    "kb_doc_id": str(metadata["kb_doc_id"]),
+                    "is_memory_record": True,
+                    "deprecated": False,
+                },
+                uri,
+            )
+
     async def forget_memory(
         self, event: AstrMessageEvent, uri: str, *, all_users: bool = False
     ) -> int:
@@ -2898,6 +3509,7 @@ class MemoryManager:
                         "scope": str(metadata.get("memory_scope", "")),
                         "owner": str(metadata.get(owner_field, "")),
                         "content_sha256": str(summary["content_sha256"]),
+                        "version": int(metadata.get("version", 1)),
                     }
                 )
             if len(docs) < page_size:
@@ -2911,6 +3523,7 @@ class MemoryManager:
                     item["scope"],
                     item["owner"],
                     item["content_sha256"],
+                    item["version"],
                 ),
             ),
             ensure_ascii=True,
@@ -2935,36 +3548,39 @@ class MemoryManager:
     async def forget_admin_memory_by_target(
         self, uri: str, memory_scope: str, owner_id: str, expected_fingerprint: str
     ) -> dict[str, Any]:
-        """按 URI、scope 和归属精确删除管理员选定的记忆。"""
-        preview = await self.preview_admin_memory_removal(uri, memory_scope, owner_id)
-        if preview["count"] == 0:
-            return {"status": "not_found", "deleted": 0, "preview": preview}
-        if preview["fingerprint"] != expected_fingerprint:
-            logger.warning(
-                "[简单长期记忆] 管理员记忆删除确认失效: uri=%s, scope=%s, "
-                "owner=%s, expected=%s, actual=%s",
-                uri,
-                memory_scope,
-                owner_id or "global",
-                expected_fingerprint[:12],
-                preview["fingerprint"][:12],
+        """按 URI、scope 和归属精确删除管理员选定的记忆，复核与删除共用 URI 锁。"""
+        async with self._direct_write_guard(), self._uri_lock(uri):
+            preview = await self.preview_admin_memory_removal(
+                uri, memory_scope, owner_id
             )
-            return {"status": "changed", "deleted": 0, "preview": preview}
-        filters: dict[str, Any] = {
-            "uri": uri,
-            "memory_scope": memory_scope,
-            "is_memory_record": True,
-            "deprecated": False,
-        }
-        owner_field = {
-            MemoryScope.PERSONAL: "owner_user_id",
-            MemoryScope.GROUP: "owner_session_id",
-            MemoryScope.CONVERSATION: "umo",
-        }.get(memory_scope, "")
-        if owner_field:
-            filters[owner_field] = owner_id
-        deleted = await self._delete_by_filters(filters, uri)
-        return {"status": "deleted", "deleted": deleted, "preview": preview}
+            if preview["count"] == 0:
+                return {"status": "not_found", "deleted": 0, "preview": preview}
+            if preview["fingerprint"] != expected_fingerprint:
+                logger.warning(
+                    "[简单长期记忆] 管理员记忆删除确认失效: uri=%s, scope=%s, "
+                    "owner=%s, expected=%s, actual=%s",
+                    uri,
+                    memory_scope,
+                    owner_id or "global",
+                    expected_fingerprint[:12],
+                    preview["fingerprint"][:12],
+                )
+                return {"status": "changed", "deleted": 0, "preview": preview}
+            filters: dict[str, Any] = {
+                "uri": uri,
+                "memory_scope": memory_scope,
+                "is_memory_record": True,
+                "deprecated": False,
+            }
+            owner_field = {
+                MemoryScope.PERSONAL: "owner_user_id",
+                MemoryScope.GROUP: "owner_session_id",
+                MemoryScope.CONVERSATION: "umo",
+            }.get(memory_scope, "")
+            if owner_field:
+                filters[owner_field] = owner_id
+            deleted = await self._delete_by_filters(filters, uri)
+            return {"status": "deleted", "deleted": deleted, "preview": preview}
 
     async def _delete_by_filters(self, filters: dict[str, Any], uri: str) -> int:
         """按 filters 删除记忆并同步清理 KB 文档记录
@@ -3263,6 +3879,115 @@ class MemoryManager:
         needed = max(1, page) * max(1, page_size)
         return min(configured, needed)
 
+    _ADMIN_QUERY_FILTERS = frozenset(
+        {"memory_scope", "domain", "owner_user_id", "deprecated"}
+    )
+
+    async def query_memories_admin(
+        self,
+        event: AstrMessageEvent,
+        *,
+        filters: dict[str, Any] | None = None,
+        page: int = 1,
+        page_size: int = 10,
+        keyword: str = "",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """管理员全库分页查询，支持归属/作用域/域/废弃状态与正文字面包含。"""
+        if not event.is_admin():
+            raise PermissionError("administrator permission required")
+        if (
+            isinstance(page, bool)
+            or isinstance(page_size, bool)
+            or not isinstance(page, int)
+            or not isinstance(page_size, int)
+            or page < 1
+            or not 1 <= page_size <= 100
+        ):
+            raise ValueError(
+                "page must be an integer >= 1 and page_size must be between 1 and 100"
+            )
+        filters = dict(filters or {})
+        unknown = set(filters) - self._ADMIN_QUERY_FILTERS
+        if unknown:
+            raise ValueError(f"unsupported admin query filters: {sorted(unknown)}")
+        scope = filters.get("memory_scope")
+        if scope is not None and scope not in {
+            MemoryScope.GLOBAL,
+            MemoryScope.PERSONAL,
+            MemoryScope.GROUP,
+            MemoryScope.CONVERSATION,
+        }:
+            raise ValueError(f"invalid memory_scope: {scope}")
+        domain = filters.get("domain")
+        if domain is not None and (not isinstance(domain, str) or not domain.strip()):
+            raise ValueError("domain must be a non-empty string")
+        owner = filters.get("owner_user_id")
+        if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+            raise ValueError("owner_user_id must be a non-empty string")
+
+        await self.ensure_kb_ready()
+        sql_filters: dict[str, Any] = {
+            "is_memory_record": True,
+            "deprecated": bool(filters.get("deprecated", False)),
+        }
+        for key in ("memory_scope", "domain"):
+            if filters.get(key) is not None:
+                sql_filters[key] = filters[key]
+        where, params = self._filters_to_sql(sql_filters)
+        if owner is not None:
+            where += (
+                " AND (json_extract(metadata,'$.owner_user_id') = :owner_user_id"
+                " OR (COALESCE(json_extract(metadata,'$.owner_user_id'), '') = ''"
+                " AND json_extract(metadata,'$.user_id') = :owner_user_id)"
+                " OR (json_type(metadata,'$.owner_user_ids') = 'array'"
+                " AND EXISTS (SELECT 1 FROM json_each(metadata,'$.owner_user_ids')"
+                " WHERE value = :owner_user_id)))"
+            )
+            params["owner_user_id"] = owner.strip()
+        keyword = str(keyword or "").strip()
+        if keyword:
+            escaped = (
+                keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            where += (
+                " AND COALESCE(NULLIF(json_extract(metadata,'$.memory_content'), ''),"
+                " text) LIKE :keyword ESCAPE '\\'"
+            )
+            params["keyword"] = f"%{escaped}%"
+
+        from sqlalchemy import text as sa_text
+
+        offset = (page - 1) * page_size
+        doc_storage = self.vec_db.document_storage
+        async with doc_storage.get_session() as session:
+            total = int(
+                (
+                    await session.execute(
+                        sa_text(f"SELECT COUNT(*) FROM documents WHERE {where}"),
+                        params,
+                    )
+                ).scalar_one()
+            )
+            if total == 0 or offset >= total:
+                return [], total
+            rows = (
+                await session.execute(
+                    sa_text(
+                        f"SELECT text, metadata FROM documents WHERE {where} "
+                        "ORDER BY id DESC LIMIT :limit OFFSET :offset"
+                    ),
+                    {**params, "limit": page_size, "offset": offset},
+                )
+            ).all()
+        memories = [
+            {
+                "text": row.text or "",
+                "metadata": _safe_parse_metadata(row.metadata),
+            }
+            for row in rows
+        ]
+        return memories, total
+
     async def get_memory_by_uri(
         self,
         event: AstrMessageEvent,
@@ -3375,6 +4100,73 @@ class MemoryManager:
             }
         return resolved
 
+    async def _visible_detail_edges(
+        self,
+        event: AstrMessageEvent,
+        edges: list[dict[str, Any]],
+        *,
+        peer_key: str,
+        is_admin: bool,
+    ) -> list[dict[str, Any]]:
+        """按调用者可见性过滤一跳关联，不可见端点不返回任何信息。"""
+        peers = await self.get_memories_by_uris(
+            [edge[peer_key] for edge in edges], include_deprecated=is_admin
+        )
+        visible: list[dict[str, Any]] = []
+        for edge in edges:
+            peer_uri = edge[peer_key]
+            peer = peers.get(peer_uri)
+            if peer is None or (
+                not is_admin and not self._is_memory_visible(event, peer)
+            ):
+                continue
+            visible.append(
+                {
+                    "peer_uri": peer_uri,
+                    "relation_type": edge["relation_type"],
+                    "confidence": float(edge.get("confidence") or 0.0),
+                    "reason": edge.get("reason") or "",
+                    "peer_deprecated": bool(peer["metadata"].get("deprecated", False)),
+                }
+            )
+        return visible
+
+    async def get_memory_detail(
+        self, event: AstrMessageEvent, uri: str
+    ) -> dict[str, Any] | None:
+        """读取单条记忆详情与双向一跳关联；非管理员仅返回可见活跃端点。"""
+        uri = str(uri or "").strip()
+        if not uri:
+            return None
+        is_admin = event.is_admin()
+        records = await self.get_memories_by_uris([uri], include_deprecated=is_admin)
+        memory = records.get(uri)
+        if memory is None:
+            return None
+        if not is_admin and not self._is_memory_visible(event, memory):
+            return None
+
+        outgoing: list[dict[str, Any]] = []
+        incoming: list[dict[str, Any]] = []
+        if self._link_manager is not None:
+            raw_outgoing, raw_incoming = await asyncio.gather(
+                self._link_manager.get_links_for_uri(
+                    uri, injectable_only=False, limit=0
+                ),
+                self._link_manager.get_links_to_uri(
+                    uri, injectable_only=False, limit=0
+                ),
+            )
+            outgoing, incoming = await asyncio.gather(
+                self._visible_detail_edges(
+                    event, raw_outgoing, peer_key="target_uri", is_admin=is_admin
+                ),
+                self._visible_detail_edges(
+                    event, raw_incoming, peer_key="source_uri", is_admin=is_admin
+                ),
+            )
+        return {"memory": memory, "outgoing": outgoing, "incoming": incoming}
+
     async def smart_update_memory(
         self,
         event: AstrMessageEvent,
@@ -3475,6 +4267,23 @@ class MemoryManager:
             "permanent": permanent,
             "normal": normal,
             "compressed": compressed,
+        }
+
+    async def get_admin_memory_stats(self) -> dict[str, Any]:
+        """返回全局附加统计：废弃记忆数、关联边数和提取缓冲概况。"""
+        vec_db = await self.ensure_kb_ready()
+        deprecated = await vec_db.count_documents(
+            metadata_filter={"is_memory_record": True, "deprecated": True}
+        )
+        links = await self._link_manager.count_links() if self._link_manager else 0
+        inbox_backlog, inbox_oldest_at = (0, None)
+        if self.inbox is not None:
+            inbox_backlog, inbox_oldest_at = await self.inbox.backlog()
+        return {
+            "deprecated": deprecated,
+            "links": links,
+            "inbox_backlog": inbox_backlog,
+            "inbox_oldest_at": inbox_oldest_at or "",
         }
 
     @staticmethod
@@ -4233,7 +5042,6 @@ class MemoryManager:
             "kb_id": kb_id,
             "chunk_index": 0,
             "is_memory_record": True,
-            "deprecated": False,
         }
         if normalized["memory_scope"] in (MemoryScope.GLOBAL, MemoryScope.GROUP):
             normalized["visibility"] = MemoryVisibility.GROUP

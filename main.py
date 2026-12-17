@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import html
 import json
+import math
 import re
 import shlex
 import time
@@ -50,15 +51,23 @@ from .maintenance.memory_gate import (
     MemoryGate,
 )
 from .maintenance.realtime_inbox import RealtimeBatch, RealtimeWindows
-from .maintenance.runner import _MaintenanceEvent, format_extract_counts
+from .maintenance.runner import (
+    VALID_RUN_STAGES,
+    MaintenanceReport,
+    _MaintenanceEvent,
+    format_extract_counts,
+)
 from .maintenance.scheduler import MaintenanceScheduler
 from .memory_manager import (
     MemoryManager,
+    MemoryRebuildingError,
+    _current_platform_raw_id,
     _debug_content_summary,
     _debug_memory_summary,
     normalize_domain,
 )
 from .memory_protocol import (
+    MemoryMetadata,
     MemoryScope,
     MemoryType,
     MemoryURI,
@@ -66,6 +75,7 @@ from .memory_protocol import (
     build_user_id,
     format_memory_for_injection,
     format_memory_for_user,
+    memory_owner_label,
     validate_owner_ids,
 )
 from .prompts import (
@@ -503,7 +513,7 @@ def _format_admin_removal_preview(
         target_args += f", owner_id='{owner_id}'"
     lines.append(
         "No deletion has occurred. To confirm the exact current records, call "
-        f"memory_remove_admin({target_args}, confirm='{confirmation_code}')."
+        f"memory_admin_mutate(action='delete', {target_args}, confirm='{confirmation_code}')."
     )
     return "\n".join(lines)
 
@@ -513,16 +523,19 @@ def _render_cmd_prefix(prefix: str) -> str:
 
 
 def _parse_command_args(event: AstrMessageEvent, full_cmd: str) -> str:
-    """从 event.message_str 提取命令名之后的原始参数文本
+    """从 event.message_str 提取命令名之后的原始参数文本，保留引号内空白。
 
     AstrBot 在进入 handler 前已剥离 wake prefix（如 /），
     因此 event.message_str 实际格式为 "memory list 1" 而非 "/memory list 1"。
-    内部先做与 AstrBot 一致的空白规范化再截断命令名。
+    逐词剥离命令名并跳过词间空白，不折叠参数或引号内的空白。
     """
-    msg = re.sub(r"\s+", " ", event.message_str.strip())
-    if msg.startswith(full_cmd):
-        remainder = msg[len(full_cmd) :].strip()
-        return remainder
+    msg = event.message_str.strip()
+    for token in full_cmd.split():
+        if not msg.startswith(token) or (
+            len(msg) > len(token) and not msg[len(token)].isspace()
+        ):
+            return msg
+        msg = msg[len(token) :].lstrip()
     return msg
 
 
@@ -596,6 +609,187 @@ def _parse_memory_flags(args_text: str) -> dict[str, Any]:
     return result
 
 
+_MEMORY_QUERY_VALUE_OPTIONS = frozenset({"--user", "--scope", "--domain"})
+_MEMORY_QUERY_FLAG_OPTIONS = frozenset({"--all", "--deprecated"})
+_MEMORY_ADD_VALUE_OPTIONS = frozenset(
+    {"--scope", "--type", "--importance", "--user", "--disclosure"}
+)
+_MEMORY_EDIT_VALUE_OPTIONS = frozenset(
+    {"--content", "--disclosure", "--importance", "--scope", "--domain"}
+)
+
+
+def _parse_strict_options(
+    args_text: str,
+    *,
+    value_options: frozenset[str] = frozenset(),
+    flag_options: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], str | None]:
+    """用 shlex 解析参数，拒绝重复、空值和未声明选项。"""
+    try:
+        tokens = shlex.split(args_text)
+    except ValueError as exc:
+        return {}, f"参数解析失败: {exc}"
+    options: dict[str, Any] = {}
+    positional: list[str] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token.startswith("--"):
+            if token not in value_options and token not in flag_options:
+                return {}, f"未知参数: {token}"
+            if token in options:
+                return {}, f"重复参数: {token}"
+            if token in value_options:
+                if i + 1 >= len(tokens) or tokens[i + 1].startswith("--"):
+                    return {}, f"{token} 需要指定值"
+                value = tokens[i + 1].strip()
+                if not value:
+                    return {}, f"{token} 的值不能为空"
+                options[token] = value
+                i += 1
+            else:
+                options[token] = True
+        else:
+            positional.append(token)
+        i += 1
+    return {"options": options, "positional": " ".join(positional).strip()}, None
+
+
+def _strict_str(value: Any, name: str) -> tuple[str | None, str | None]:
+    """严格校验工具字符串参数，拒绝非字符串与纯空白值。"""
+    if not isinstance(value, str):
+        return None, f"Error: {name} must be a string, got '{type(value).__name__}'"
+    if value and not value.strip():
+        return None, f"Error: {name} is required"
+    return value.strip(), None
+
+
+def _parse_importance(raw: str | None) -> tuple[int | None, str | None]:
+    """严格解析 1..5 整数重要度。"""
+    if raw is None:
+        return None, None
+    text = raw.strip()
+    try:
+        value = int(text)
+    except ValueError:
+        return None, f"重要度必须是 1 到 5 的整数，收到 '{raw}'"
+    if str(value) != text or not 1 <= value <= 5:
+        return None, f"重要度必须是 1 到 5 的整数，收到 '{raw}'"
+    return value, None
+
+
+def _format_option_args(options: dict[str, Any]) -> str:
+    parts = [
+        f"{flag} {shlex.quote(value)}"
+        for flag, value in options.items()
+        if isinstance(value, str)
+    ]
+    parts.extend(flag for flag, value in options.items() if value is True)
+    return " ".join(parts)
+
+
+def _normalize_query_user_id(event: AstrMessageEvent, raw_user: str) -> str:
+    """把当前平台原始 ID 规范为归属 ID；仅识别完整当前前缀，不跨实例路由。"""
+    platform_id = event.get_platform_id()
+    raw_id = _current_platform_raw_id(platform_id, raw_user, "用户 ID")
+    return build_user_id(platform_id, raw_id)
+
+
+def _parse_memory_query_args(
+    event: AstrMessageEvent, full_cmd: str
+) -> tuple[dict[str, Any], str | None]:
+    """解析 list/search 管理过滤项；任一管理过滤都要求管理员权限。"""
+    parsed, err = _parse_strict_options(
+        _parse_command_args(event, full_cmd),
+        value_options=_MEMORY_QUERY_VALUE_OPTIONS,
+        flag_options=_MEMORY_QUERY_FLAG_OPTIONS,
+    )
+    if err:
+        return {}, err
+    options = parsed["options"]
+    all_users = bool(options.get("--all", False))
+    if all_users and not event.is_admin():
+        return {}, "--all 标志需要管理员权限"
+    has_admin_filter = any(
+        key in options for key in ("--user", "--scope", "--domain", "--deprecated")
+    )
+    if has_admin_filter and not event.is_admin():
+        return {}, "该操作需要管理员权限"
+    filters: dict[str, Any] = {}
+    if "--scope" in options:
+        scope = options["--scope"].lower()
+        if scope not in ADMIN_MANAGED_SCOPES:
+            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+            return {}, f"无效作用域: {options['--scope']}（合法值: {valid}）"
+        filters["memory_scope"] = scope
+    if "--domain" in options:
+        domain = options["--domain"].lower()
+        if domain not in VALID_TOOL_DOMAINS:
+            valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
+            return {}, f"无效域: {options['--domain']}（合法值: {valid}）"
+        filters["domain"] = domain
+    if "--user" in options:
+        try:
+            filters["owner_user_id"] = _normalize_query_user_id(
+                event, options["--user"]
+            )
+        except ValueError as exc:
+            return {}, str(exc)
+    if options.get("--deprecated"):
+        filters["deprecated"] = True
+    return (
+        {
+            "all_users": all_users,
+            "has_admin_filter": has_admin_filter,
+            "filters": filters,
+            "filter_args": _format_option_args(options),
+            "positional": parsed["positional"],
+        },
+        None,
+    )
+
+
+def _format_memory_detail(detail: dict[str, Any]) -> str:
+    """把 get_memory_detail 结果渲染为完整正文、元数据与双向一跳关联。"""
+    memory = detail["memory"]
+    raw_meta = memory.get("metadata") or {}
+    meta = MemoryMetadata.from_dict(raw_meta)
+    lines = [
+        "[记忆详情]",
+        f"  URI: {meta.uri}",
+        f"  状态: {'已废弃' if meta.deprecated else '活跃'}",
+        f"  类型: {raw_meta.get('memory_type') or meta.memory_type}",
+        f"  废弃时间: {raw_meta.get('deprecated_at') or 'N/A'}",
+        f"  作用域: {meta.memory_scope}",
+        f"  域: {meta.domain or 'unknown'}",
+        f"  归属: {memory_owner_label(meta)}",
+        f"  重要度: {meta.importance}",
+        f"  召回次数: {meta.recall_count}",
+        f"  触发条件: {meta.disclosure or '无'}",
+        f"  创建时间: {raw_meta.get('created_at') or 'N/A'}",
+        f"  更新时间: {raw_meta.get('updated_at') or 'N/A'}",
+        f"  最后召回: {raw_meta.get('last_recalled_at') or 'N/A'}",
+        f"  正文:\n{memory.get('content') or ''}",
+    ]
+    for title, key in (("出边关联", "outgoing"), ("入边关联", "incoming")):
+        lines.append(f"{title}:")
+        edges = detail[key]
+        if not edges:
+            lines.append("  无")
+        for edge in edges:
+            line = (
+                f"  - {edge['peer_uri']} | {edge['relation_type']}"
+                f" | 置信度: {edge['confidence']:.2f}"
+            )
+            if edge["peer_deprecated"]:
+                line += " | 已废弃"
+            if edge["reason"]:
+                line += f" | {edge['reason']}"
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def _ensure_initialized(memory_mgr: MemoryManager | None) -> str | None:
     """检查记忆管理器是否就绪，返回错误消息或 None"""
     if not memory_mgr:
@@ -609,6 +803,17 @@ def _get_confirmation_waiters(plugin: Any) -> set[SessionWaiter]:
         waiters = set()
         setattr(plugin, "_confirmation_waiters", waiters)
     return waiters
+
+
+def _review_item_fingerprint(item: dict[str, Any]) -> str:
+    """计算待审项 ID 与操作的规范化指纹，用于批量审批前复核状态。"""
+    raw = json.dumps(
+        {"id": item.get("id"), "op": item.get("op")},
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 _SUBAGENT_RESULTS_REMINDER_RE = re.compile(
@@ -1185,6 +1390,7 @@ class MemoryPlugin(Star):
             config=self.config,
             kv_put=self.put_kv_data,
             kv_get=self.get_kv_data,
+            review_lock=self._review_lock,
         )
         await self._scheduler.start()
 
@@ -1966,7 +2172,7 @@ class MemoryPlugin(Star):
             }
 
     async def _gate_tool_content(
-        self, event: AstrMessageEvent, content: str
+        self, event: AstrMessageEvent, content: str, disclosure: str = ""
     ) -> str | None:
         """memory_store 与 memory_update 工具的准入闸门；返回错误文案或 None（放行）。"""
         provider_id = await self._get_llm_provider_id(event)
@@ -1978,8 +2184,11 @@ class MemoryPlugin(Star):
                 if provider_id
                 else None
             )
+            gate_content = (
+                f"{content}\n触发条件: {disclosure}" if disclosure else content
+            )
             outcomes = await gate.evaluate(
-                [GateCandidate(candidate_id="tool", content=content)],
+                [GateCandidate(candidate_id="tool", content=gate_content)],
                 chat_judge=judge,
             )
             outcome = outcomes.get("tool")
@@ -2006,18 +2215,16 @@ class MemoryPlugin(Star):
 
     @memory_group.command("list")
     async def cmd_list(self, event: AstrMessageEvent):
-        """列出记忆 /memory list [--all] [页码]"""
+        """列出记忆 /memory list [--all] [页码]；管理员可加 --user/--scope/--domain/--deprecated"""
         if err := _ensure_initialized(self.memory_mgr):
             yield event.plain_result(err)
             return
-        args = _parse_memory_flags(_parse_command_args(event, "memory list"))
-        if err := _validate_command(event, args, cmd_name="list", allow_all=True):
+        spec, err = _parse_memory_query_args(event, "memory list")
+        if err:
             yield event.plain_result(err)
             return
-        all_users = args["all"]
-        # 解析页码
         page = 1
-        positional = args["positional"]
+        positional = spec["positional"]
         if positional:
             try:
                 page = int(positional)
@@ -2028,6 +2235,23 @@ class MemoryPlugin(Star):
                 yield event.plain_result("页码必须是正整数")
                 return
         page_size = 10
+        cmd_prefix = self._get_cmd_prefix(event.unified_msg_origin)
+        if spec["has_admin_filter"]:
+            memories, total = await self.memory_mgr.query_memories_admin(
+                event, filters=spec["filters"], page=page, page_size=page_size
+            )
+            result = format_memory_for_user(
+                memories,
+                page=page,
+                total=total,
+                page_size=page_size,
+                cmd_prefix=cmd_prefix,
+                filter_args=spec["filter_args"],
+                management=True,
+            )
+            yield event.plain_result(f"[管理记忆]\n{result}")
+            return
+        all_users = spec["all_users"]
         memories, total, truncated = await self.memory_mgr.list_memories(
             event, page=page, page_size=page_size, all_users=all_users
         )
@@ -2038,7 +2262,7 @@ class MemoryPlugin(Star):
             total=total,
             page_size=page_size,
             all_mode=all_users,
-            cmd_prefix=self._get_cmd_prefix(event.unified_msg_origin),
+            cmd_prefix=cmd_prefix,
         )
         if truncated:
             result += (
@@ -2048,19 +2272,35 @@ class MemoryPlugin(Star):
 
     @memory_group.command("search")
     async def cmd_search(self, event: AstrMessageEvent):
-        """搜索记忆 /memory search [--all] <关键词>"""
+        """搜索记忆 /memory search [--all] <关键词>；管理员可加 --user/--scope/--domain/--deprecated"""
         if err := _ensure_initialized(self.memory_mgr):
             yield event.plain_result(err)
             return
-        args = _parse_memory_flags(_parse_command_args(event, "memory search"))
-        if err := _validate_command(event, args, cmd_name="search", allow_all=True):
+        spec, err = _parse_memory_query_args(event, "memory search")
+        if err:
             yield event.plain_result(err)
             return
-        all_users = args["all"]
-        query = args["positional"]
+        query = spec["positional"]
         if not query:
             yield event.plain_result("请提供搜索关键词")
             return
+        cmd_prefix = self._get_cmd_prefix(event.unified_msg_origin)
+        if spec["has_admin_filter"]:
+            memories, total = await self.memory_mgr.query_memories_admin(
+                event, filters=spec["filters"], page=1, page_size=20, keyword=query
+            )
+            result = format_memory_for_user(
+                memories,
+                total=len(memories),
+                page_size=max(1, len(memories)),
+                cmd_prefix=cmd_prefix,
+                management=True,
+            )
+            if total > len(memories):
+                result += f"\n\n提示: 命中 {total} 条，仅显示前 {len(memories)} 条，请补充过滤条件。"
+            yield event.plain_result(f"[管理搜索]\n{result}")
+            return
+        all_users = spec["all_users"]
         memories = await self.memory_mgr.recall_memories(
             event, query, all_users=all_users, source="command_search"
         )
@@ -2069,9 +2309,183 @@ class MemoryPlugin(Star):
             memories,
             total=len(memories),
             page_size=max(1, len(memories)),
-            cmd_prefix=self._get_cmd_prefix(event.unified_msg_origin),
+            cmd_prefix=cmd_prefix,
         )
         yield event.plain_result(f"[{scope}搜索]\n{result}")
+
+    @memory_group.command("show")
+    async def cmd_show(self, event: AstrMessageEvent):
+        """查看记忆完整详情与双向一跳关联 /memory show <uri>"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(_parse_command_args(event, "memory show"))
+        if err:
+            yield event.plain_result(err)
+            return
+        uri = parsed["positional"]
+        if not uri or len(uri.split()) > 1:
+            yield event.plain_result("请提供单个记忆 URI，用法: /memory show <uri>")
+            return
+        detail = await self.memory_mgr.get_memory_detail(event, uri)
+        if detail is None:
+            yield event.plain_result(f"未找到或无权限查看记忆: {uri}")
+            return
+        yield event.plain_result(_format_memory_detail(detail))
+
+    @memory_group.command("add")
+    async def cmd_add(self, event: AstrMessageEvent):
+        """新增记忆 /memory add <内容> [--scope ... --type ... --importance 1..5 --user ID --disclosure ...]"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(
+            _parse_command_args(event, "memory add"),
+            value_options=_MEMORY_ADD_VALUE_OPTIONS,
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        options = parsed["options"]
+        content = _sanitize_memory_content(parsed["positional"])
+        if not content:
+            yield event.plain_result("请提供记忆内容")
+            return
+        scope = options.get("--scope", MemoryScope.PERSONAL).lower()
+        if scope not in ADMIN_MANAGED_SCOPES:
+            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+            yield event.plain_result(f"无效作用域: {scope}（合法值: {valid}）")
+            return
+        if scope != MemoryScope.PERSONAL and not event.is_admin():
+            yield event.plain_result("该操作需要管理员权限")
+            return
+        if "--user" in options and (
+            not event.is_admin() or scope != MemoryScope.PERSONAL
+        ):
+            yield event.plain_result("--user 仅支持管理员新增 personal 记忆")
+            return
+        mem_type = options.get("--type", "fact").lower()
+        if mem_type not in ALLOWED_MEMORY_TYPES:
+            valid = ", ".join(sorted(ALLOWED_MEMORY_TYPES))
+            yield event.plain_result(f"无效类型: {mem_type}（合法值: {valid}）")
+            return
+        importance, err = _parse_importance(options.get("--importance"))
+        if err:
+            yield event.plain_result(err)
+            return
+        disclosure = _sanitize_memory_content(options.get("--disclosure", ""))[:200]
+        if not event.is_admin():
+            if gate_err := await self._gate_tool_content(event, content, disclosure):
+                yield event.plain_result(gate_err)
+                return
+        uri, err = await self.memory_mgr.add_managed_memory(
+            event,
+            content=content,
+            memory_scope=scope,
+            domain=normalize_domain(mem_type),
+            importance=importance,
+            disclosure=disclosure,
+            owner_id=options.get("--user", ""),
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        yield event.plain_result(f"已新增记忆: {uri}")
+
+    @memory_group.command("edit")
+    async def cmd_edit(self, event: AstrMessageEvent):
+        """原地编辑记忆 /memory edit <URI> [--content ... --disclosure ... --importance 1..5 --scope ... --domain ...]"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(
+            _parse_command_args(event, "memory edit"),
+            value_options=_MEMORY_EDIT_VALUE_OPTIONS,
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        uri = parsed["positional"]
+        if not uri or len(uri.split()) > 1:
+            yield event.plain_result("用法: /memory edit <URI> [选项]")
+            return
+        try:
+            MemoryURI.parse(uri)
+        except ValueError as exc:
+            yield event.plain_result(f"无效记忆 URI: {exc}")
+            return
+        options = parsed["options"]
+        content = (
+            _sanitize_memory_content(options["--content"])
+            if "--content" in options
+            else None
+        )
+        if content == "":
+            yield event.plain_result("正文不能为空")
+            return
+        disclosure = (
+            _sanitize_memory_content(options["--disclosure"])[:200]
+            if "--disclosure" in options
+            else None
+        )
+        importance, err = _parse_importance(options.get("--importance"))
+        if err:
+            yield event.plain_result(err)
+            return
+        scope = options.get("--scope", "").lower() or None
+        domain = options.get("--domain", "").lower() or None
+        if scope and not event.is_admin():
+            yield event.plain_result("修改作用域需要管理员权限")
+            return
+        if domain and not event.is_admin():
+            yield event.plain_result("修改记忆域需要管理员权限")
+            return
+        gate = (
+            None
+            if event.is_admin()
+            else lambda text, disc: self._gate_tool_content(event, text, disc)
+        )
+        updated_uri, err = await self.memory_mgr.edit_managed_memory(
+            event,
+            uri,
+            content=content,
+            disclosure=disclosure,
+            importance=importance,
+            memory_scope=scope,
+            domain=domain,
+            gate=gate,
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        yield event.plain_result(f"已更新记忆: {updated_uri}")
+
+    @memory_group.command("restore")
+    async def cmd_restore(self, event: AstrMessageEvent):
+        """恢复废弃记忆 /memory restore <URI>"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
+        parsed, err = _parse_strict_options(
+            _parse_command_args(event, "memory restore")
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        uri = parsed["positional"]
+        if not uri or len(uri.split()) > 1:
+            yield event.plain_result("用法: /memory restore <URI>")
+            return
+        try:
+            MemoryURI.parse(uri)
+        except ValueError as exc:
+            yield event.plain_result(f"无效记忆 URI: {exc}")
+            return
+        ok, err = await self.memory_mgr.restore_memory(event, uri)
+        if err:
+            yield event.plain_result(err)
+            return
+        yield event.plain_result(f"已恢复记忆: {uri}")
 
     @memory_group.command("stats")
     async def cmd_stats(self, event: AstrMessageEvent):
@@ -2085,17 +2499,56 @@ class MemoryPlugin(Star):
         ):
             yield event.plain_result(err)
             return
-        all_users = args["all"]
+        yield event.plain_result(
+            await self._memory_stats_text(event, all_users=args["all"])
+        )
+
+    async def _memory_stats_text(
+        self, event: AstrMessageEvent, *, all_users: bool = False
+    ) -> str:
+        """生成个人或全局统计文本；全局模式读取插件 KV 中待审与溢出条目。"""
+        if all_users and not event.is_admin():
+            return "该操作需要管理员权限"
         stats = await self.memory_mgr.get_memory_stats(event, all_users=all_users)
         scope = "全局" if all_users else "个人"
-        result = (
-            f"[{scope}记忆统计]\n"
-            f"  总数: {stats['total']}\n"
-            f"  永久记忆: {stats['permanent']}\n"
-            f"  普通记忆: {stats['normal']}\n"
-            f"  历史已压缩: {stats['compressed']}"
-        )
-        yield event.plain_result(result)
+        lines = [
+            f"[{scope}记忆统计]",
+            f"  总数: {stats['total']}",
+            f"  永久记忆: {stats['permanent']}",
+            f"  普通记忆: {stats['normal']}",
+            f"  历史已压缩: {stats['compressed']}",
+        ]
+        if all_users:
+            admin_stats = await self.memory_mgr.get_admin_memory_stats()
+            pending = 0
+            queue = await self.get_kv_data("maintenance_pending_review", None)
+            if isinstance(queue, list):
+                pending = sum(
+                    1
+                    for item in queue
+                    if isinstance(item, dict) and item.get("status") == "pending"
+                )
+            overflow = 0
+            overflow_items = await self.get_kv_data(
+                "maintenance_pending_review_overflow", None
+            )
+            if isinstance(overflow_items, list):
+                overflow = sum(
+                    1
+                    for item in overflow_items
+                    if isinstance(item, dict) and isinstance(item.get("op"), dict)
+                )
+            lines.extend(
+                [
+                    f"  已废弃: {admin_stats['deprecated']}",
+                    f"  关联边: {admin_stats['links']}",
+                    f"  待审: {pending + overflow}（含溢出）",
+                    f"  待审溢出: {overflow}",
+                    f"  缓冲待提取: {admin_stats['inbox_backlog']}",
+                    f"  最老缓冲时间: {admin_stats['inbox_oldest_at'] or '无'}",
+                ]
+            )
+        return "\n".join(lines)
 
     @memory_group.command("test")
     async def cmd_test(self, event: AstrMessageEvent):
@@ -2141,6 +2594,24 @@ class MemoryPlugin(Star):
             )
             return
         yield event.plain_result(await self._run_maintenance_test(stage))
+
+    @memory_group.command("run")
+    async def cmd_run(self, event: AstrMessageEvent):
+        """真实执行后台阶段（管理员） /memory run <purge|extract|organizer|analyst|reviewer|cycle>"""
+        if not event.is_admin():
+            yield event.plain_result("该操作需要管理员权限")
+            return
+        parsed, err = _parse_strict_options(_parse_command_args(event, "memory run"))
+        if err:
+            yield event.plain_result(err)
+            return
+        stage = parsed["positional"]
+        if not stage or len(stage.split()) > 1:
+            yield event.plain_result(
+                "用法: /memory run <purge|extract|organizer|analyst|reviewer|cycle>"
+            )
+            return
+        yield event.plain_result(await self._run_maintenance_stage(event, stage))
 
     @memory_group.command("forget")
     async def cmd_forget(self, event: AstrMessageEvent):
@@ -2973,6 +3444,8 @@ class MemoryPlugin(Star):
                 pruned_overflow += 1
                 continue
             kept_overflow.append(entry)
+        if pruned_overflow:
+            overflow[:] = kept_overflow
 
         if pruned_queue or pruned_overflow:
             logger.info(
@@ -3086,7 +3559,7 @@ class MemoryPlugin(Star):
 
     @memory_group.command("review")
     async def cmd_review(self, event: AstrMessageEvent):
-        """争议审查 /memory review [list|detail|approve|reject|clear] [id]"""
+        """争议审查 /memory review [list|detail [id]|approve <id>|reject <id>|approve-all|clear]"""
         if not event.is_admin():
             yield event.plain_result("仅管理员可用")
             return
@@ -3132,6 +3605,7 @@ class MemoryPlugin(Star):
                 )
             lines.append("\n/memory review detail <id> 查看详情")
             lines.append("/memory review approve <id> 批准")
+            lines.append("/memory review approve-all 全部批准")
             lines.append("/memory review reject <id> 废案")
             lines.append("/memory review clear 清空")
             text = "\n".join(lines)
@@ -3216,19 +3690,21 @@ class MemoryPlugin(Star):
                 _resolved,
             ) = await self._decide_review_item(action, target_id)
             yield event.plain_result(feedback)
+        elif action == "approve-all":
+            if len(args) > 1:
+                yield event.plain_result("用法: /memory review approve-all")
+                return
+            async for chunk in self._approve_all_pending_review(event):
+                yield chunk
         else:
             yield event.plain_result(
-                "用法: /memory review [list|detail [id]|approve <id>|reject <id>|clear]"
+                "用法: /memory review [list|detail [id]|approve <id>|reject <id>|approve-all|clear]"
             )
 
     async def _decide_review_item(
         self, action: str, target_id: int
     ) -> tuple[str, list[dict[str, Any]], int | None, int, dict[str, dict[str, Any]]]:
-        """裁决一条待审项，返回 (反馈文本, 最新待审列表, 建议下一选中 ID, 溢出数, 已解析记忆)。
-
-        approve 复用 runner.execute_approved，与后台周期阶段互斥；
-        引用记忆已删除或已废弃时自动标记 expired 移出待审，其余执行失败保留 pending 可重试。
-        """
+        """裁决一条待审项；approve 复用 runner.execute_approved，失败保留待审可重试。"""
         async with self._review_lock:
             queue = await self.get_kv_data("maintenance_pending_review", None) or []
             overflow = (
@@ -3239,39 +3715,78 @@ class MemoryPlugin(Star):
                 queue = []
             if not isinstance(overflow, list):
                 overflow = []
-            pending = [
+            return await self._decide_review_item_locked(
+                action, target_id, queue, overflow
+            )
+
+    async def _decide_review_item_locked(
+        self,
+        action: str,
+        target_id: int,
+        queue: list[dict[str, Any]],
+        overflow: list[dict[str, Any]],
+    ) -> tuple[str, list[dict[str, Any]], int | None, int, dict[str, dict[str, Any]]]:
+        """在已持有 _review_lock 时裁决单条待审项，供单条与 approve-all 复用。"""
+        pending = [
+            q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+        ]
+        found = next((q for q in pending if q.get("id") == target_id), None)
+        if found is None:
+            (
+                kept_overflow,
+                resolved,
+                pruned_queue,
+                pruned_overflow,
+            ) = await self._prune_stale_review_locked(queue, overflow)
+            if pruned_queue:
+                await self.put_kv_data("maintenance_pending_review", queue)
+            if pruned_overflow:
+                await self.put_kv_data(
+                    "maintenance_pending_review_overflow", kept_overflow
+                )
+            remaining = [
                 q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
             ]
-            found = next((q for q in pending if q.get("id") == target_id), None)
-            if found is None:
-                (
-                    kept_overflow,
-                    resolved,
-                    pruned_queue,
-                    pruned_overflow,
-                ) = await self._prune_stale_review_locked(queue, overflow)
-                if pruned_queue:
-                    await self.put_kv_data("maintenance_pending_review", queue)
-                if pruned_overflow:
-                    await self.put_kv_data(
-                        "maintenance_pending_review_overflow", kept_overflow
-                    )
-                remaining = [
-                    q
-                    for q in queue
-                    if isinstance(q, dict) and q.get("status") == "pending"
-                ]
-                fallback_id = remaining[0].get("id") if remaining else None
-                return (
-                    f"未找到待审项 #{target_id}（可能已被处理）",
-                    remaining,
-                    fallback_id,
-                    len(kept_overflow),
-                    resolved,
-                )
+            fallback_id = remaining[0].get("id") if remaining else None
+            return (
+                f"未找到待审项 #{target_id}（可能已被处理）",
+                remaining,
+                fallback_id,
+                len(kept_overflow),
+                resolved,
+            )
 
-            if action == "reject":
-                found["status"] = "rejected"
+        if action == "reject":
+            found["status"] = "rejected"
+            (
+                kept_overflow,
+                resolved,
+                _pruned_queue,
+                pruned_overflow,
+            ) = await self._prune_stale_review_locked(queue, overflow)
+            await self.put_kv_data("maintenance_pending_review", queue)
+            if pruned_overflow:
+                await self.put_kv_data(
+                    "maintenance_pending_review_overflow", kept_overflow
+                )
+            remaining = [
+                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+            ]
+            next_id = _next_review_selection(pending, target_id, remaining)
+            return (
+                f"🚫 #{target_id} 已废案",
+                remaining,
+                next_id,
+                len(kept_overflow),
+                resolved,
+            )
+
+        # 批准前先校验关联记忆是否仍有效，避免已删除/已废弃目标反复执行失败卡在待审队列
+        pre_resolved = await self._fetch_review_memories([found])
+        if pre_resolved is not None:
+            stale_reason = review_op_stale_reason(found.get("op"), pre_resolved)
+            if stale_reason:
+                found["status"] = "expired"
                 (
                     kept_overflow,
                     resolved,
@@ -3289,101 +3804,168 @@ class MemoryPlugin(Star):
                     if isinstance(q, dict) and q.get("status") == "pending"
                 ]
                 next_id = _next_review_selection(pending, target_id, remaining)
+                reason_text = (
+                    "已不存在" if stale_reason == "missing" else "已处于废弃状态"
+                )
                 return (
-                    f"🚫 #{target_id} 已废案",
+                    f"#{target_id} 引用的记忆{reason_text}，已自动清理",
                     remaining,
                     next_id,
                     len(kept_overflow),
                     resolved,
                 )
 
-            # 批准前先校验关联记忆是否仍有效，避免已删除/已废弃目标反复执行失败卡在待审队列
-            pre_resolved = await self._fetch_review_memories([found])
-            if pre_resolved is not None:
-                stale_reason = review_op_stale_reason(found.get("op"), pre_resolved)
-                if stale_reason:
-                    found["status"] = "expired"
-                    (
-                        kept_overflow,
-                        resolved,
-                        _pruned_queue,
-                        pruned_overflow,
-                    ) = await self._prune_stale_review_locked(queue, overflow)
-                    await self.put_kv_data("maintenance_pending_review", queue)
-                    if pruned_overflow:
-                        await self.put_kv_data(
-                            "maintenance_pending_review_overflow", kept_overflow
-                        )
-                    remaining = [
-                        q
-                        for q in queue
-                        if isinstance(q, dict) and q.get("status") == "pending"
-                    ]
-                    next_id = _next_review_selection(pending, target_id, remaining)
-                    reason_text = (
-                        "已不存在" if stale_reason == "missing" else "已处于废弃状态"
-                    )
-                    return (
-                        f"#{target_id} 引用的记忆{reason_text}，已自动清理",
-                        remaining,
-                        next_id,
-                        len(kept_overflow),
-                        resolved,
-                    )
-
-            runner = self._scheduler.runner if self._scheduler else None
-            if not runner:
-                resolved = await self._resolve_review_memories(pending)
-                return (
-                    f"⚠️ #{target_id} 调度器未运行，无法执行",
-                    pending,
-                    target_id,
-                    len(overflow),
-                    resolved,
-                )
-            try:
-                ok = await runner.execute_approved(found.get("op", {}))
-            except Exception as e:
-                resolved = await self._resolve_review_memories(pending)
-                return (
-                    f"⚠️ #{target_id} 执行异常: {e}",
-                    pending,
-                    target_id,
-                    len(overflow),
-                    resolved,
-                )
-            if not ok:
-                resolved = await self._resolve_review_memories(pending)
-                return (
-                    f"⚠️ #{target_id} 执行失败，条目保留待审可重试",
-                    pending,
-                    target_id,
-                    len(overflow),
-                    resolved,
-                )
-            found["status"] = "approved"
-            (
-                kept_overflow,
-                resolved,
-                _pruned_queue,
-                pruned_overflow,
-            ) = await self._prune_stale_review_locked(queue, overflow)
-            await self.put_kv_data("maintenance_pending_review", queue)
-            if pruned_overflow:
-                await self.put_kv_data(
-                    "maintenance_pending_review_overflow", kept_overflow
-                )
-            remaining = [
-                q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
-            ]
-            next_id = _next_review_selection(pending, target_id, remaining)
+        runner = self._scheduler.runner if self._scheduler else None
+        if not runner:
+            resolved = await self._resolve_review_memories(pending)
             return (
-                f"✅ #{target_id} 已批准并执行",
-                remaining,
-                next_id,
-                len(kept_overflow),
+                f"⚠️ #{target_id} 调度器未运行，无法执行",
+                pending,
+                target_id,
+                len(overflow),
                 resolved,
             )
+        try:
+            ok = await runner.execute_approved(found.get("op", {}))
+        except Exception as e:
+            resolved = await self._resolve_review_memories(pending)
+            return (
+                f"⚠️ #{target_id} 执行异常: {type(e).__name__}",
+                pending,
+                target_id,
+                len(overflow),
+                resolved,
+            )
+        if not ok:
+            resolved = await self._resolve_review_memories(pending)
+            return (
+                f"⚠️ #{target_id} 执行失败，条目保留待审可重试",
+                pending,
+                target_id,
+                len(overflow),
+                resolved,
+            )
+        found["status"] = "approved"
+        (
+            kept_overflow,
+            resolved,
+            _pruned_queue,
+            pruned_overflow,
+        ) = await self._prune_stale_review_locked(queue, overflow)
+        await self.put_kv_data("maintenance_pending_review", queue)
+        if pruned_overflow:
+            await self.put_kv_data("maintenance_pending_review_overflow", kept_overflow)
+        remaining = [
+            q for q in queue if isinstance(q, dict) and q.get("status") == "pending"
+        ]
+        next_id = _next_review_selection(pending, target_id, remaining)
+        return (
+            f"✅ #{target_id} 已批准并执行",
+            remaining,
+            next_id,
+            len(kept_overflow),
+            resolved,
+        )
+
+    async def _approve_all_pending_review(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[Any, None]:
+        """预览全量 pending 快照并确认后批量批准；不持锁等待，变化即拒绝。"""
+        if not event.is_admin():
+            yield event.plain_result("该操作需要管理员权限")
+            return
+        if self._scheduler is None:
+            yield event.plain_result("后台调度器未运行，无法执行审批")
+            return
+
+        def pending_snapshot(items: list[Any]) -> list[tuple[int, str]]:
+            return [
+                (item["id"], _review_item_fingerprint(item))
+                for item in items
+                if isinstance(item, dict)
+                and item.get("status") == "pending"
+                and isinstance(item.get("id"), int)
+            ]
+
+        async with self._review_lock:
+            queue = await self.get_kv_data("maintenance_pending_review", None) or []
+            if not isinstance(queue, list):
+                queue = []
+            snapshot = pending_snapshot(queue)
+        if not snapshot:
+            yield event.plain_result("当前无待审条目")
+            return
+        if len({item_id for item_id, _ in snapshot}) != len(snapshot):
+            yield event.plain_result("待审队列存在重复 ID，请先清理后再批量审批")
+            return
+        preview_lines = [
+            "[批量审批确认]",
+            f"  待审条目: {len(snapshot)} 条（不含溢出）",
+        ]
+        for item_id, _ in snapshot[:10]:
+            preview_lines.append(f"  - #{item_id}")
+        if len(snapshot) > 10:
+            preview_lines.append(f"  - 其余 {len(snapshot) - 10} 条")
+        preview_lines.append(
+            f"  请在 {CONFIRMATION_TIMEOUT_SECONDS} 秒内发送“确认”执行，发送“取消”放弃"
+        )
+        yield event.plain_result("\n".join(preview_lines))
+
+        confirmation = await _wait_for_confirmation(
+            event, _get_confirmation_waiters(self)
+        )
+        if confirmation.status == "timeout":
+            yield event.plain_result("确认超时，操作未执行")
+            return
+        if confirmation.status == "busy":
+            yield event.plain_result("已有待确认操作，请先发送“确认”或“取消”")
+            return
+        if confirmation.status != "confirmed":
+            yield event.plain_result("操作已取消，未审批任何条目")
+            return
+        if not (confirmation.event and confirmation.event.is_admin()):
+            yield event.plain_result("该操作需要管理员权限")
+            return
+
+        async with self._review_lock:
+            queue = await self.get_kv_data("maintenance_pending_review", None) or []
+            overflow = (
+                await self.get_kv_data("maintenance_pending_review_overflow", None)
+                or []
+            )
+            if not isinstance(queue, list):
+                queue = []
+            if not isinstance(overflow, list):
+                overflow = []
+            current_snapshot = pending_snapshot(queue)
+            if (
+                len({item_id for item_id, _ in current_snapshot})
+                != len(current_snapshot)
+                or current_snapshot != snapshot
+            ):
+                result_text = "待审队列已变化，请重新预览确认"
+            else:
+                for item_id, _ in snapshot:
+                    await self._decide_review_item_locked(
+                        "approve", item_id, queue, overflow
+                    )
+                final_status = {
+                    item["id"]: item.get("status")
+                    for item in queue
+                    if isinstance(item, dict) and isinstance(item.get("id"), int)
+                }
+                approved = sum(
+                    final_status.get(item_id) == "approved" for item_id, _ in snapshot
+                )
+                failed = sum(
+                    final_status.get(item_id) == "pending" for item_id, _ in snapshot
+                )
+                invalidated = len(snapshot) - approved - failed
+                result_text = (
+                    f"批量审批完成: 成功 {approved}，失效 {invalidated}，"
+                    f"失败 {failed}（保留待审）"
+                )
+        yield event.plain_result(result_text)
 
     @staticmethod
     def _parse_optional_review_id(data: Any) -> int | None:
@@ -3892,6 +4474,82 @@ class MemoryPlugin(Star):
         )
         return "\n".join(report)
 
+    async def _run_maintenance_stage(self, event: AstrMessageEvent, stage: str) -> str:
+        """管理员真实执行指定后台阶段，供命令与管理员工具复用。"""
+        if not event.is_admin():
+            return "该操作需要管理员权限"
+        if err := _ensure_initialized(self.memory_mgr):
+            return err
+        normalized = stage.strip().lower()
+        if normalized not in VALID_RUN_STAGES:
+            valid = ", ".join(sorted(VALID_RUN_STAGES))
+            return f"无效阶段: {stage}（合法值: {valid}）"
+        if self.memory_mgr.is_rebuilding:
+            return "记忆重建进行中，请稍后重试"
+        if self._scheduler is None:
+            await self._start_scheduler()
+        if self._scheduler is None:
+            return "后台调度器不可用，请检查知识库连接"
+        runner = self._scheduler.runner
+        if runner._running:
+            return "后台整理任务正在运行，请稍后重试"
+        try:
+            report = await runner.run_cycle(stage=normalized)
+        except Exception as exc:
+            busy = runner._running
+            logger.warning(
+                "[简单长期记忆] 手动阶段执行失败: stage=%s, busy=%s, error_type=%s",
+                normalized,
+                busy,
+                type(exc).__name__,
+            )
+            if busy:
+                return "后台整理任务正在运行，请稍后重试"
+            return f"执行失败: {type(exc).__name__}"
+        return self._format_maintenance_run_report(normalized, report)
+
+    @staticmethod
+    def _format_maintenance_run_report(stage: str, report: MaintenanceReport) -> str:
+        """只回显执行计数、模型调用和阶段错误，不回显正文或异常内容。"""
+        lines = [f"[后台整理执行: {stage}]", "  模式: 真实写入"]
+        if report.purge_result:
+            lines.append(
+                f"  purge: 清理 {report.purge_result.get('purged', 0)}，"
+                f"关联清理 {report.purge_result.get('links_cleaned', 0)}，"
+                f"失败 {report.purge_result.get('failed', 0)}"
+            )
+        for name, manifest in (
+            ("extract", report.extract_manifest),
+            ("organizer", report.organizer_manifest),
+            ("analyst", report.analyst_manifest),
+        ):
+            if manifest is not None:
+                count = len(manifest.operations) if manifest.parsed else 0
+                parsed = "成功" if manifest.parsed else "失败"
+                lines.append(f"  {name}: 提案 {count}，解析 {parsed}")
+        if report.reviewer_verdicts or stage != "purge":
+            approved = sum(
+                v.get("verdict") == "approve" for v in report.reviewer_verdicts
+            )
+            rejected = sum(
+                v.get("verdict") == "reject" for v in report.reviewer_verdicts
+            )
+            lines.append(
+                f"  reviewer: 裁决 {len(report.reviewer_verdicts)}"
+                f"（通过 {approved}，拒绝 {rejected}）"
+            )
+        if stage != "purge":
+            lines.append(
+                f"  执行: 成功 {report.executed_ops}，"
+                f"跳过 {report.skipped_ops}，失败 {report.failed_ops}"
+            )
+            lines.append(
+                f"  模型调用: {report.llm_stats.get('calls', 0)}，"
+                f"错误 {report.llm_stats.get('errors', 0)}"
+            )
+        lines.append(f"  阶段错误: {report.stage_errors}")
+        return "\n".join(lines)
+
     async def _run_maintenance_test(self, stage: str) -> str:
         """运行后台阶段 dry-run，并只返回计数摘要。"""
         scheduler = self._scheduler
@@ -4183,7 +4841,7 @@ class MemoryPlugin(Star):
         if scope_lower == MemoryScope.GLOBAL:
             return (
                 "Error: scope 'global' is not allowed here. "
-                "Use the memory_store_global tool instead."
+                "Use the memory_admin_mutate tool instead."
             )
         if scope_lower not in VALID_TOOL_SCOPES:
             valid = ", ".join(sorted(VALID_TOOL_SCOPES))
@@ -4202,12 +4860,20 @@ class MemoryPlugin(Star):
             if parsed_umo.session_type != "group":
                 return "Error: scope 'group' can only be used in group chats"
 
+        content, err = _strict_str(content, "content")
+        if err:
+            return err
+        disclosure, err = _strict_str(disclosure, "disclosure")
+        if err:
+            return err
+
         content = _sanitize_memory_content(content)
         if not content:
             return "Invalid memory content"
+        disclosure = _sanitize_memory_content(disclosure)[:200] if disclosure else ""
 
         # 准入闸门：sanitize 后、入库前统一判定；失败 fail closed 不静默降级
-        gate_error = await self._gate_tool_content(event, content)
+        gate_error = await self._gate_tool_content(event, content, disclosure)
         if gate_error:
             return gate_error
 
@@ -4220,7 +4886,7 @@ class MemoryPlugin(Star):
             domain=domain,
             uri=uri,
             memory_type=MemoryType.NORMAL,
-            disclosure=_sanitize_memory_content(disclosure)[:200] if disclosure else "",
+            disclosure=disclosure,
             importance=importance_val,
             memory_scope=scope_lower,
         )
@@ -4231,261 +4897,540 @@ class MemoryPlugin(Star):
         self,
         event: AstrMessageEvent,
         uri: str,
-        content: str,
+        content: str = "",
         disclosure: str = "",
+        importance: float | None = None,
     ) -> str:
-        """Update an existing memory by URI, preserving its domain, importance and scope
+        """Update your own memory by URI; every update passes admission review
 
         Args:
-            uri(string): URI of the memory to update
-            content(string): new content to replace the old memory
+            uri(string): URI of your personal, group or conversation memory to update
+            content(string): optional new content to replace the old memory
             disclosure(string): optional new condition description for triggering recall
+            importance(number): optional importance weight between 0.0 and 1.0 (mapped to 1-5)
         """
         if not self.memory_mgr:
             return "Memory plugin not initialized"
-
         if not uri or not uri.strip():
             return "Error: uri is required"
+        importance_val: int | None = None
+        if importance is not None:
+            if isinstance(importance, bool) or not isinstance(importance, (int, float)):
+                return f"Error: importance must be a number between 0.0 and 1.0, got '{importance}'"
+            try:
+                weight = float(importance)
+            except (TypeError, ValueError, OverflowError):
+                return f"Error: importance must be a number between 0.0 and 1.0, got '{importance}'"
+            if not math.isfinite(weight) or not 0.0 <= weight <= 1.0:
+                return (
+                    f"Error: importance must be between 0.0 and 1.0, got '{importance}'"
+                )
+            importance_val = 1 + int(weight * 4 + 0.5)
+        content, err = _strict_str(content, "content")
+        if err:
+            return err
+        disclosure, err = _strict_str(disclosure, "disclosure")
+        if err:
+            return err
 
-        # 查找旧记忆（按 user_id 隔离，找不到或不属于自己都报错）
-        old_memory = await self.memory_mgr.get_memory_by_uri(
-            event, uri.strip(), all_users=event.is_admin()
+        uri = uri.strip()
+        records = await self.memory_mgr.get_memories_by_uris(
+            [uri], include_deprecated=True
         )
-        if not old_memory:
+        old_memory = records.get(uri)
+        if old_memory is None:
+            return f"Error: memory not found or not yours: {uri}"
+        old_meta = old_memory.get("metadata", {})
+        if old_meta.get("deprecated") or not self.memory_mgr._can_user_mutate_owned(
+            event, old_meta
+        ):
             return f"Error: memory not found or not yours: {uri}"
 
-        old_meta = old_memory.get("metadata", {})
-
-        target_user_id = old_meta.get("owner_user_id") or old_meta.get("user_id")
-        if err := authorize_memory_mutation(event, target_user_id=target_user_id):
-            return f"Error: {err}"
-
-        # global 记忆仅允许管理员通过此工具修改
-        if old_meta.get("memory_scope") == MemoryScope.GLOBAL and not event.is_admin():
-            return "Error: global memories can only be updated by administrators."
-
-        content = _sanitize_memory_content(content)
-        if not content:
+        new_content = _sanitize_memory_content(content) if content else ""
+        if content and not new_content:
             return "Invalid memory content"
-
-        gate_error = await self._gate_tool_content(event, content)
-        if gate_error:
-            return gate_error
-
-        # 使用 replace_memory 保留完整原始 metadata（租户/作用域/归属/关联）
+        if not content and not disclosure and importance_val is None:
+            return "Error: nothing to update"
+        final_content = new_content or str(old_memory["content"])
         new_disclosure = (
             _sanitize_memory_content(disclosure)[:200] if disclosure else None
         )
+        final_disclosure = (
+            new_disclosure
+            if new_disclosure is not None
+            else str(old_meta.get("disclosure") or "")
+        )
+        gate_error = await self._gate_tool_content(
+            event, final_content, final_disclosure
+        )
+        if gate_error:
+            return gate_error
         try:
             new_uri = await self.memory_mgr.replace_memory(
                 old_metadata=old_meta,
-                new_content=content,
+                new_content=final_content,
                 new_disclosure=new_disclosure,
                 updated_by="admin" if event.is_admin() else "user",
+                metadata_updates=(
+                    {"importance": importance_val}
+                    if importance_val is not None
+                    else None
+                ),
             )
         except Exception as e:
-            return f"Error: failed to update memory: {e}"
-
+            return f"Error: failed to update memory: {type(e).__name__}"
         return f"Memory updated: {uri} -> {new_uri}"
 
-    @filter.llm_tool(name="memory_store_global")
-    async def tool_store_global(
-        self,
-        event: AstrMessageEvent,
-        content: str,
-        memory_type: str = "fact",
-        disclosure: str = "",
-    ) -> str:
-        """Store a global long-term memory visible to all chats.
-
-        Only use this when the current user is an admin and explicitly asks to
-        add a global memory, global rule, shared fact, or bot-wide preference.
-
-        Args:
-            content(string): global content to remember for all users/chats
-            memory_type(string): memory type (fact/preference/event/context)
-            disclosure(string): condition description for triggering recall
-        """
-        if not self.config.get("enable_admin_tools", False):
-            return "Global memory tool is disabled in plugin config"
-
+    def _check_admin_tool_access(self, event: AstrMessageEvent) -> str | None:
+        """统一校验管理工具开关、管理员权限与插件初始化。"""
+        if self.config.get("enable_admin_tools") is not True:
+            return "Error: administrator memory tools are disabled in plugin config"
         if not event.is_admin():
-            return "Only administrators can store global memories"
+            return "Error: only administrators can use memory admin tools"
+        if err := _ensure_initialized(self.memory_mgr):
+            return f"Error: {err}"
+        return None
 
-        if not self.memory_mgr:
-            return "Memory plugin not initialized"
+    def _canonical_admin_owner_id(
+        self, event: AstrMessageEvent, scope: str, owner_id: str
+    ) -> str:
+        """按原工具严格匹配规范校验删除归属；global 不允许非空归属。"""
+        owner_id = owner_id.strip()
+        if scope == MemoryScope.GLOBAL:
+            if owner_id:
+                raise ValueError("owner_id must be empty for scope 'global'")
+            return ""
+        if not owner_id:
+            field = ADMIN_SCOPE_OWNER_FIELDS[scope]
+            raise ValueError(f"owner_id is required for scope '{scope}' ({field})")
+        if scope == MemoryScope.CONVERSATION and not UMOInfo.parse(owner_id).is_valid:
+            raise ValueError(f"invalid conversation UMO: '{owner_id}'")
+        return owner_id
 
-        # 参数校验
-        mem_type_lower = memory_type.lower().strip()
-        if mem_type_lower not in ALLOWED_MEMORY_TYPES:
-            valid = ", ".join(sorted(ALLOWED_MEMORY_TYPES))
-            return f"Error: invalid memory_type '{memory_type}'. Valid types: {valid}"
-
-        content = _sanitize_memory_content(content)
-        if not content:
-            return "Invalid memory content"
-
-        domain = normalize_domain(mem_type_lower)
-        uri = str(MemoryURI.generate(domain))
-
-        await self.memory_mgr.store_memory(
-            event=event,
-            content=content,
-            domain=domain,
-            uri=uri,
-            memory_type=MemoryType.PERMANENT,
-            disclosure=_sanitize_memory_content(disclosure)[:200] if disclosure else "",
-            importance=5,
-            memory_scope=MemoryScope.GLOBAL,
-            visibility="group",
-            subject="global",
-        )
-        return f"Global memory stored: {uri}"
-
-    @filter.llm_tool(name="memory_search_admin")
-    async def tool_search_admin(
+    def _build_admin_query_filters(
         self,
         event: AstrMessageEvent,
-        query: str,
+        user_id: str,
+        scope: str,
+        domain: str,
+        deprecated: bool,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """构造 search/list 共用的管理查询过滤器，拒绝非法范围。"""
+        filters: dict[str, Any] = {"deprecated": deprecated}
+        if scope:
+            scope_value = scope.lower()
+            if scope_value not in ADMIN_MANAGED_SCOPES:
+                valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+                return None, f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
+            filters["memory_scope"] = scope_value
+        if domain:
+            domain_value = domain.lower()
+            if domain_value not in VALID_TOOL_DOMAINS:
+                valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
+                return None, f"Error: invalid domain '{domain}'. Valid domains: {valid}"
+            filters["domain"] = domain_value
+        if user_id:
+            try:
+                filters["owner_user_id"] = _normalize_query_user_id(event, user_id)
+            except ValueError as exc:
+                return None, f"Error: {exc}"
+        return filters, None
+
+    @staticmethod
+    def _admin_targets_text(memories: list[dict[str, Any]]) -> str:
+        targets = []
+        for mem in memories:
+            raw_meta = mem.get("metadata") or {}
+            meta = MemoryMetadata.from_dict(raw_meta)
+            if not meta.uri:
+                continue
+            if meta.memory_scope == MemoryScope.GLOBAL:
+                owner_label = "global (omit owner_id)"
+            elif meta.memory_scope == MemoryScope.GROUP:
+                owner_label = str(raw_meta.get("owner_session_id") or meta.umo)
+            elif meta.memory_scope == MemoryScope.CONVERSATION:
+                owner_label = str(raw_meta.get("umo") or "")
+            else:
+                owner_label = str(
+                    raw_meta.get("owner_user_id")
+                    or meta.owner_user_id
+                    or (meta.owner_user_ids[0] if meta.owner_user_ids else "")
+                )
+            status = "deprecated" if meta.deprecated else "active"
+            targets.append(
+                f"- uri={meta.uri}; scope={meta.memory_scope}; "
+                f"owner_id={owner_label}; status={status}"
+            )
+        return "\n".join(dict.fromkeys(targets))
+
+    @filter.llm_tool(name="memory_admin_query")
+    async def tool_admin_query(
+        self,
+        event: AstrMessageEvent,
+        action: str = "",
+        query: str = "",
+        uri: str = "",
+        user_id: str = "",
         domain: str = "",
         scope: str = "",
+        deprecated: bool = False,
+        page: int = 1,
+        page_size: int = 10,
         top_k: int = 5,
     ) -> str:
-        """Search active memories across scopes for an administrator.
-
-        Use only for an administrator's explicit memory-management request.
+        """Query memories, details, stats or pending reviews for an administrator
 
         Args:
-            query(string): search keywords or question
-            domain(string): optional filter (user_profile/preferences/facts/events/context)
-            scope(string): optional exact scope (global/personal/group/conversation)
-            top_k(int): number of results, from 1 to 20
+            action(string): query action: search, list, detail, stats, review_list
+            query(string): keyword for search action
+            uri(string): exact memory URI for detail action
+            user_id(string): optional owner user ID filter (raw platform ID or platform_user_id)
+            domain(string): optional domain filter (user_profile/preferences/facts/events/context)
+            scope(string): optional scope filter (global/personal/group/conversation)
+            deprecated(boolean): set true to query deprecated memories instead of active ones
+            page(int): page number starting from 1 for list action
+            page_size(int): items per page from 1 to 50 for list action
+            top_k(int): number of search results from 1 to 20 for search action
         """
-        if not self.config.get("enable_admin_tools", False):
-            return "Administrator memory management tool is disabled in plugin config"
-        if not event.is_admin():
-            return "Only administrators can search memories across scopes"
-        if not self.memory_mgr:
-            return "Memory plugin not initialized"
-        query = _sanitize_memory_content(query)
-        if not query:
-            return "Error: query is required"
-        domain_filter: str | None = None
-        if domain:
-            domain_filter = domain.lower().strip()
-            if domain_filter not in VALID_TOOL_DOMAINS:
-                valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
-                return f"Error: invalid domain '{domain}'. Valid domains: {valid}"
-        scope_filter: str | None = None
-        if scope:
-            scope_filter = scope.lower().strip()
-            if scope_filter not in ADMIN_MANAGED_SCOPES:
-                valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
-                return f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
-        if isinstance(top_k, bool):
-            return f"Error: top_k must be an integer between 1 and 20, got '{top_k}'"
-        try:
-            top_k_value = int(top_k)
-        except (TypeError, ValueError):
-            return f"Error: top_k must be an integer between 1 and 20, got '{top_k}'"
-        if not 1 <= top_k_value <= 20:
-            return f"Error: top_k must be between 1 and 20, got {top_k_value}"
-        memories = await self.memory_mgr.recall_memories(
+        if access_err := self._check_admin_tool_access(event):
+            return access_err
+        action = action.strip().lower() if isinstance(action, str) else ""
+        if action not in {"search", "list", "detail", "stats", "review_list"}:
+            return "Error: invalid action. Valid actions: search, list, detail, stats, review_list"
+        strings: dict[str, str] = {}
+        for name, value in (
+            ("query", query),
+            ("uri", uri),
+            ("user_id", user_id),
+            ("domain", domain),
+            ("scope", scope),
+        ):
+            cleaned, err = _strict_str(value, name)
+            if err:
+                return err
+            strings[name] = cleaned
+        if not isinstance(deprecated, bool):
+            return f"Error: deprecated must be a boolean, got '{deprecated}'"
+        filters, filter_err = self._build_admin_query_filters(
             event,
-            query,
-            domain=domain_filter,
-            top_k=top_k_value,
-            all_users=True,
-            memory_scope=scope_filter,
-            bump=False,
-            source="tool_search_admin",
+            strings["user_id"],
+            strings["scope"],
+            strings["domain"],
+            deprecated,
         )
-        if not memories:
-            return "No active memories found"
-        result = format_memory_for_injection(
-            memories,
-            timezone_name=self._get_display_timezone(event.unified_msg_origin),
-            viewer_user_id=self._get_viewer_user_id(event),
-        )
-        targets = []
-        for memory in memories:
-            metadata = memory.get("metadata")
-            if not isinstance(metadata, dict) or not metadata.get("uri"):
-                continue
-            memory_scope = str(metadata.get("memory_scope", ""))
-            owner_field = ADMIN_SCOPE_OWNER_FIELDS.get(memory_scope, "")
-            owner_id = str(metadata.get(owner_field, "")) if owner_field else ""
-            targets.append(
-                f"- uri={metadata['uri']}; scope={memory_scope}; "
-                f"owner_id={owner_id or 'global'}"
-            )
-        targets_section = "\n".join(dict.fromkeys(targets))
-        return (
-            "<administrator_memory_management_results>\n"
-            f"Exact management targets:\n{targets_section}\n"
-            f"{result}\n</administrator_memory_management_results>"
-        )
+        if filter_err:
+            return filter_err
+        filters = filters or {}
 
-    @filter.llm_tool(name="memory_remove_admin")
-    async def tool_remove_admin(
+        if action == "search":
+            query_text = strings["query"]
+            if not query_text:
+                return "Error: query is required"
+            if isinstance(top_k, bool) or not isinstance(top_k, int):
+                return (
+                    f"Error: top_k must be an integer between 1 and 20, got '{top_k}'"
+                )
+            if not 1 <= top_k <= 20:
+                return f"Error: top_k must be between 1 and 20, got {top_k}"
+            if strings["user_id"] or deprecated:
+                memories, _ = await self.memory_mgr.query_memories_admin(
+                    event, filters=filters, page=1, page_size=top_k, keyword=query_text
+                )
+            else:
+                memories = await self.memory_mgr.recall_memories(
+                    event,
+                    query_text,
+                    domain=filters.get("domain"),
+                    top_k=top_k,
+                    all_users=True,
+                    memory_scope=filters.get("memory_scope"),
+                    bump=False,
+                    source="tool_admin_query",
+                )
+            if not memories:
+                return (
+                    "No deprecated memories found"
+                    if deprecated
+                    else "No active memories found"
+                )
+            targets = self._admin_targets_text(memories)
+            body = format_memory_for_injection(
+                memories,
+                timezone_name=self._get_display_timezone(event.unified_msg_origin),
+                viewer_user_id=self._get_viewer_user_id(event),
+            )
+            return (
+                "<administrator_memory_management_results>\n"
+                f"Exact management targets:\n{targets}\n"
+                f"{body}\n</administrator_memory_management_results>"
+            )
+
+        if action == "list":
+            if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+                return f"Error: page must be an integer >= 1, got '{page}'"
+            if (
+                isinstance(page_size, bool)
+                or not isinstance(page_size, int)
+                or not 1 <= page_size <= 50
+            ):
+                return f"Error: page_size must be an integer between 1 and 50, got '{page_size}'"
+            memories, total = await self.memory_mgr.query_memories_admin(
+                event, filters=filters, page=page, page_size=page_size
+            )
+            if not memories and total == 0:
+                return (
+                    "No active memories found"
+                    if not deprecated
+                    else "No deprecated memories found"
+                )
+            targets = self._admin_targets_text(memories)
+            listing = format_memory_for_user(
+                memories,
+                page=page,
+                total=total,
+                page_size=page_size,
+                management=True,
+                command="",
+            )
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            return (
+                f"Total: {total} (page {page}/{total_pages}, page_size {page_size})\n"
+                f"Exact management targets:\n{targets}\n{listing}"
+            )
+
+        if action == "detail":
+            uri = strings["uri"]
+            if not uri:
+                return "Error: uri is required"
+            try:
+                MemoryURI.parse(uri)
+            except ValueError as exc:
+                return f"Error: invalid memory URI '{uri}': {exc}"
+            detail = await self.memory_mgr.get_memory_detail(event, uri)
+            if detail is None:
+                return f"Error: memory not found: {uri}"
+            return _format_memory_detail(detail)
+
+        if action == "stats":
+            return await self._memory_stats_text(event, all_users=True)
+
+        (
+            pending,
+            overflow_count,
+            resolved,
+            _,
+        ) = await self._load_pending_review(prune_stale=False)
+        if not pending:
+            return f"No pending review items (overflow: {overflow_count})"
+        lines = [f"Pending review items ({len(pending)}, overflow: {overflow_count}):"]
+        for item in pending:
+            op = item.get("op") if isinstance(item.get("op"), dict) else {}
+            summary = review_item_summary(op, resolved)
+            reason = str(item.get("verdict_reason") or "").strip()
+            lines.append(
+                f"#{item.get('id')} [{item.get('op_type', '?')}] {summary} | {reason}".rstrip(
+                    " |"
+                )
+            )
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="memory_admin_mutate")
+    async def tool_admin_mutate(
         self,
         event: AstrMessageEvent,
-        uri: str,
-        scope: str,
+        action: str = "",
+        uri: str = "",
+        content: str = "",
+        scope: str = "",
         owner_id: str = "",
+        domain: str = "",
+        memory_type: str = "",
+        importance: int | None = None,
+        disclosure: str = "",
         confirm: str = "",
     ) -> str:
-        """Preview then remove one exact-scope memory target for an administrator.
+        """Store, update, delete or restore memories for an administrator
 
         Args:
-            uri(string): exact memory URI returned by memory_search_admin
-            scope(string): exact scope (global/personal/group/conversation)
-            owner_id(string): required owner_user_id, owner_session_id, or umo for non-global scopes
-            confirm(string): confirmation code from the removal preview
+            action(string): mutate action: store, update, delete, restore
+            uri(string): target URI for update, delete or restore
+            content(string): memory content for store or new content for update
+            scope(string): global, personal, group or conversation
+            owner_id(string): exact target user ID for personal, group ID, or full UMO for conversation
+            domain(string): optional domain (user_profile/preferences/facts/events/context)
+            memory_type(string): optional type for store (fact/preference/event/context)
+            importance(int): optional importance from 1 to 5 (default 3, or 5 for global)
+            disclosure(string): optional recall trigger description
+            confirm(string): confirmation code returned by delete preview
         """
-        if not self.config.get("enable_admin_tools", False):
-            return "Administrator memory management tool is disabled in plugin config"
-        if not event.is_admin():
-            return "Only administrators can remove memories across scopes"
-        if not self.memory_mgr:
-            return "Memory plugin not initialized"
-        uri = (uri or "").strip()
-        if not uri:
-            return "Error: uri is required"
+        if access_err := self._check_admin_tool_access(event):
+            return access_err
+        action = action.strip().lower() if isinstance(action, str) else ""
+        if action not in {"store", "update", "delete", "restore"}:
+            return (
+                "Error: invalid action. Valid actions: store, update, delete, restore"
+            )
+        strings: dict[str, str] = {}
+        for name, value in (
+            ("uri", uri),
+            ("content", content),
+            ("scope", scope),
+            ("owner_id", owner_id),
+            ("domain", domain),
+            ("memory_type", memory_type),
+            ("disclosure", disclosure),
+            ("confirm", confirm),
+        ):
+            cleaned, err = _strict_str(value, name)
+            if err:
+                return err
+            strings[name] = cleaned
+        if importance is not None and (
+            isinstance(importance, bool)
+            or not isinstance(importance, int)
+            or not 1 <= importance <= 5
+        ):
+            return f"Error: importance must be an integer between 1 and 5, got '{importance}'"
+        scope_value = strings["scope"].lower()
+        if scope_value and scope_value not in ADMIN_MANAGED_SCOPES:
+            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
+            return f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
+        domain_value = strings["domain"].lower()
+        if domain_value and domain_value not in VALID_TOOL_DOMAINS:
+            valid = ", ".join(sorted(VALID_TOOL_DOMAINS))
+            return f"Error: invalid domain '{domain}'. Valid domains: {valid}"
+        uri = strings["uri"]
+        content = strings["content"]
+        owner_id = strings["owner_id"]
+        memory_type = strings["memory_type"]
+        disclosure = strings["disclosure"]
+        confirm = strings["confirm"]
+
+        if action == "store":
+            if uri or confirm:
+                return "Error: store does not accept uri or confirm"
+            cleaned = _sanitize_memory_content(content)
+            if not cleaned:
+                return "Error: content is required for store"
+            mem_type = memory_type.lower()
+            if not mem_type:
+                mem_type = "fact"
+            if mem_type not in ALLOWED_MEMORY_TYPES:
+                valid = ", ".join(sorted(ALLOWED_MEMORY_TYPES))
+                return (
+                    f"Error: invalid memory_type '{memory_type}'. Valid types: {valid}"
+                )
+            uri, err = await self.memory_mgr.add_managed_memory(
+                event,
+                content=cleaned,
+                memory_scope=scope_value or MemoryScope.PERSONAL,
+                domain=domain_value or normalize_domain(mem_type),
+                importance=importance,
+                disclosure=_sanitize_memory_content(disclosure)[:200]
+                if disclosure
+                else "",
+                owner_id=owner_id,
+            )
+            return f"Error: {err}" if err else f"Memory stored: {uri}"
+
+        if action == "update":
+            if memory_type or confirm:
+                return "Error: update does not accept memory_type or confirm"
+            uri = uri.strip() if isinstance(uri, str) else ""
+            if not uri:
+                return "Error: uri is required"
+            try:
+                MemoryURI.parse(uri)
+            except ValueError as exc:
+                return f"Error: invalid memory URI '{uri}': {exc}"
+            if owner_id and not scope_value:
+                return "Error: owner_id requires scope when updating"
+            cleaned_content = None
+            if content:
+                cleaned_content = _sanitize_memory_content(content)
+                if not cleaned_content:
+                    return "Invalid memory content"
+            cleaned_disclosure = (
+                _sanitize_memory_content(disclosure)[:200] if disclosure else None
+            )
+            updated_uri, err = await self.memory_mgr.edit_managed_memory(
+                event,
+                uri,
+                content=cleaned_content,
+                disclosure=cleaned_disclosure,
+                importance=importance,
+                memory_scope=scope_value or None,
+                domain=domain_value or None,
+                owner_id=owner_id,
+            )
+            if err:
+                return f"Error: {err}"
+            return f"Memory updated: {uri} -> {updated_uri}"
+
+        if action == "restore":
+            if (
+                any(
+                    (
+                        content,
+                        scope,
+                        owner_id,
+                        domain,
+                        memory_type,
+                        disclosure,
+                        confirm,
+                    )
+                )
+                or importance is not None
+            ):
+                return "Error: restore only accepts uri"
+            uri = strings["uri"]
+            if not uri:
+                return "Error: uri is required"
+            try:
+                MemoryURI.parse(uri)
+            except ValueError as exc:
+                return f"Error: invalid memory URI '{uri}': {exc}"
+            ok, err = await self.memory_mgr.restore_memory(event, uri)
+            return f"Error: {err}" if err else f"Memory restored: {uri}"
+
+        # delete: 精确 URI + scope + 归属，确认码绑定含版本号的记录指纹
+        if any((content, domain, memory_type, disclosure)) or importance is not None:
+            return "Error: delete only accepts uri, scope, owner_id and confirm"
+        if not uri or not scope_value:
+            return "Error: delete requires uri and scope"
         try:
             MemoryURI.parse(uri)
         except ValueError as exc:
             return f"Error: invalid memory URI '{uri}': {exc}"
-        scope_value = (scope or "").lower().strip()
-        if scope_value not in ADMIN_MANAGED_SCOPES:
-            valid = ", ".join(sorted(ADMIN_MANAGED_SCOPES))
-            return f"Error: invalid scope '{scope}'. Valid scopes: {valid}"
-        owner_field = ADMIN_SCOPE_OWNER_FIELDS.get(scope_value, "")
-        owner_value = (owner_id or "").strip()
-        if owner_field and not owner_value:
-            return (
-                f"Error: owner_id is required for scope '{scope_value}' ({owner_field})"
-            )
-        if not owner_field and owner_value:
-            return "Error: owner_id must be empty for scope 'global'"
+        try:
+            owner_value = self._canonical_admin_owner_id(event, scope_value, owner_id)
+        except ValueError as exc:
+            return f"Error: {exc}"
+        if self.memory_mgr.is_rebuilding:
+            return "Error: 记忆重建进行中，请稍后重试"
         preview = await self.memory_mgr.preview_admin_memory_removal(
             uri, scope_value, owner_value
         )
         if preview["count"] == 0:
             return "Error: active memory not found for the exact URI, scope, and owner"
-        confirmation_code = _confirmation_code("remove-admin", preview["fingerprint"])
-        if str(confirm or "").strip() != confirmation_code:
+        expected_code = _confirmation_code("remove-admin", preview["fingerprint"])
+        require_confirm = self.config.get("admin_delete_require_confirm") is not False
+        if require_confirm and confirm != expected_code:
+            owner_field = ADMIN_SCOPE_OWNER_FIELDS.get(scope_value, "")
             return _format_admin_removal_preview(
                 uri,
                 scope_value,
                 owner_value,
                 preview,
-                confirmation_code,
+                expected_code,
                 owner_field,
             )
-        outcome = await self.memory_mgr.forget_admin_memory_by_target(
-            uri, scope_value, owner_value, preview["fingerprint"]
-        )
+        try:
+            outcome = await self.memory_mgr.forget_admin_memory_by_target(
+                uri, scope_value, owner_value, preview["fingerprint"]
+            )
+        except MemoryRebuildingError:
+            return "Error: 记忆重建进行中，请稍后重试"
         if outcome["status"] == "changed":
             current = outcome["preview"]
             current_code = _confirmation_code("remove-admin", current["fingerprint"])
@@ -4497,12 +5442,58 @@ class MemoryPlugin(Star):
                     owner_value,
                     current,
                     current_code,
-                    owner_field,
+                    ADMIN_SCOPE_OWNER_FIELDS.get(scope_value, ""),
                 )
             )
         if outcome["status"] == "not_found":
             return "Error: active memory not found for the exact URI, scope, and owner"
+        if outcome["status"] != "deleted" or outcome["deleted"] <= 0:
+            return "Error: active memory not found or already deleted"
         return f"Memory deleted: {uri} ({outcome['deleted']} record(s))"
+
+    @filter.llm_tool(name="memory_admin_ops")
+    async def tool_admin_ops(
+        self,
+        event: AstrMessageEvent,
+        action: str = "",
+        review_id: int = 0,
+        stage: str = "",
+    ) -> str:
+        """Execute review decisions or run a maintenance stage for an administrator
+
+        Args:
+            action(string): ops action: review_approve, review_reject, run_stage
+            review_id(int): pending review item ID for review_approve or review_reject
+            stage(string): maintenance stage for run_stage (purge/extract/organizer/analyst/reviewer/cycle)
+        """
+        if access_err := self._check_admin_tool_access(event):
+            return access_err
+        action = action.strip().lower() if isinstance(action, str) else ""
+        if action not in {"review_approve", "review_reject", "run_stage"}:
+            return "Error: invalid action. Valid actions: review_approve, review_reject, run_stage"
+        stage_value, stage_err = _strict_str(stage, "stage")
+        if stage_err:
+            return stage_err
+        if action == "run_stage":
+            if review_id:
+                return "Error: run_stage does not accept review_id"
+            stage = stage_value.lower()
+            if stage not in VALID_RUN_STAGES:
+                valid = ", ".join(sorted(VALID_RUN_STAGES))
+                return f"Error: invalid stage '{stage_value}'. Valid stages: {valid}"
+            return await self._run_maintenance_stage(event, stage)
+        if stage:
+            return f"Error: {action} does not accept stage"
+        if (
+            isinstance(review_id, bool)
+            or not isinstance(review_id, int)
+            or review_id < 1
+        ):
+            return f"Error: review_id must be an integer >= 1, got '{review_id}'"
+        feedback, *_ = await self._decide_review_item(
+            "approve" if action == "review_approve" else "reject", review_id
+        )
+        return feedback
 
     @filter.llm_tool(name="memory_forget")
     async def tool_forget(self, event: AstrMessageEvent, uri: str) -> str:
@@ -4514,9 +5505,13 @@ class MemoryPlugin(Star):
         if not self.memory_mgr:
             return "Memory plugin not initialized"
 
-        deleted = await self.memory_mgr.forget_memory(
-            event, uri, all_users=event.is_admin()
-        )
+        uri = (uri or "").strip() if isinstance(uri, str) else ""
+        if not uri:
+            return f"Memory not found or not permitted: {uri}"
+        try:
+            deleted = await self.memory_mgr.forget_owned_memory(event, uri)
+        except MemoryRebuildingError:
+            return "Error: 记忆重建进行中，请稍后重试"
         if deleted == 0:
             return f"Memory not found or not permitted: {uri}"
         return f"Memory deleted: {uri} ({deleted} record(s))"

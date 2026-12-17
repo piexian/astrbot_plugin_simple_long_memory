@@ -37,12 +37,12 @@
         "hint": "仅在同一平台实例内共享同一用户 ID 的已知会话记录；只影响接触索引，不改变记忆可见性，也不能绕过按人跨会话共享或管理员权限"
       },
       "enable_admin_tools": {
-        "description": "启用管理员全局记忆工具",
-        "hint": "开启后提供管理员全局记忆写入，以及跨 global/personal/group/conversation 的精确搜索和确认删除工具"
+        "description": "启用管理员记忆管理工具",
+        "hint": "开启后向管理员提供 memory_admin_query、memory_admin_mutate、memory_admin_ops 三个 LLM 工具，用于跨作用域查询、增改恢复、确认删除、逐条审批与手动运行整理阶段；不影响 /memory 管理员命令"
       },
       "admin_delete_require_confirm": {
         "description": "管理员删除二次确认",
-        "hint": "仅预留：当前管理员删除仍需确认，关闭此项暂不改变行为"
+        "hint": "开启时 memory_admin_mutate 的 delete 需先预览并提交确认码；仅显式关闭时才允许按精确 URI、scope 与归属直接删除，仍会复查记录版本指纹"
       }
     },
     "recall": {

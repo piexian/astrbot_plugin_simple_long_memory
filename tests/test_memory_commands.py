@@ -50,18 +50,13 @@ STORE_INVALID_TYPE = "Error: invalid memory_type 'invalid'. Valid types: context
 STORE_INVALID_SCOPE = (
     "Error: invalid scope 'invalid'. Valid scopes: conversation, group, personal"
 )
-STORE_GLOBAL_REJECTED = "Error: scope 'global' is not allowed here. Use the memory_store_global tool instead."
+STORE_GLOBAL_REJECTED = "Error: scope 'global' is not allowed here. Use the memory_admin_mutate tool instead."
 IMPORTANCE_NOT_INT = "Error: importance must be an integer between 1 and 5, got 'abc'"
 IMPORTANCE_LOW = "Error: importance must be between 1 and 5, got 0"
 IMPORTANCE_HIGH = "Error: importance must be between 1 and 5, got 6"
 GROUP_SCOPE_ONLY = "Error: scope 'group' can only be used in group chats"
-GLOBAL_DISABLED = "Global memory tool is disabled in plugin config"
-GLOBAL_ADMIN_ONLY = "Only administrators can store global memories"
-ADMIN_REMOVE_ONLY = "Only administrators can remove memories across scopes"
-ADMIN_SEARCH_DISABLED = (
-    "Administrator memory management tool is disabled in plugin config"
-)
-ADMIN_SEARCH_ONLY = "Only administrators can search memories across scopes"
+ADMIN_TOOL_DISABLED = "Error: administrator memory tools are disabled in plugin config"
+ADMIN_TOOL_ONLY = "Error: only administrators can use memory admin tools"
 ADMIN_OWNER_REQUIRED = (
     "Error: owner_id is required for scope 'personal' (owner_user_id)"
 )
@@ -417,6 +412,136 @@ class MemoryCommandTests(_PluginCase):
         self.assertIn(f"{prefix}memory rebuild --clear-cache", result[-1])
         self.assertEqual(set(await _active_uris(self.mgr)), before)
 
+    async def test_admin_filters_show_visibility_and_stats(self):
+        admin = {"sender": "admin", "admin": True}
+        await self.seed_record("facts://own", "alpha 正文", domain="facts")
+        await self.seed_record("facts://other", "alpha 他人", owner="qq_u2")
+        await self.seed_record(
+            "facts://secret", "私密", owner="qq_u2", umo=OTHER_PRIVATE_UMO
+        )
+        self.assertEqual(
+            await self.cmd(
+                "cmd_search",
+                _event(message_str="memory search --user u1 --domain facts alpha"),
+            ),
+            ["该操作需要管理员权限"],
+        )
+        listed = (
+            await self.cmd(
+                "cmd_list",
+                _event(
+                    **admin, message_str="memory list --all --user u1 --domain facts"
+                ),
+            )
+        )[0]
+        self.assertIn("facts://own", listed)
+        self.assertNotIn("facts://other", listed)
+        links = self.mgr.link_manager
+        await links.add_link("facts://own", "facts://secret", "related", confidence=0.9)
+        await links.add_link("facts://secret", "facts://own", "context", confidence=0.8)
+        detail = (
+            await self.cmd("cmd_show", _event(message_str="memory show facts://own"))
+        )[0]
+        self.assertIn("alpha 正文", detail)
+        self.assertNotIn("facts://secret", detail)
+        admin_detail = (
+            await self.cmd(
+                "cmd_show", _event(**admin, message_str="memory show facts://own")
+            )
+        )[0]
+        self.assertIn("facts://secret | related", admin_detail)
+        self.assertIn("facts://secret | context", admin_detail)
+
+        queue = [
+            {"id": 1, "status": "pending", "op": {"type": "add"}},
+            {"id": 2, "status": "approved", "op": {"type": "add"}},
+        ]
+        await self.plugin.put_kv_data("maintenance_pending_review", queue)
+        await self.plugin.put_kv_data(
+            "maintenance_pending_review_overflow", [{"op": {"type": "delete"}}]
+        )
+        stats = (
+            await self.cmd(
+                "cmd_stats", _event(**admin, message_str="memory stats --all")
+            )
+        )[0]
+        self.assertIn("  待审: 2（含溢出）\n", stats)
+        self.assertIn("  待审溢出: 1\n", stats)
+
+    async def test_run_purge_and_review_approve_all(self):
+        await self.plugin._start_scheduler()
+        admin = {"sender": "admin", "admin": True}
+        await self.seed_record(
+            "facts://expired",
+            "过期废弃",
+            deprecated=True,
+            deprecated_at="2000-01-01T00:00:00+00:00",
+            kb_id=self.mgr._kb_helper.kb.kb_id,
+            kb_doc_id="doc-facts://expired",
+        )
+        dry = await self.cmd(
+            "cmd_test", _event(**admin, message_str="memory test purge")
+        )
+        self.assertIn("实际清理 0", dry[-1])
+        self.assertEqual(
+            (await self.doc_meta("facts://expired"))["uri"], "facts://expired"
+        )
+        self.assertEqual(
+            await self.cmd("cmd_run", _event(message_str="memory run purge")),
+            ["该操作需要管理员权限"],
+        )
+        zero_purge = await self.plugin._scheduler.runner.run_cycle(
+            stage="purge", purge_after_days=0
+        )
+        self.assertEqual(zero_purge.purge_result["purged"], 0)
+        ran = await self.cmd("cmd_run", _event(**admin, message_str="memory run purge"))
+        self.assertIn("purge: 清理 1", ran[0])
+        docs = await self.mgr.vec_db.document_storage.get_documents(
+            metadata_filters={"uri": "facts://expired"}, limit=1
+        )
+        self.assertEqual(docs, [])
+
+        def make_queue(text="批量记忆"):
+            return [
+                {
+                    "id": index,
+                    "status": "pending",
+                    "op": {
+                        "type": "create",
+                        "content": f"{text}-{index}",
+                        "umo": "qq:private:admin",
+                        "scope": "personal",
+                        "subject": "admin",
+                        "domain": "facts",
+                    },
+                }
+                for index in (1, 2)
+            ]
+
+        queue = make_queue()
+        await self.plugin.put_kv_data("maintenance_pending_review", queue)
+        admin_event = _event(**admin, message_str="memory review approve-all")
+        cancelled = await self.cmd("cmd_review", admin_event, "取消")
+        self.assertEqual(cancelled[-1], "操作已取消，未审批任何条目")
+        self.assertEqual(len(await self.active_docs()), 0)
+
+        session_id = plugin_main._ConfirmationSessionFilter(admin_event).session_id
+        collector = asyncio.ensure_future(
+            collect_command_text(MemoryPlugin.cmd_review(self.plugin, admin_event))
+        )
+        await _await_session(session_id)
+        changed_queue = make_queue("被替换")
+        await self.plugin.put_kv_data("maintenance_pending_review", changed_queue)
+        await _dispatch_reply(admin_event, "确认")
+        changed = await collector
+        self.assertIn("待审队列已变化", changed[-1])
+        self.assertEqual(len(await self.active_docs()), 0)
+
+        await self.plugin.put_kv_data("maintenance_pending_review", queue)
+        done = await self.cmd("cmd_review", admin_event, "确认")
+        self.assertIn("成功 2，失效 0，失败 0", done[-1])
+        self.assertEqual(len(await self.active_docs()), 2)
+
 
 class AdministratorMemoryToolTests(_PluginCase):
     async def asyncSetUp(self):
@@ -468,14 +593,31 @@ class AdministratorMemoryToolTests(_PluginCase):
             ),
         )
         for doc_id, content, uri, meta in rows:
-            await self.mgr.vec_db.insert(content, _record(uri, **meta), doc_id)
+            await self.mgr.vec_db.insert(
+                content,
+                _record(
+                    uri,
+                    kb_doc_id=doc_id,
+                    kb_id=self.mgr._kb_helper.kb.kb_id,
+                    **meta,
+                ),
+                doc_id,
+            )
 
     async def search_admin(self, event, query="rule", **kwargs):
-        return await self.call_tool("tool_search_admin", event, query, **kwargs)
+        return await self.call_tool(
+            "tool_admin_query", event, "search", query, **kwargs
+        )
 
     async def remove_admin(self, event, uri, scope, owner_id="", confirm=""):
         return await self.call_tool(
-            "tool_remove_admin", event, uri, scope, owner_id, confirm
+            "tool_admin_mutate",
+            event,
+            "delete",
+            uri=uri,
+            scope=scope,
+            owner_id=owner_id,
+            confirm=confirm,
         )
 
     async def preview_removal(self, uri, scope, owner_id):
@@ -484,10 +626,10 @@ class AdministratorMemoryToolTests(_PluginCase):
     async def test_admin_search_requires_enabled_admin_and_searches_all_scopes(self):
         admin = _event(sender="admin", admin=True)
         self.plugin.config["enable_admin_tools"] = False
-        self.assertEqual(await self.search_admin(admin), ADMIN_SEARCH_DISABLED)
+        self.assertEqual(await self.search_admin(admin), ADMIN_TOOL_DISABLED)
         self.plugin.config["enable_admin_tools"] = True
         member = _event(sender="u1")
-        self.assertEqual(await self.search_admin(member), ADMIN_SEARCH_ONLY)
+        self.assertEqual(await self.search_admin(member), ADMIN_TOOL_ONLY)
 
         result = await self.search_admin(admin, top_k=10)
         self.assertTrue(result.startswith("<administrator_memory_management_results>"))
@@ -532,7 +674,7 @@ class AdministratorMemoryToolTests(_PluginCase):
         member = _event(sender="u1")
         self.assertEqual(
             await self.remove_admin(member, "facts://global-rule", "global"),
-            ADMIN_REMOVE_ONLY,
+            ADMIN_TOOL_ONLY,
         )
         # 缺 owner、非法作用域、owner 不匹配、目标不存在都在写库前拒绝
         for uri, scope, owner_id, expected in (
@@ -591,6 +733,88 @@ class AdministratorMemoryToolTests(_PluginCase):
         self.assertEqual(result, f"Memory deleted: {uri} (2 record(s))")
         self.assertNotIn(uri, await _active_uris(self.mgr))
         await self.assert_memory_uri("facts://group-rule")
+
+    async def test_admin_tools_query_mutate_and_ops(self):
+        admin = _event(sender="admin", admin=True)
+        query = self.plugin.tool_admin_query
+        mutate = self.plugin.tool_admin_mutate
+        ops = self.plugin.tool_admin_ops
+
+        listed = await query(admin, "list", user_id="alice", scope="personal")
+        self.assertIn("Total: 1", listed)
+        self.assertIn("facts://personal-rule", listed)
+        self.assertIn(
+            "归属: qq_g1", await query(admin, "detail", uri="facts://group-rule")
+        )
+        self.assertIn("[全局记忆统计]", await query(admin, "stats"))
+        self.assertIn("overflow:", await query(admin, "review_list"))
+
+        updated = await mutate(
+            admin, "update", uri="facts://personal-rule", importance=5
+        )
+        self.assertEqual(
+            updated, "Memory updated: facts://personal-rule -> facts://personal-rule"
+        )
+        self.assertTrue(
+            (
+                await mutate(
+                    admin, "update", uri="facts://personal-rule", owner_id="bob"
+                )
+            ).startswith("Error:")
+        )
+        self.assertTrue(await self.mgr.deprecate_memory("facts://personal-rule"))
+        self.assertEqual(
+            await mutate(admin, "restore", uri="facts://personal-rule"),
+            "Memory restored: facts://personal-rule",
+        )
+
+        preview_text = await mutate(
+            admin, "delete", uri="facts://global-rule", scope="global"
+        )
+        self.assertIn("scope='global'", preview_text)
+        self.assertIn("No deletion has occurred", preview_text)
+
+        self.plugin.config["admin_delete_require_confirm"] = False
+        self.assertEqual(
+            await mutate(
+                admin,
+                "delete",
+                uri="facts://group-rule",
+                scope="group",
+                owner_id="qq_g1",
+            ),
+            "Memory deleted: facts://group-rule (1 record(s))",
+        )
+        self.assertEqual(
+            await self.plugin.tool_forget(admin, "facts://global-rule"),
+            "Memory not found or not permitted: facts://global-rule",
+        )
+        await self.plugin._start_scheduler()
+        ran = await ops(admin, "run_stage", stage="purge")
+        self.assertIn("模式: 真实写入", ran)
+        self.assertTrue(
+            (await ops(admin, "run_stage", stage="invalid")).startswith("Error:")
+        )
+        await self.plugin.put_kv_data(
+            "maintenance_pending_review",
+            [
+                {
+                    "id": 9,
+                    "status": "pending",
+                    "op": {
+                        "type": "new_link",
+                        "source": "facts://personal-rule",
+                        "target": "facts://global-rule",
+                        "relation_type": "related",
+                    },
+                }
+            ],
+        )
+        self.assertIn("已批准并执行", await ops(admin, "review_approve", review_id=9))
+        self.assertEqual(
+            await ops(_event(sender="u1"), "run_stage", stage="purge"),
+            ADMIN_TOOL_ONLY,
+        )
 
 
 class MemoryManagerTests(RealStackTestCase):
@@ -1047,7 +1271,7 @@ class UserMemoryToolTests(_PluginCase):
         admin = _event(sender="admin", admin=True)
         recall = self.plugin.tool_recall
         store = self.plugin.tool_store
-        store_global = self.plugin.tool_store_global
+        mutate = self.plugin.tool_admin_mutate
 
         self.assertEqual(
             await recall(member, "杭州", domain="invalid"), RECALL_INVALID_DOMAIN
@@ -1067,12 +1291,18 @@ class UserMemoryToolTests(_PluginCase):
             with self.subTest(**kwargs):
                 self.assertEqual(await store(member, "内容", **kwargs), expected)
 
-        # 全局记忆工具：开关、管理员权限与类型校验都在写库前拒绝
+        # 全局写入统一走管理工具：开关、管理员权限与类型校验都在写库前拒绝
         self.plugin.config["enable_admin_tools"] = False
-        self.assertEqual(await store_global(admin, "全局规则"), GLOBAL_DISABLED)
+        self.assertEqual(
+            await mutate(admin, "store", content="全局规则", scope="global"),
+            ADMIN_TOOL_DISABLED,
+        )
         self.plugin.config["enable_admin_tools"] = True
-        self.assertEqual(await store_global(member, "全局规则"), GLOBAL_ADMIN_ONLY)
-        result = await store_global(admin, "全局规则", memory_type="invalid")
+        self.assertEqual(
+            await mutate(member, "store", content="全局规则", scope="global"),
+            ADMIN_TOOL_ONLY,
+        )
+        result = await mutate(admin, "store", content="全局规则", memory_type="invalid")
         self.assertEqual(result, STORE_INVALID_TYPE)
         self.assertEqual(await self.active_docs(), [])
 
@@ -1104,12 +1334,22 @@ class UserMemoryToolTests(_PluginCase):
         self.server.set_decision_factory(
             decisions_by_request_probability(APPROVED_PROBABILITIES)
         )
-        result = await store(member, "用户在杭州做后端开发")
+        result = await store(
+            member, "用户在杭州做后端开发", disclosure="  聊到家乡时  "
+        )
         self.assertTrue(result.startswith("Memory stored: "))
         uri = result.split(": ", 1)[1]
         metadata = await self.doc_meta(uri)
         self.assertEqual(metadata["memory_scope"], "personal")
         self.assertEqual(metadata["domain"], "facts")
+        self.assertEqual(metadata["disclosure"], "聊到家乡时")
+        gate_request = [
+            entry for entry in self.server.request_log if entry["kind"] == "decisions"
+        ][-1]
+        self.assertEqual(
+            gate_request["state"][0]["content"][0]["data"]["candidates"][0]["content"],
+            "用户在杭州做后端开发\n触发条件: 聊到家乡时",
+        )
         self.assertIn("用户在杭州做后端开发", await recall(member, "杭州"))
 
         # 他人私聊记忆不进入当前用户的召回结果
@@ -1141,11 +1381,15 @@ class UserMemoryToolTests(_PluginCase):
         metadata = await self.doc_meta(new_uri)
         self.assertEqual(metadata["memory_content"], "用户喜欢意式咖啡")
 
-        # store_global：写入全局永久记忆，所有用户都能按 scope 与默认召回
+        # 全局写入：管理员通过 memory_admin_mutate 写入全局永久记忆
         result = await self.call_tool(
-            "tool_store_global", admin, "所有会话都使用中文回答"
+            "tool_admin_mutate",
+            admin,
+            "store",
+            content="所有会话都使用中文回答",
+            scope="global",
         )
-        self.assertTrue(result.startswith("Global memory stored: "))
+        self.assertTrue(result.startswith("Memory stored: "))
         global_uri = result.split(": ", 1)[1]
         metadata = await self.doc_meta(global_uri)
         self.assertEqual(metadata["memory_scope"], "global")
@@ -1182,6 +1426,119 @@ class UserMemoryToolTests(_PluginCase):
             (1, 1),
         )
         self.assertEqual(len(await self.active_docs()), 1)
+
+    async def test_add_edit_restore_and_update_importance(self):
+        member = _event(sender="u1")
+        admin = _event(sender="admin", admin=True, umo="qq:FriendMessage:admin")
+        self.server.set_decision_factory(
+            decisions_by_request_probability(REJECTED_PROBABILITIES)
+        )
+        rejected = await self.cmd(
+            "cmd_add",
+            _event(message_str='memory add "普通偏好" --disclosure "提到口味时"'),
+        )
+        self.assertIn("memory rejected by admission gate", rejected[0])
+        self.assertEqual(await self.active_docs(), [])
+
+        self.server.set_decision_factory(
+            decisions_by_request_probability(APPROVED_PROBABILITIES)
+        )
+        added = await self.cmd(
+            "cmd_add",
+            _event(
+                sender="admin",
+                admin=True,
+                umo="qq:FriendMessage:admin",
+                message_str='memory add "代写偏好" --user u1 --type preference --importance 4',
+            ),
+        )
+        uri = added[0].split(": ", 1)[1]
+        meta = await self.doc_meta(uri)
+        self.assertEqual(meta["owner_user_id"], "qq_u1")
+        self.assertEqual(meta["umo"], "qq:FriendMessage:u1")
+        self.assertEqual(meta["memory_type"], "normal")
+
+        edited = await self.cmd(
+            "cmd_edit", _event(message_str=f"memory edit {uri} --importance 2")
+        )
+        self.assertEqual(edited, [f"已更新记忆: {uri}"])
+        self.assertEqual((await self.doc_meta(uri))["importance"], 2)
+        self.assertTrue(await self.mgr.deprecate_memory(uri, "测试废弃"))
+        self.assertEqual(
+            await self.cmd(
+                "cmd_restore", _event(sender="u2", message_str=f"memory restore {uri}")
+            ),
+            ["未找到或无权限恢复记忆"],
+        )
+        self.assertEqual(
+            await self.cmd("cmd_restore", _event(message_str=f"memory restore {uri}")),
+            [f"已恢复记忆: {uri}"],
+        )
+        restored_meta = await self.doc_meta(uri)
+        self.assertIs(restored_meta["deprecated"], False)
+        self.assertNotIn("deprecated_at", restored_meta)
+
+        result = await self.plugin.tool_update(member, uri, importance=0.5)
+        self.assertTrue(result.startswith("Memory updated: "))
+        new_uri = result.split(" -> ", 1)[1]
+        self.assertEqual((await self.doc_meta(new_uri))["importance"], 3)
+        self.assertEqual(
+            await self.plugin.tool_update(member, new_uri, disclosure="   "),
+            "Error: disclosure is required",
+        )
+        await self.assert_memory_uri(new_uri)
+        admin.message_str = f"memory edit {new_uri} --scope conversation"
+        self.assertEqual(await self.cmd("cmd_edit", admin), [f"已更新记忆: {new_uri}"])
+        switched_meta = await self.doc_meta(new_uri)
+        self.assertEqual(
+            (
+                switched_meta["memory_scope"],
+                switched_meta["owner_user_id"],
+                switched_meta["umo"],
+            ),
+            ("conversation", "qq_u1", "qq:FriendMessage:u1"),
+        )
+        self.assertEqual(
+            await self.cmd(
+                "cmd_edit",
+                _event(
+                    sender="admin",
+                    admin=True,
+                    message_str=f"memory edit {new_uri} --scope global --importance 3",
+                ),
+            ),
+            [f"已更新记忆: {new_uri}"],
+        )
+        global_meta = await self.doc_meta(new_uri)
+        self.assertEqual(global_meta["memory_scope"], "global")
+        self.assertEqual(global_meta["memory_type"], "permanent")
+        self.assertEqual(global_meta["importance"], 3)
+        self.assertEqual(
+            (global_meta["owner_user_id"], global_meta["umo"]),
+            ("qq_admin", admin.unified_msg_origin),
+        )
+        shared_uri = await self.mgr.store_memory(
+            admin,
+            "两人共享的值班安排",
+            "facts",
+            owner_sender_ids=["admin", "u2"],
+            allowed_sender_ids=["admin", "u2"],
+        )
+        shared_meta = await self.doc_meta(shared_uri)
+        self.assertEqual(shared_meta["owner_user_ids"], ["qq_admin", "qq_u2"])
+        self.assertEqual(
+            await self.plugin.tool_admin_mutate(
+                admin, "update", uri=shared_uri, scope="global"
+            ),
+            f"Memory updated: {shared_uri} -> {shared_uri}",
+        )
+        self.assertEqual(
+            (await self.doc_meta(shared_uri))["owner_user_ids"], ["qq_admin"]
+        )
+        self.assertEqual(
+            await self.plugin.tool_update(admin, new_uri, importance=0.9),
+            f"Error: memory not found or not yours: {new_uri}",
+        )
 
 
 if __name__ == "__main__":
