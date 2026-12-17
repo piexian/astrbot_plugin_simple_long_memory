@@ -15,6 +15,7 @@ from real_stack import (
     make_memory_meta,
     real_message_event,
 )
+from sqlalchemy import event
 
 from maintenance.inbox import InboxRecord
 from maintenance.runner import MaintenanceRunner
@@ -55,6 +56,7 @@ class KBRecoveryTests(RealStackTestCase):
     async def asyncSetUp(self):
         await self.start_stack(
             with_decision=False,
+            with_plugin=True,
             config={"recall_sparse_fusion": False, "use_reranker": False},
         )
         await self.mgr.vec_db.insert(
@@ -150,6 +152,38 @@ class KBRecoveryTests(RealStackTestCase):
         self.assertEqual(result["stage"], "purge")
         self.assertTrue(hasattr(helper, "vec_db"))
         self.assertIs(self.mgr.vec_db, helper.vec_db)
+
+    async def test_concurrent_store_during_flush_keeps_pending_in_kv(self):
+        self.plugin.plugin_id = f"test/{self.kb_name}"
+        self.mgr._kv_put = self.plugin.put_kv_data
+        self.mgr._kv_delete = self.plugin.delete_kv_data
+        flush_queried = asyncio.Event()
+        engine = self.mgr.vec_db.document_storage.engine.sync_engine
+
+        def on_cursor(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().startswith("SELECT") and "documents" in statement:
+                flush_queried.set()
+
+        event.listen(engine, "before_cursor_execute", on_cursor)
+        self.addCleanup(event.remove, engine, "before_cursor_execute", on_cursor)
+        self.mgr._rebuilding = True
+        await self.mgr.store_memory(
+            _event(), "用户喜欢喝红茶", "preference", uri="facts://tea"
+        )
+
+        flush_task = asyncio.create_task(self.mgr._flush_pending_writes())
+        await asyncio.wait_for(flush_queried.wait(), timeout=2)
+        await self.mgr.store_memory(
+            _event(), "用户常驻杭州", "preference", uri="facts://concurrent"
+        )
+        flushed = await flush_task
+        pending_uris = [item["uri"] for item in self.mgr._pending_writes]
+        persisted = await self.plugin.get_kv_data("rebuild_pending_writes", None)
+        self.assertEqual(
+            (flushed, pending_uris, self.mgr.is_rebuilding),
+            (1, ["facts://concurrent"], True),
+        )
+        self.assertEqual([item["uri"] for item in persisted], ["facts://concurrent"])
 
 
 if __name__ == "__main__":

@@ -263,6 +263,8 @@ class MemoryManager:
         self._kb_health: KBReadiness | None = None
         self._rebuilding = False  # 重建/迁移锁
         self._pending_writes: list[dict[str, Any]] = []  # 重建期间暂存的写入
+        self._pending_writes_lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
         # KV 持久化回调（由 Star 插件注入）
         self._kv_put = kv_put
         self._kv_get = kv_get
@@ -1417,12 +1419,13 @@ class MemoryManager:
             }
             if extra_metadata:
                 item.update(extra_metadata)
-            self._pending_writes.append(item)
-            # 持久化缓冲区到 KV，防进程重启丢失
-            if self._kv_put:
-                await self._kv_put("rebuild_pending_writes", self._pending_writes)
-            logger.debug(f"[简单长期记忆] 重建进行中，已缓冲记忆: {uri}")
-            return uri
+            async with self._pending_writes_lock:
+                if self._rebuilding:
+                    self._pending_writes.append(item)
+                    # 持久化缓冲区到 KV，防进程重启丢失
+                    await self._persist_pending_writes_locked()
+                    logger.debug(f"[简单长期记忆] 重建进行中，已缓冲记忆: {uri}")
+                    return uri
 
         # URI 去重：同名 URI 已存在时，内容相同则跳过，内容不同则换新 URI
         existing = await self.vec_db.document_storage.get_documents(
@@ -1509,14 +1512,15 @@ class MemoryManager:
         self, extraction_id: str, umo: str, scope: str, owner_ids: list[str]
     ) -> str | None:
         """同一来源的提取记录在缓冲或向量索引持久化后才算写入成功。"""
-        metadata = next(
-            (
-                item
-                for item in self._pending_writes
-                if item.get("extraction_id") == extraction_id
-            ),
-            None,
-        )
+        async with self._pending_writes_lock:
+            metadata = next(
+                (
+                    item
+                    for item in self._pending_writes
+                    if item.get("extraction_id") == extraction_id
+                ),
+                None,
+            )
         document = None
         if metadata is None:
             if not self._kb_helper:
@@ -1541,8 +1545,9 @@ class MemoryManager:
                 raise ValueError("extraction owner mismatch")
         if document is not None:
             await self._ensure_extraction_vector(document)
-        elif self._kv_put:
-            await self._kv_put("rebuild_pending_writes", self._pending_writes)
+        else:
+            async with self._pending_writes_lock:
+                await self._persist_pending_writes_locked()
         return str(metadata["uri"])
 
     async def _ensure_extraction_vector(self, document: dict[str, Any]) -> None:
@@ -4645,13 +4650,14 @@ class MemoryManager:
                     e,
                 )
 
-            # ── 阶段 6: 解锁 + 处理缓冲写入 ──
-            self._rebuilding = False
+            # ── 阶段 6: 处理缓冲写入并解锁 ──
             # 迁移未提交时插件仍使用 source KB，缓冲写入必须落到当前活跃 KB
             flush_target = (
                 source_kb if is_migration and not migration_committed else None
             )
-            pending_flushed = await self._flush_pending_writes(target_kb=flush_target)
+            pending_flushed = await self._flush_pending_writes(
+                target_kb=flush_target, drain=True
+            )
             logger.debug(
                 "[简单长期记忆] 重建阶段 6 完成: flush_target=%s, pending_flushed=%s, "
                 "pending_remaining=%s",
@@ -5076,8 +5082,10 @@ class MemoryManager:
             "migration" if is_migration else "rebuild",
             type(error).__name__ if error else "unknown",
         )
-        self._rebuilding = False
-        pending_flushed = await self._flush_pending_writes()
+        try:
+            pending_flushed = await self._flush_pending_writes(drain=True)
+        finally:
+            self._rebuilding = False
 
         if self._kv_put:
             await self._kv_put("rebuild_status", "interrupted")
@@ -5104,36 +5112,95 @@ class MemoryManager:
             "error": error,
         }
 
-    async def _flush_pending_writes(self, target_kb: KBHelper | None = None) -> int:
+    async def _flush_pending_writes(
+        self, target_kb: KBHelper | None = None, *, drain: bool = False
+    ) -> int:
         """处理重建期间缓冲的写入请求，语义去重后写入 KB
 
         Args:
-            target_kb: 指定写入目标 KB（迁移未提交时使用 target KB），
-                       为 None 时使用当前 self._kb_helper
+            target_kb: 指定写入目标 KB（迁移未提交时使用 source KB），
+            drain: 为 True 时继续处理并发新增项（失败项留待下次恢复），收尾时在锁内切回 _rebuilding
 
         Returns:
             成功写入的缓冲条数
         """
-        logger.debug(
-            "[简单长期记忆] 缓冲写入开始: pending=%s, target_kb=%s, target_kb_id=%s",
-            len(self._pending_writes),
-            getattr(getattr(target_kb or self._kb_helper, "kb", None), "kb_name", None),
-            getattr(getattr(target_kb or self._kb_helper, "kb", None), "kb_id", None),
-        )
-        if not self._pending_writes:
-            logger.debug("[简单长期记忆] 缓冲写入结束: pending=0, flushed=0")
-            return 0
+        async with self._flush_lock:
+            async with self._pending_writes_lock:
+                pending_count = len(self._pending_writes)
+                if not self._pending_writes:
+                    if drain:
+                        self._rebuilding = False
+                    logger.debug("[简单长期记忆] 缓冲写入结束: pending=0, flushed=0")
+                    return 0
+            logger.debug(
+                "[简单长期记忆] 缓冲写入开始: pending=%s, target_kb=%s, target_kb_id=%s",
+                pending_count,
+                getattr(
+                    getattr(target_kb or self._kb_helper, "kb", None), "kb_name", None
+                ),
+                getattr(
+                    getattr(target_kb or self._kb_helper, "kb", None), "kb_id", None
+                ),
+            )
 
-        write_kb = target_kb or self._kb_helper
-        if not write_kb:
-            logger.warning("[简单长期记忆] 缓冲写入结束: 当前没有可写入的知识库")
-            return 0
-        if target_kb is None:
-            await self.ensure_kb_ready()
-            write_kb = self._kb_helper
+            write_kb = target_kb or self._kb_helper
+            if not write_kb:
+                if drain:
+                    async with self._pending_writes_lock:
+                        self._rebuilding = False
+                logger.warning("[简单长期记忆] 缓冲写入结束: 当前没有可写入的知识库")
+                return 0
+            if target_kb is None:
+                await self.ensure_kb_ready()
+                write_kb = self._kb_helper
 
-        pending = list(self._pending_writes)
-        self._pending_writes.clear()
+            flushed = 0
+            failed: list[dict[str, Any]] = []
+            async with self._pending_writes_lock:
+                end = len(self._pending_writes)
+                batch = list(self._pending_writes)
+            while True:
+                batch_flushed, batch_failed = await self._write_pending_batch(
+                    write_kb, batch
+                )
+                flushed += batch_flushed
+                failed.extend(batch_failed)
+                async with self._pending_writes_lock:
+                    new_end = len(self._pending_writes)
+                    if drain and new_end > end:
+                        batch = list(self._pending_writes[end:new_end])
+                        end = new_end
+                        continue
+                    self._pending_writes[:] = failed + self._pending_writes[end:]
+                    remaining = len(self._pending_writes)
+                    await self._persist_pending_writes_locked()
+                    if drain:
+                        self._rebuilding = False
+                    break
+            logger.info(
+                f"[简单长期记忆] 缓冲写入处理完成: "
+                f"共写入 {flushed} 条, 待重试 {remaining} 条"
+            )
+            return flushed
+
+    async def _persist_pending_writes_locked(self) -> None:
+        """在持有队列锁时持久化缓冲队列；队列为空则删除对应 KV 键。"""
+        if self._pending_writes:
+            if self._kv_put:
+                await self._kv_put("rebuild_pending_writes", list(self._pending_writes))
+        elif self._kv_delete:
+            try:
+                await self._kv_delete("rebuild_pending_writes")
+            except Exception as e:
+                logger.warning(
+                    "[简单长期记忆] 清理缓冲 KV 失败: error_type=%s",
+                    type(e).__name__,
+                )
+
+    async def _write_pending_batch(
+        self, write_kb: KBHelper, pending: list[dict[str, Any]]
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """写入一批缓冲记录（不持有队列锁），返回成功条数与待重试记录。"""
         flushed = 0
         retry_pending: list[dict[str, Any]] = []
 
@@ -5245,39 +5312,28 @@ class MemoryManager:
                 flushed += 1
                 logger.debug(f"[简单长期记忆] 缓冲写入已处理: {item['uri']}")
             except Exception as e:
-                logger.warning(f"[简单长期记忆] 缓冲写入处理失败: {item['uri']}, {e}")
+                logger.warning(
+                    "[简单长期记忆] 缓冲写入处理失败: uri=%s, error_type=%s",
+                    uri,
+                    type(e).__name__,
+                )
                 retry_pending.append(item)
 
         if flushed:
             try:
                 await self._sync_kb_stats(kb_helper=write_kb)
             except Exception as e:
-                logger.warning(f"[简单长期记忆] 缓冲写入后统计同步失败: {e}")
-
-        self._pending_writes = retry_pending
-        if retry_pending:
-            if self._kv_put:
-                await self._kv_put("rebuild_pending_writes", retry_pending)
-        elif self._kv_delete:
-            try:
-                await self._kv_delete("rebuild_pending_writes")
-            except Exception:
-                pass
-
-        logger.info(
-            f"[简单长期记忆] 缓冲写入处理完成: "
-            f"共 {len(pending)} 条, 写入 {flushed} 条, "
-            f"待重试 {len(retry_pending)} 条"
-        )
+                logger.warning(
+                    "[简单长期记忆] 缓冲写入后统计同步失败: error_type=%s",
+                    type(e).__name__,
+                )
         logger.debug(
-            "[简单长期记忆] 缓冲写入结束: pending=%s, flushed=%s, retry=%s, "
-            "kv_pending_persisted=%s",
+            "[简单长期记忆] 缓冲写入批次完成: batch=%s, flushed=%s, retry=%s",
             len(pending),
             flushed,
             len(retry_pending),
-            bool(retry_pending and self._kv_put),
         )
-        return flushed
+        return flushed, retry_pending
 
     async def _list_all_kb_names(self) -> list[str]:
         """获取所有知识库名称列表"""
