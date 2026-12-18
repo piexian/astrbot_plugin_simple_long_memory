@@ -121,6 +121,7 @@ jobs:
         run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git gh ca-certificates
+          git config --system --add safe.directory "${GITHUB_WORKSPACE}"
 
       - name: 检出仓库
         uses: actions/checkout@v7
