@@ -1,15 +1,9 @@
-"""
-记忆协议模块 - URI 解析、UMO 解析、记忆格式化
-
-提供记忆数据的协议层支持，包括：
-- URI 寻址模式 (domain://path)
-- UMO (unified_msg_origin) 解析
-- 记忆内容格式化
-- Metadata 结构定义
-"""
+"""记忆协议、元数据规范化与展示格式。"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
@@ -575,3 +569,136 @@ def format_memory_for_user(
         )
 
     return "\n".join(lines)
+
+
+def _current_platform_raw_id(platform_id: str, raw_id: str, target_label: str) -> str:
+    """仅接受当前平台原始 ID 或完整当前平台前缀，拒绝完整 UMO 与空主体。"""
+    if not platform_id:
+        raise ValueError("当前事件缺少平台实例，无法按当前平台解析")
+    hint = f"仅支持当前平台实例（{platform_id}）的原始 ID 或 {platform_id}_<ID> 格式"
+    if ":" in raw_id:
+        raise ValueError(f"无效的{target_label}：{hint}，不能传完整 UMO")
+    prefix = f"{platform_id}_"
+    if raw_id.startswith(prefix):
+        raw_id = raw_id[len(prefix) :]
+    if not raw_id:
+        raise ValueError(f"无效的{target_label}：{hint}，前缀后不能为空")
+    return raw_id
+
+
+# 允许的记忆域
+_ALLOWED_DOMAINS = frozenset(
+    [
+        "user_profile",
+        "preferences",
+        "facts",
+        "events",
+        "context",
+        "fact",
+        "preference",
+        "event",  # 别名支持
+    ]
+)
+
+# 域别名映射
+_DOMAIN_ALIASES = {
+    "fact": "facts",
+    "preference": "preferences",
+    "event": "events",
+}
+
+# 允许的记忆类型
+_ALLOWED_MEMORY_TYPES = frozenset(
+    [
+        MemoryType.NORMAL,
+        MemoryType.PERMANENT,
+        "normal",
+        "permanent",
+    ]
+)
+
+# 记忆类型别名映射
+_MEMORY_TYPE_ALIASES = {
+    "normal": MemoryType.NORMAL,
+    "permanent": MemoryType.PERMANENT,
+}
+
+
+def _safe_parse_metadata(metadata: Any) -> dict[str, Any]:
+    """安全解析 metadata，确保返回字典"""
+    if isinstance(metadata, dict):
+        return metadata
+    if isinstance(metadata, str):
+        try:
+            parsed = json.loads(metadata)
+            return parsed if isinstance(parsed, dict) else {}
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    return {}
+
+
+def normalize_domain(domain: str) -> str:
+    """标准化记忆域名称"""
+    domain = (domain or "").lower().strip()
+    if domain in _DOMAIN_ALIASES:
+        return _DOMAIN_ALIASES[domain]
+    if domain in _ALLOWED_DOMAINS:
+        return domain
+    return "facts"  # 默认域
+
+
+def normalize_memory_type(memory_type: str) -> str:
+    """标准化记忆类型"""
+    memory_type = (memory_type or "").lower().strip()
+    if memory_type in _MEMORY_TYPE_ALIASES:
+        return _MEMORY_TYPE_ALIASES[memory_type]
+    if memory_type in _ALLOWED_MEMORY_TYPES:
+        return memory_type
+    return MemoryType.NORMAL
+
+
+def _debug_content_summary(value: Any) -> dict[str, Any]:
+    """日志只记录正文字符数和短哈希。"""
+    text = str(value or "").replace("\x00", " ")
+    return {
+        "content_len": len(text),
+        "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
+    }
+
+
+def _debug_memory_summary(memory: dict[str, Any]) -> dict[str, Any]:
+    """返回召回或注入记忆的元数据、正文字数和短哈希。"""
+    metadata = _safe_parse_metadata(memory.get("metadata", {}))
+    body = (
+        metadata.get("memory_content")
+        or memory.get("text")
+        or memory.get("content", "")
+    )
+    return {
+        "uri": metadata.get("uri", ""),
+        "scope": metadata.get("memory_scope", ""),
+        "linked": bool(metadata.get("_is_linked", False)),
+        "created_at": metadata.get("created_at", ""),
+        "updated_at": metadata.get("updated_at", ""),
+        "curated_at": metadata.get("curated_at", ""),
+        "merged_from_count": len(metadata.get("merged_from", []))
+        if isinstance(metadata.get("merged_from"), list)
+        else 0,
+        "owner_user_ids": metadata.get("owner_user_ids", []),
+        "relation_types": metadata.get("_linked_relation_types", []),
+        **_debug_content_summary(body),
+    }
+
+
+def _debug_filter_summary(filters: dict[str, Any]) -> dict[str, Any]:
+    """返回不含用户和会话标识的过滤条件摘要。"""
+    return {
+        "keys": sorted(filters),
+        "domain": filters.get("domain", ""),
+        "scope": filters.get("memory_scope", ""),
+        "visibility": filters.get("visibility", ""),
+        "has_owner_filter": bool(
+            filters.get("owner_user_id") or filters.get("owner_session_id")
+        ),
+        "deprecated": filters.get("deprecated"),
+    }

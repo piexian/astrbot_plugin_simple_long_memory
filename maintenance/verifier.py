@@ -17,33 +17,21 @@ from dataclasses import dataclass
 from typing import Any
 
 from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent
 from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 
-try:  # 正常插件加载（包内相对导入）
-    from ..memory_protocol import UMOInfo
-    from ..prompts import sanitize_memory_content
-    from .inbox import render_turn_line
-    from .relations import (
-        RELATION_TYPES,
-        extract_plain_text,
-        orient_conflict,
-        valid_unit_number,
-    )
-except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
-    from memory_protocol import UMOInfo
-    from prompts import sanitize_memory_content
-
-    from .inbox import render_turn_line
-    from .relations import (
-        RELATION_TYPES,
-        extract_plain_text,
-        orient_conflict,
-        valid_unit_number,
-    )
+from ..core.prompts import sanitize_memory_content
+from ..core.protocol import UMOInfo
+from .inbox import render_turn_line
+from .relations import (
+    RELATION_TYPES,
+    extract_plain_text,
+    orient_conflict,
+    valid_unit_number,
+)
 
 VERIFICATION_MAX_STEPS = 5
 VERIFICATION_BUDGET_RESERVE = VERIFICATION_MAX_STEPS + 1

@@ -20,6 +20,7 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.provider import DecisionChoiceAnswer, DecisionChoiceQuestion
 
+from ...core.prompts import sanitize_memory_content
 from ..decision_provider import DecisionSelection, UpstreamRefused
 from ..llm import MaintenanceLLM
 from ..prompts import ANALYST_CLASSIFY_PROMPT, build_prompt
@@ -31,11 +32,6 @@ from ..relations import (
     valid_unit_number,
 )
 from ..verifier import VerificationTask
-
-try:  # 正常插件加载（包内相对导入）
-    from ...prompts import sanitize_memory_content
-except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
-    from prompts import sanitize_memory_content
 
 _CLASSIFY_SYSTEM_PROMPT = "你是记忆库的关系分析师，只输出结构化 JSON。"
 

@@ -10,15 +10,14 @@ from __future__ import annotations
 import asyncio
 import unittest
 
+from astrbot_plugin_simple_long_memory.maintenance.inbox import InboxRecord
+from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
 from real_stack import (
     RealStackTestCase,
     make_memory_meta,
     real_message_event,
 )
 from sqlalchemy import event
-
-from maintenance.inbox import InboxRecord
-from maintenance.runner import MaintenanceRunner
 
 RECENT_CREATED_AT = "2026-11-27T00:00:00+00:00"
 OWNER_USER_ID = "qq_u1"

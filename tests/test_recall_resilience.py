@@ -14,6 +14,12 @@ import unittest
 from unittest.mock import patch
 
 from astrbot.api.provider import ProviderRequest
+from astrbot_plugin_simple_long_memory.core.recall import (
+    is_query_length_error,
+    query_max_chars,
+    recall_timeout,
+    retrieve_with_vector,
+)
 from real_stack import (
     CHAT_PROVIDER_ID,
     EMBED_DIM,
@@ -23,10 +29,8 @@ from real_stack import (
     plugin_main,
     real_message_event,
 )
+from sqlalchemy import event as sql_event
 from sqlalchemy import text
-
-from dense_recall import retrieve_with_vector
-from recall_utils import is_query_length_error, query_max_chars, recall_timeout
 
 RECENT_CREATED_AT = "2026-11-27T00:00:00+00:00"
 OWNER_USER_ID = "qq_u1"
@@ -208,6 +212,7 @@ class RerankShortCircuitTests(RealStackTestCase):
         pairs = {"高相似": [1, 0], "次高": [0.8, 0.6], "低相似": [0, 1], "咖啡": [1, 0]}
         self.server.set_embedding_vectors({k: v + unit for k, v in pairs.items()})
         for doc_id, content, meta in memories:
+            meta["kb_id"] = self.mgr._kb_helper.kb.kb_id
             await self.mgr.vec_db.insert(content, meta, doc_id)
 
     async def asyncTearDown(self):
@@ -372,11 +377,13 @@ class RecallResilienceTests(RealStackTestCase):
         self.assertEqual(lengths, [400, 200])
 
     async def test_server_error_keeps_disclosure_hit_without_network_retry(self):
-        await self._seed(disclosure="咖啡 饮品")
+        kb_id = self.mgr._kb_helper.kb.kb_id
+        await self._seed(disclosure="咖啡 饮品", kb_id=kb_id)
         await self.mgr.vec_db.insert(
             "用户喜欢喝咖啡",
             make_memory_meta(
                 "facts://global-hit",
+                kb_id=kb_id,
                 scope="global",
                 created_at=RECENT_CREATED_AT,
                 disclosure="咖啡 饮品",
@@ -393,6 +400,37 @@ class RecallResilienceTests(RealStackTestCase):
             sorted(memory["metadata"]["uri"] for memory in memories),
             ["facts://coffee", "facts://global-hit"],
         )
+
+    async def test_query_tokens_reuse_cached_stopwords_with_fallback(self):
+        mgr = self.mgr
+        storage = mgr.vec_db.document_storage
+        with (
+            patch(
+                "astrbot.core.knowledge_base.retrieval.tokenizer.load_stopwords"
+            ) as loader,
+            patch.object(storage, "_stopwords", frozenset({"tea"})),
+        ):
+            self.assertEqual(mgr._tokenize_query("tea coffee"), ["coffee"])
+            self.assertEqual(mgr._tokenize_query("tea coffee"), ["coffee"])
+            loader.assert_not_called()
+        with patch.object(storage, "_stopwords", object()):
+            mgr._sparse_tokenize = None
+            with patch(
+                "astrbot.core.knowledge_base.retrieval.tokenizer.load_stopwords",
+                return_value={"coffee"},
+            ) as loader:
+                self.assertEqual(mgr._tokenize_query("tea coffee"), ["tea"])
+                loader.assert_called_once()
+        mgr._sparse_tokenize = None
+        with (
+            patch.object(type(mgr), "vec_db", property(lambda _: None)),
+            patch(
+                "astrbot.core.knowledge_base.retrieval.tokenizer.load_stopwords",
+                return_value={"coffee"},
+            ) as loader,
+        ):
+            self.assertEqual(mgr._tokenize_query("tea coffee"), ["tea"])
+            loader.assert_called_once()
 
     async def test_shared_personal_ranks_token_overlap_before_signal(self):
         self.mgr.config["recall_weight_importance"] = 2.0
@@ -628,6 +666,66 @@ class ScopeFanOutTests(RealStackTestCase):
                 "facts://personal",
             ],
         )
+
+    async def test_sparse_and_disclosure_scan_once_across_scopes(self):
+        self.mgr.config.update(recall_sparse_fusion=True, recall_dense_weight=0.0)
+        kb_id = self.mgr._kb_helper.kb.kb_id
+        db = self.mgr.vec_db
+        await db.insert("coffee", _group_meta("facts://sparse", kb_id=kb_id), "sparse")
+        for name, extra in (
+            ("own", {}),
+            ("other-kb", {"kb_id": "another-kb"}),
+            ("other-user", {"owner": "qq_u2"}),
+            ("other-domain", {"domain": "preferences"}),
+            ("other-chat", {"scope": "conversation", "umo": OTHER_GROUP_UMO}),
+        ):
+            meta = make_memory_meta(f"facts://{name}", disclosure="coffee", **extra)
+            meta.setdefault("kb_id", kb_id)
+            await db.insert(name, meta, name)
+        engine = db.document_storage.engine.sync_engine
+        scans = []
+        disclosure_queries = []
+
+        def observe(conn, cursor, statement, params, context, many):
+            if " MATCH " in statement:
+                scans.append("fts")
+            if "$.disclosure" in statement:
+                scans.append("disclosure")
+                disclosure_queries.append((statement, params))
+
+        sql_event.listen(engine, "before_cursor_execute", observe)
+        try:
+            hits = await self.mgr.recall_memories(
+                _group_event(), "coffee", domain="facts"
+            )
+        finally:
+            sql_event.remove(engine, "before_cursor_execute", observe)
+        self.assertCountEqual(scans, ["fts", "disclosure"])
+        # 重放捕获的 SQL，核对 Python 分桶前 SQLite 实际返回的行。
+        async with db.document_storage.engine.connect() as conn:
+            rows = await conn.exec_driver_sql(*disclosure_queries[0])
+            self.assertEqual(rows.scalars().all(), ["own"])
+        self.assertCountEqual(
+            [m["metadata"]["uri"] for m in hits], ["facts://own", "facts://sparse"]
+        )
+
+    async def test_invalid_metadata_does_not_hide_disclosure_hits(self):
+        db = self.mgr.vec_db
+        meta = _group_meta(
+            "facts://valid", kb_id=self.mgr._kb_helper.kb.kb_id, disclosure="coffee"
+        )
+        await db.insert("饮品偏好", meta, "valid")
+        # 旧库没有 JSON 生成列，可以存入损坏的 metadata。
+        async with db.document_storage.engine.begin() as conn:
+            execute = conn.exec_driver_sql
+            await execute("ALTER TABLE documents RENAME TO old_docs")
+            await execute("CREATE TABLE documents AS SELECT * FROM old_docs")
+            await execute(
+                "INSERT INTO documents(rowid, doc_id, text, metadata) VALUES (-1, 'bad', 'bad', '{')"
+            )
+        self.server.queue_embedding_error(500, "server down")
+        hits = await self.mgr.recall_memories(_group_event(), "coffee")
+        self.assertEqual([m["metadata"]["uri"] for m in hits], ["facts://valid"])
 
     async def test_length_retry_is_not_multiplied_by_scope_filters(self):
         before = len(self._embedding_requests())

@@ -17,6 +17,17 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ..core.extraction import normalize_extracted_scope
+from ..core.protocol import (
+    MemoryScope,
+    UMOInfo,
+    normalize_memory_scope,
+    validate_owner_ids,
+)
+from ..handlers.chatui_views import (
+    collect_review_uris,
+    review_op_stale_reason,
+)
 from .agents.analyst import AnalystAgent
 from .agents.curator import CuratorAgent
 from .agents.organizer import OrganizerAgent
@@ -42,34 +53,6 @@ from .memory_gate import (
 from .persona import PersonaSummaryProvider
 from .refusals import RefusedCandidates
 from .verifier import MaintenanceVerifier, VerificationTask
-
-try:  # 正常插件加载（包内相对导入）
-    from ..extraction_utils import normalize_extracted_scope
-    from ..memory_protocol import (
-        MemoryScope,
-        UMOInfo,
-        normalize_memory_scope,
-        validate_owner_ids,
-    )
-    from ..review_views import (
-        build_review_action_row,
-        collect_review_uris,
-        review_op_stale_reason,
-    )
-except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
-    from extraction_utils import normalize_extracted_scope
-    from memory_protocol import (
-        MemoryScope,
-        UMOInfo,
-        normalize_memory_scope,
-        validate_owner_ids,
-    )
-    from review_views import (
-        build_review_action_row,
-        collect_review_uris,
-        review_op_stale_reason,
-    )
-
 
 VALID_RUN_STAGES = frozenset(
     {"purge", "extract", "organizer", "analyst", "reviewer", "cycle"}
@@ -1560,6 +1543,8 @@ class MaintenanceRunner:
                 return
             from astrbot.api.event import MessageChain
             from astrbot.api.message_components import Plain
+
+            from ..handlers.button_actions import build_review_action_row
 
             is_chatui = self._is_chatui_target(umo)
             if not is_chatui and first_item is None and self._kv_get is not None:

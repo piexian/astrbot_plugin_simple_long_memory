@@ -14,6 +14,10 @@ from astrbot.core.agent.message import Message, TextPart, ThinkPart
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
 from astrbot.core.config_bindings import BINDING_KEY
+from astrbot_plugin_simple_long_memory.maintenance.llm import MaintenanceLLM
+from astrbot_plugin_simple_long_memory.maintenance.relations import extract_plain_text
+from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
+from astrbot_plugin_simple_long_memory.maintenance.scheduler import MaintenanceScheduler
 from real_stack import (
     CHAT_PROVIDER_ID,
     RealStackTestCase,
@@ -23,11 +27,6 @@ from real_stack import (
     real_message_event,
 )
 from sqlalchemy import text as sa_text
-
-from maintenance.llm import MaintenanceLLM
-from maintenance.relations import extract_plain_text
-from maintenance.runner import MaintenanceRunner
-from maintenance.scheduler import MaintenanceScheduler
 
 SECOND_CHAT_PROVIDER_ID = "test-chat-secondary"
 PLUGIN_CONFIG = {
@@ -532,9 +531,10 @@ class ConfigAndNotificationFixTests(RealStackTestCase):
     async def test_430_kb_vec_db_rebuild_keeps_helper_tables_and_rerank_live(self):
         """AstrBot 4.30 (#11544/#10263) 重建 vec_db 或重载 rerank 后，关联/接触/缓冲与重排保持可用。"""
         from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
-
-        from contact_index import ContactObservation
-        from maintenance.inbox import InboxRecord
+        from astrbot_plugin_simple_long_memory.core.contact_index import (
+            ContactObservation,
+        )
+        from astrbot_plugin_simple_long_memory.maintenance.inbox import InboxRecord
 
         kb_helper = self.mgr._kb_helper
         old_vec_db = kb_helper.vec_db

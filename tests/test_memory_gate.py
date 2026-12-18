@@ -12,6 +12,17 @@ import json
 import unittest
 
 from astrbot.api.provider import DecisionBooleanQuestion, LLMResponse, ProviderRequest
+from astrbot_plugin_simple_long_memory.maintenance.llm import MaintenanceLLM
+from astrbot_plugin_simple_long_memory.maintenance.memory_gate import (
+    GATE_CONTENT_MAX_CHARS,
+    GATE_DURABLE_MIN_PROBABILITY,
+    GATE_RISK_MAX_PROBABILITY,
+    GateCandidate,
+    LlmGenerateJudge,
+    MaintenanceLLMJudge,
+    MemoryGate,
+    _candidate_payload,
+)
 from real_stack import (
     CHAT_PROVIDER_ID,
     DEFAULT_DECISION_MODEL,
@@ -23,18 +34,6 @@ from real_stack import (
     decisions_by_request_probability,
     real_message_event,
     start_server,
-)
-
-from maintenance.llm import MaintenanceLLM
-from maintenance.memory_gate import (
-    GATE_CONTENT_MAX_CHARS,
-    GATE_DURABLE_MIN_PROBABILITY,
-    GATE_RISK_MAX_PROBABILITY,
-    GateCandidate,
-    LlmGenerateJudge,
-    MaintenanceLLMJudge,
-    MemoryGate,
-    _candidate_payload,
 )
 
 _APPROVED_PROBABILITIES = [0.95, 0.05, 0.05, 0.05]

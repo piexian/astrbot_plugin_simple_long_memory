@@ -21,9 +21,9 @@ from .llm import MaintenanceLLM
 from .runner import MaintenanceRunner
 
 if TYPE_CHECKING:
-    from astrbot.core.star.context import Context
+    from astrbot.api.star import Context
 
-    from ..memory_manager import MemoryManager
+    from ..core.manager import MemoryManager
 
 # AstrBot cron_manager 使用的星期格式为 sun=0/7，此处保持一致
 _WEEKDAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")

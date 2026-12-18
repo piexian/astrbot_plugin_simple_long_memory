@@ -6,16 +6,15 @@ import asyncio
 import json
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
+from astrbot_plugin_simple_long_memory.maintenance.agents.curator import CuratorAgent
+from astrbot_plugin_simple_long_memory.maintenance.inbox import ConversationBlock
+from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
 from real_stack import (
     CHAT_PROVIDER_ID,
     RealStackTestCase,
     plugin_main,
     real_message_event,
 )
-
-from maintenance.agents.curator import CuratorAgent
-from maintenance.inbox import ConversationBlock
-from maintenance.runner import MaintenanceRunner
 
 GROUP_UMO = "qq:GroupMessage:g1"
 

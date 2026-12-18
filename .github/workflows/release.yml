@@ -142,7 +142,7 @@ jobs:
           ZIP_NAME="${STAGE}-${TAG}.zip"
           rm -rf "$STAGE" "$ZIP_NAME"
           mkdir -p "$STAGE"
-          cp -r .astrbot-plugin maintenance skills views "$STAGE"/
+          cp -r .astrbot-plugin core handlers maintenance skills views "$STAGE"/
           find "$STAGE" -type d -name '__pycache__' -exec rm -rf {} +
           find "$STAGE" -type f -name '*.pyc' -delete
           cp CHANGELOG.md LICENSE README.md _conf_schema.json logo.png metadata.yaml ./*.py "$STAGE"/

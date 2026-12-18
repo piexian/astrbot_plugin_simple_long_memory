@@ -1,7 +1,7 @@
 """记忆提取解析共享工具。
 
 main.py 的自动提取路径与 maintenance.agents.curator 共用本模块；
-置于包根而非 main.py，避免 maintenance 包反向 import main 形成循环。
+由核心模块提供解析逻辑，避免后台整理反向导入插件入口。
 """
 
 from __future__ import annotations
@@ -10,28 +10,16 @@ import json
 import re
 from typing import Any
 
-try:  # 正常插件加载（包内相对导入）
-    from .memory_protocol import (
-        MemoryScope,
-        normalize_memory_scope,
-        normalize_session_type,
-    )
-    from .prompts import (
-        ALLOWED_MEMORY_TYPES,
-        MAX_EXTRACTED_MEMORIES,
-        sanitize_memory_content,
-    )
-except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
-    from memory_protocol import (
-        MemoryScope,
-        normalize_memory_scope,
-        normalize_session_type,
-    )
-    from prompts import (
-        ALLOWED_MEMORY_TYPES,
-        MAX_EXTRACTED_MEMORIES,
-        sanitize_memory_content,
-    )
+from .prompts import (
+    ALLOWED_MEMORY_TYPES,
+    MAX_EXTRACTED_MEMORIES,
+    sanitize_memory_content,
+)
+from .protocol import (
+    MemoryScope,
+    normalize_memory_scope,
+    normalize_session_type,
+)
 
 
 def sanitize_string_list(value: Any, limit: int = 8) -> list[str]:

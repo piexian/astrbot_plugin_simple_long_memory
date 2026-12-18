@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from astrbot_plugin_simple_long_memory.core.config import build_flat_config_view
 from real_stack import (
     EMBED_DIM,
     MemoryManager,
@@ -18,8 +19,6 @@ from real_stack import (
     real_message_event,
 )
 from sqlalchemy import event
-
-from config_compat import build_flat_config_view
 
 UMOInfo = plugin_main.UMOInfo
 

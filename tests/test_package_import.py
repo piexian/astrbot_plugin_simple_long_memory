@@ -39,6 +39,51 @@ class PackageImportBoundaryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assertIn("MemoryPlugin", result.stdout)
 
+    def test_entry_registers_memory_handlers(self):
+        import yaml
+        from astrbot.core.provider.register import llm_tools
+        from astrbot.core.star.filter.button_action import ButtonActionFilter
+        from astrbot.core.star.filter.command import CommandFilter
+        from astrbot.core.star.filter.command_group import CommandGroupFilter
+        from astrbot.core.star.filter.ui_action import UIActionFilter
+        from astrbot.core.star.star_handler import star_handlers_registry
+        from real_stack import MemoryPlugin
+
+        self.assertEqual(list(PROJECT_ROOT.glob("*.py")), [PROJECT_ROOT / "main.py"])
+        module = MemoryPlugin.__module__
+        handlers = star_handlers_registry.get_handlers_by_module_name(module)
+        filters = [item for h in handlers for item in h.event_filters]
+        views = yaml.safe_load((PROJECT_ROOT / "metadata.yaml").read_text("utf-8"))[
+            "views"
+        ]
+        commands = "list search show add edit restore deprecate stats test run forget clear rebuild review"
+        buttons = "list_page toggle_deprecated confirm cancel review_approve review_reject review_detail review_next"
+        tools = "contacts recall store update forget admin_query admin_mutate admin_ops"
+        self.assertCountEqual(
+            [f.group_name for f in filters if isinstance(f, CommandGroupFilter)],
+            ["memory"],
+        )
+        self.assertCountEqual(
+            [f.command_name for f in filters if isinstance(f, CommandFilter)],
+            commands.split(),
+        )
+        self.assertCountEqual(
+            [f.action_id for f in filters if isinstance(f, UIActionFilter)],
+            {action for view in views for action in view["actions"]},
+        )
+        self.assertCountEqual(
+            [f.action_id for f in filters if isinstance(f, ButtonActionFilter)],
+            [f"simple_long_memory:{name}" for name in buttons.split()],
+        )
+        self.assertCountEqual(
+            [
+                t.name
+                for t in llm_tools.func_list
+                if getattr(t.handler, "__module__", None) == module
+            ],
+            [f"memory_{name}" for name in tools.split()],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

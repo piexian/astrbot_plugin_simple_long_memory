@@ -10,9 +10,8 @@ import unittest
 from pathlib import Path
 
 from astrbot.core.config.astrbot_config import AstrBotConfig
+from astrbot_plugin_simple_long_memory.core.config import build_flat_config_view
 from real_stack import plugin_main
-
-from config_compat import build_flat_config_view
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
@@ -94,7 +93,9 @@ class RealConfigFlatViewTests(unittest.TestCase):
 
     def test_organizer_merge_batch_key_drives_sampling(self):
         # merge 采样读独立的 organizer_merge_batch_size，巡检批量不受影响
-        from maintenance.agents.organizer import OrganizerAgent
+        from astrbot_plugin_simple_long_memory.maintenance.agents.organizer import (
+            OrganizerAgent,
+        )
 
         def memories(count):
             return [

@@ -17,6 +17,11 @@ from pathlib import Path
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.db.vec_db.faiss_impl.document_storage import DocumentStorage
+from astrbot_plugin_simple_long_memory.core.mutations import (
+    TTL_EXPIRE_SET_CLAUSE,
+    TTL_EXPIRE_WHERE_CLAUSE,
+)
+from astrbot_plugin_simple_long_memory.core.protocol import format_memory_content
 from real_stack import (
     RealStackTestCase,
     make_memory_meta,
@@ -26,8 +31,6 @@ from real_stack import (
 from sqlalchemy import text as sa_text
 
 MemoryManager = memory_manager_module.MemoryManager
-TTL_EXPIRE_SET_CLAUSE = memory_manager_module.TTL_EXPIRE_SET_CLAUSE
-TTL_EXPIRE_WHERE_CLAUSE = memory_manager_module.TTL_EXPIRE_WHERE_CLAUSE
 
 COFFEE_VECTOR = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 RUNNING_VECTOR = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -495,7 +498,7 @@ class StoreMemoryDedupTests(RealStackTestCase):
         meta = make_memory_meta("facts://legacy", disclosure="早上", entities=["咖啡"])
         meta.pop("owner_user_id")
         meta["user_id"] = "qq_u1"
-        legacy = memory_manager_module.format_memory_content(content, meta)
+        legacy = format_memory_content(content, meta)
         await self.start_stack(
             with_decision=False,
             memories=[
