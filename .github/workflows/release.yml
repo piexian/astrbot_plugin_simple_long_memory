@@ -202,6 +202,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
+          cd "${GITHUB_WORKSPACE}"
           TARGET_SHA="${GITHUB_SHA}"
           REMOTE_SHA=$(git ls-remote origin "refs/tags/${TAG}^{}" "refs/tags/${TAG}" | awk 'NR==1 { first=$1 } /\^\{\}$/ { peeled=$1 } END { print (peeled != "" ? peeled : first) }')
           if [ -z "$REMOTE_SHA" ]; then
