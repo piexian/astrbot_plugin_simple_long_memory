@@ -797,3 +797,16 @@ class RealtimeWindowTests(RealStackTestCase):
         self.assertEqual(
             await self.plugin.get_kv_data(JOURNAL_KV_KEY, None), journal.state
         )
+
+    async def test_realtime_batch_ignores_rows_without_snapshot(self):
+        await self.sql(
+            "INSERT INTO maintenance_inbox "
+            "(umo, created_at, realtime_snapshot, realtime_batch) VALUES "
+            "('qq:FriendMessage:u1','2026-01-01',NULL,'empty-key'), "
+            "('qq:FriendMessage:u1','2026-01-01',NULL,'mixed-key'), "
+            "('qq:FriendMessage:u1','2026-01-01','{}','mixed-key')"
+        )
+        windows = self.mgr.inbox.realtime
+        self.assertIsNone(await windows.load("empty-key"))
+        await windows.save_plan("mixed-key", {"refused": True})
+        self.assertEqual((await windows.load("mixed-key")).plan, {"refused": True})

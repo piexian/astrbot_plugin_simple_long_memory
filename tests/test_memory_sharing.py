@@ -17,6 +17,7 @@ from real_stack import (
     plugin_main,
     real_message_event,
 )
+from sqlalchemy import event
 
 from config_compat import build_flat_config_view
 
@@ -639,7 +640,9 @@ class LinkedRecallTests(RealStackTestCase):
         foreign = await self.add_doc("private", owner="qq_alice")
         ordinary = await self.add_doc("ordinary", is_memory_record=False)
         await self.add_doc("a", doc_id="old-a", deprecated=True)
-        a, b, c, d = [await self.add_doc(name) for name in "abcd"]
+        a = await self.add_doc("a")
+        b = await self.add_doc("b", deprecated=None)
+        c, d = [await self.add_doc(name) for name in "cd"]
         excluded = await self.add_doc("excluded")
 
         edges = []
@@ -659,6 +662,16 @@ class LinkedRecallTests(RealStackTestCase):
         )
         await self.add_edges(edges)
 
+        engine = self.mgr.vec_db.document_storage.engine.sync_engine
+        ranked_streams = []
+
+        def observe_ranked(conn, cursor, statement, parameters, context, executemany):
+            if "FROM edges" in statement:
+                ranked_streams.append(context.execution_options.get("stream_results"))
+
+        event.listen(engine, "before_cursor_execute", observe_ranked)
+        self.addCleanup(event.remove, engine, "before_cursor_execute", observe_ranked)
+
         recalled = await self.recall(top_k=10)
         self.assertEqual(self.uris(recalled), [root, a, b])
         self.assertEqual(recalled[1]["doc_id"], "a")
@@ -670,6 +683,8 @@ class LinkedRecallTests(RealStackTestCase):
             [root, foreign, a],
         )
         self.assertEqual(await self.mgr.link_manager.count_links(), 14)
+        self.assertTrue(ranked_streams)
+        self.assertFalse(any(ranked_streams))
 
     async def test_rank_and_provenance_merge_only_edges_from_first_five_hits(self):
         roots = [

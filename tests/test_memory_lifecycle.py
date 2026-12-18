@@ -532,6 +532,25 @@ class StoreMemoryDedupTests(RealStackTestCase):
         )
         self.assertEqual(len(docs), 1)
 
+    async def test_bump_recall_stats_only_updates_current_kb(self):
+        await self.start_stack(with_decision=False)
+        uri = "facts://coffee"
+        kb_id = self.mgr._kb_helper.kb.kb_id
+        for key in (kb_id, "other-kb"):
+            await self.mgr.vec_db.insert(
+                "手冲咖啡", make_memory_meta(uri, kb_id=key), key
+            )
+        updated = await self.mgr._bump_recall_stats([uri])
+        docs = await self.mgr.vec_db.document_storage.get_documents(
+            metadata_filters={"uri": uri}, limit=10
+        )
+        recalls = {}
+        for doc in docs:
+            meta = _doc_metadata(doc)
+            recalls[meta["kb_id"]] = meta.get("recall_count", 0)
+        self.assertEqual(updated, 1)
+        self.assertEqual(recalls, {kb_id: 1, "other-kb": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

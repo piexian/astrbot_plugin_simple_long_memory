@@ -147,6 +147,7 @@ class MemoryLinkManager:
               AND confidence >= :min_confidence
             GROUP BY neighbor_uri
             ORDER BY MAX(confidence) DESC, neighbor_uri
+            LIMIT :page_size OFFSET :offset
         """).bindparams(
             bindparam("seeds", expanding=True),
             bindparam("primary", expanding=True),
@@ -157,23 +158,31 @@ class MemoryLinkManager:
             SELECT doc_id, text, metadata FROM documents
             WHERE json_extract(metadata, '$.uri') IN :uris
               AND json_extract(metadata, '$.is_memory_record') = 1
-              AND json_extract(metadata, '$.deprecated') = 0
+              AND json_extract(metadata, '$.deprecated') IS NOT 1
             ORDER BY id
         """).bindparams(bindparam("uris", expanding=True))
 
         vec_db = await self._ready_vec_db()
         async with vec_db.document_storage.get_session() as session:
-            ranked = await session.stream(
-                ranked_neighbors,
-                {
-                    "seeds": seed_uris,
-                    "primary": primary_uris,
-                    "relations": sorted(INJECTABLE_RELATIONS),
-                    "min_confidence": min_confidence,
-                },
-            )
-            try:
-                async for batch in ranked.partitions(16):
+            # 有界页完整取回后再分批查询活跃端点，按需翻页。
+            page_size = 64
+            offset = 0
+            while True:
+                ranked = (
+                    await session.execute(
+                        ranked_neighbors,
+                        {
+                            "seeds": seed_uris,
+                            "primary": primary_uris,
+                            "relations": sorted(INJECTABLE_RELATIONS),
+                            "min_confidence": min_confidence,
+                            "page_size": page_size,
+                            "offset": offset,
+                        },
+                    )
+                ).all()
+                for start in range(0, len(ranked), 16):
+                    batch = ranked[start : start + 16]
                     docs_by_uri: dict[str, list[dict[str, Any]]] = {}
                     rows = await session.execute(
                         active_documents, {"uris": [n.neighbor_uri for n in batch]}
@@ -200,8 +209,9 @@ class MemoryLinkManager:
                                 ),
                             )
                             yield doc
-            finally:
-                await ranked.close()
+                if len(ranked) < page_size:
+                    break
+                offset += page_size
 
     async def get_links_for_uri(
         self,

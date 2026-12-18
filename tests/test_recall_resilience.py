@@ -23,6 +23,7 @@ from real_stack import (
     plugin_main,
     real_message_event,
 )
+from sqlalchemy import text
 
 from dense_recall import retrieve_with_vector
 from recall_utils import is_query_length_error, query_max_chars, recall_timeout
@@ -340,6 +341,19 @@ class RecallResilienceTests(RealStackTestCase):
         return [
             entry for entry in self.server.request_log if entry["kind"] == "embeddings"
         ]
+
+    async def test_sql_filters_match_boolean_metadata(self):
+        await self._seed(deprecated=None)
+        matches = []
+        async with self.mgr.vec_db.document_storage.get_session() as session:
+            for key in ("is_memory_record", "deprecated"):
+                for value in (True, False):
+                    where, params = self.mgr._filters_to_sql({key: value})
+                    query = text(f"SELECT COUNT(*) FROM documents WHERE {where}")
+                    matches.append(await session.scalar(query, params))
+        self.assertEqual(matches, [1, 0, 0, 1])
+        with self.assertRaises(ValueError):
+            self.mgr._filters_to_sql({"bad-key": "x"})
 
     async def test_scope_channels_share_one_length_retry(self):
         await self._seed()

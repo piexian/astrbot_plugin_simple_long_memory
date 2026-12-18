@@ -4,7 +4,7 @@
 硬约束（对齐 Memento LLMClient）：
   - 仅后台整理模块可调用
   - 候选对先经向量预筛，再交 LLM 裁决
-  - pair-hash 磁盘缓存，同对同模型永不重判
+  - pair-hash 磁盘缓存，同对同模型在缓存有效期内不重判
   - 三态裁决：link / merge / none / None（不可用/解析失败保持现状）
 """
 
@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 import json
 import os
 import re
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -183,6 +185,40 @@ class MaintenanceLLM:
             )
         except Exception as e:
             logger.debug("[简单长期记忆] LLM 缓存写入失败: %s", type(e).__name__)
+
+    def prune_cache(self, max_age_days: int = 30, max_files: int = 5000) -> int:
+        """按修改时间删除过期和超量的缓存文件，返回删除数。"""
+        cutoff = time.time() - max_age_days * 86400
+        kept: list[tuple[float, str]] = []
+        removed = 0
+        try:
+            with os.scandir(self._cache_dir) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                        path = entry.path
+                        if mtime >= cutoff:
+                            # 小顶堆只保留最新的 max_files 条，避免一次载入整个目录。
+                            heapq.heappush(kept, (mtime, path))
+                            if len(kept) <= max_files:
+                                continue
+                            _, path = heapq.heappop(kept)
+                        os.unlink(path)
+                        removed += 1
+                    except OSError as exc:
+                        logger.debug(
+                            "[简单长期记忆] LLM 缓存文件清理失败: %s",
+                            type(exc).__name__,
+                        )
+        except FileNotFoundError:
+            return removed
+        except OSError as exc:
+            logger.debug("[简单长期记忆] LLM 缓存目录扫描失败: %s", type(exc).__name__)
+        return removed
 
     # ─── JSON 解析 ──────────────────────────────────────────
 

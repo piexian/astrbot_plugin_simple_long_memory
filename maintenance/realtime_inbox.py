@@ -179,7 +179,8 @@ class RealtimeWindows:
                     await session.execute(
                         text(
                             "SELECT id, realtime_snapshot, realtime_plan FROM maintenance_inbox "
-                            "WHERE realtime_batch = :key AND status != 'upstream_refused' ORDER BY id"
+                            "WHERE realtime_batch = :key AND status != 'upstream_refused' "
+                            "AND realtime_snapshot IS NOT NULL ORDER BY id"
                         ),
                         {"key": key},
                     )
@@ -206,7 +207,7 @@ class RealtimeWindows:
                 text(
                     "UPDATE maintenance_inbox SET realtime_plan = :plan WHERE id = "
                     "(SELECT MIN(id) FROM maintenance_inbox WHERE realtime_batch = :key "
-                    "AND status != 'upstream_refused')"
+                    "AND status != 'upstream_refused' AND realtime_snapshot IS NOT NULL)"
                 ),
                 {"key": key, "plan": json.dumps(plan, ensure_ascii=False)},
             )
