@@ -352,7 +352,11 @@
     }
   }
 
-  refreshBtn.addEventListener("click", () => submit("memory_stats_refresh", {}));
+  refreshBtn.addEventListener("click", () =>
+    submit("memory_stats_refresh", {
+      all_users: Boolean(lastData && lastData.all_users),
+    }),
+  );
   scopePersonalBtn.addEventListener("click", () => {
     if (!busy && lastData && lastData.all_users) {
       submit("memory_stats_refresh", { all_users: false });

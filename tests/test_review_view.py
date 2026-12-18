@@ -444,6 +444,14 @@ class ReviewViewRealStackTests(RealStackTestCase):
         self.assertEqual(result.data["items"][0]["summary"], "用户喜欢拿铁")
 
         uri = await self._store_review_memory("手冲偏好")
+        await self._store_review_memory("咖啡不加糖")
+        await self._store_review_memory("咖啡偏好浅烘焙")
+        memories, total, truncated = await self.plugin._fetch_memory_page(
+            event, query="咖啡", page_size=1, all_users=True
+        )
+        self.assertEqual(len(memories), 1)
+        self.assertEqual(total, 3)
+        self.assertFalse(truncated)
         for args, handler, expected in (
             ("list", self.plugin.cmd_list, "memory_browser"),
             (f"show {uri}", self.plugin.cmd_show, "memory_editor"),

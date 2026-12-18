@@ -4642,6 +4642,7 @@ class MemoryManager:
             doc = old_docs[0]
             old_meta = _safe_parse_metadata(doc.get("metadata", {}))
             old_meta["deprecated"] = True
+            old_meta["version"] = int(old_meta.get("version", 1)) + 1
             old_meta["deprecated_at"] = datetime.now(timezone.utc).isoformat()
             old_meta["deprecated_reason"] = reason or "deprecated"
 

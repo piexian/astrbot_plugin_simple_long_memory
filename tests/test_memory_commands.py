@@ -1490,8 +1490,12 @@ class UserMemoryToolTests(_PluginCase):
             "cmd_edit", _event(message_str=f"memory edit {uri} --importance 2")
         )
         self.assertEqual(edited, [f"已更新记忆: {uri}"])
-        self.assertEqual((await self.doc_meta(uri))["importance"], 2)
+        meta_before_deprecate = await self.doc_meta(uri)
+        self.assertEqual(meta_before_deprecate["importance"], 2)
         self.assertTrue(await self.mgr.deprecate_memory(uri, "测试废弃"))
+        self.assertEqual(
+            (await self.doc_meta(uri))["version"], meta_before_deprecate["version"] + 1
+        )
         self.assertEqual(
             await self.cmd(
                 "cmd_restore", _event(sender="u2", message_str=f"memory restore {uri}")

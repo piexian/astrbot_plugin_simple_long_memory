@@ -3208,19 +3208,18 @@ class MemoryPlugin(Star):
         if query:
             offset = (page - 1) * page_size
             if offset >= MEMORY_RECALL_BROWSE_LIMIT:
-                return [], offset, False
-            fetch_k = min(page * page_size + 1, MEMORY_RECALL_BROWSE_LIMIT)
+                return [], MEMORY_RECALL_BROWSE_LIMIT, False
             recalled = await self.memory_mgr.recall_memories(
                 event,
                 query,
                 all_users=all_users,
-                top_k=fetch_k,
+                top_k=MEMORY_RECALL_BROWSE_LIMIT + 1,
                 source="command_search",
             )
-            items = recalled[offset : offset + page_size]
-            has_more = len(recalled) > page * page_size
-            total = offset + len(items) + (1 if has_more else 0)
-            return items, total, has_more
+            capped = recalled[:MEMORY_RECALL_BROWSE_LIMIT]
+            items = capped[offset : offset + page_size]
+            truncated = len(recalled) > MEMORY_RECALL_BROWSE_LIMIT
+            return items, len(capped), truncated
         return await self.memory_mgr.list_memories(
             event, page=page, page_size=page_size, all_users=all_users
         )
@@ -4168,6 +4167,9 @@ class MemoryPlugin(Star):
     @memory_group.command("run")
     async def cmd_run(self, event: AstrMessageEvent):
         """真实执行后台阶段（管理员） /memory run [purge|extract|organizer|analyst|reviewer|cycle]"""
+        if err := _ensure_initialized(self.memory_mgr):
+            yield event.plain_result(err)
+            return
         if not event.is_admin():
             yield event.plain_result("该操作需要管理员权限")
             return
@@ -4327,10 +4329,7 @@ class MemoryPlugin(Star):
         ):
             yield event.plain_result(err)
             return
-        if _chatui_view_supported(event):
-            if not event.is_admin():
-                yield event.plain_result("该操作需要管理员权限")
-                return
+        if _chatui_view_supported(event) and event.is_admin():
             preview = await self._build_clear_preview(
                 event, all_users=args["all"], target_user_id=args["user"]
             )
@@ -4635,6 +4634,7 @@ class MemoryPlugin(Star):
         report = await self._run_view_job(
             event, self._run_maintenance_stage(event, normalized)
         )
+        view_all_users = bool(interaction.view.data.get("all_users"))
         if report is None:
             payload = dict(interaction.view.data)
             payload["notice"] = "任务仍在后台执行，完成后会在本会话发送结果"
@@ -4645,6 +4645,7 @@ class MemoryPlugin(Star):
         yield event.view_result(
             data=await self._build_console_payload(
                 event,
+                all_users=view_all_users,
                 stage=normalized,
                 notice=report if succeeded else "",
                 error="" if succeeded else report,
@@ -4665,6 +4666,7 @@ class MemoryPlugin(Star):
             raise PermissionError("该操作需要管理员权限")
         if err := _ensure_initialized(self.memory_mgr):
             raise RuntimeError(err)
+        view_all_users = bool(interaction.view.data.get("all_users"))
         if not isinstance(op, str) or op not in {"clear", "rebuild"}:
             raise ValueError("无效操作类型")
         if is_confirm and is_cancel:
@@ -4676,7 +4678,9 @@ class MemoryPlugin(Star):
                 raise ValueError("取消请求参数无效")
             yield event.view_result(
                 data=await self._build_console_payload(
-                    event, notice="操作已取消，未执行"
+                    event,
+                    all_users=view_all_users,
+                    notice="操作已取消，未执行",
                 )
             )
             return
@@ -4704,10 +4708,12 @@ class MemoryPlugin(Star):
                     else await self._build_rebuild_preview(event)
                 )
             except ValueError as exc:
-                payload = await self._build_console_payload(event, error=str(exc))
+                payload = await self._build_console_payload(
+                    event, all_users=view_all_users, error=str(exc)
+                )
             else:
                 payload = await self._build_console_payload(
-                    event, all_users=all_users, preview=preview
+                    event, all_users=view_all_users, preview=preview
                 )
             yield event.view_result(data=payload)
             return
@@ -4715,7 +4721,9 @@ class MemoryPlugin(Star):
         preview = interaction.view.data.get("preview")
         if error := self._validate_console_preview(event, op, preview):
             yield event.view_result(
-                data=await self._build_console_payload(event, error=error)
+                data=await self._build_console_payload(
+                    event, all_users=view_all_users, error=error
+                )
             )
             return
 
@@ -4761,13 +4769,14 @@ class MemoryPlugin(Star):
             return
         if not notice.startswith(("[重建完成]", "已清空")):
             yield event.view_result(
-                data=await self._build_console_payload(event, error=notice)
+                data=await self._build_console_payload(
+                    event, all_users=view_all_users, error=notice
+                )
             )
             return
-        all_users = bool(preview.get("all_users", False)) if op == "clear" else False
         yield event.view_result(
             data=await self._build_console_payload(
-                event, all_users=all_users, notice=notice
+                event, all_users=view_all_users, notice=notice
             )
         )
 
