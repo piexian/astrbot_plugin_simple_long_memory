@@ -13,6 +13,25 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
+from astrbot_plugin_simple_long_memory.core.prompts import sanitize_memory_content
+from astrbot_plugin_simple_long_memory.core.protocol import UMOInfo
+from astrbot_plugin_simple_long_memory.maintenance.agents.curator import (
+    SOURCE_EXCERPT_MAX_CHARS,
+    CuratorAgent,
+)
+from astrbot_plugin_simple_long_memory.maintenance.agents.reviewer import ReviewerAgent
+from astrbot_plugin_simple_long_memory.maintenance.extraction_journal import (
+    JOURNAL_KV_KEY,
+)
+from astrbot_plugin_simple_long_memory.maintenance.inbox import (
+    ConversationBlock,
+    InboxRecord,
+)
+from astrbot_plugin_simple_long_memory.maintenance.memory_gate import (
+    GATE_BATCH_MAX_CHARS,
+    GATE_HEADS,
+)
+from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
 from real_stack import (
     PLUGIN_DECISION_PROVIDER_ID,
     RealStackTestCase,
@@ -20,15 +39,6 @@ from real_stack import (
     decisions_by_request_probability,
     real_message_event,
 )
-
-from maintenance.agents.curator import SOURCE_EXCERPT_MAX_CHARS, CuratorAgent
-from maintenance.agents.reviewer import ReviewerAgent
-from maintenance.extraction_journal import JOURNAL_KV_KEY
-from maintenance.inbox import ConversationBlock, InboxRecord
-from maintenance.memory_gate import GATE_BATCH_MAX_CHARS, GATE_HEADS
-from maintenance.runner import MaintenanceRunner
-from memory_protocol import UMOInfo
-from prompts import sanitize_memory_content
 
 _GATE_APPROVED = [0.95, 0.05, 0.05, 0.05]
 _GATE_REJECTED = [0.1, 0.05, 0.05, 0.05]

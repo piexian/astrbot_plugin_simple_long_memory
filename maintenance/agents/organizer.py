@@ -16,6 +16,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ...core.prompts import sanitize_memory_content
 from ..decision_provider import UpstreamRefused
 from ..llm import MaintenanceLLM
 from ..memory_gate import (
@@ -33,11 +34,6 @@ from ..prompts import ORGANIZER_CLEANING_PROMPT, build_prompt
 from ..refusals import RefusedCandidates
 from ..relations import valid_unit_number
 from ..verifier import VerificationTask
-
-try:  # 正常插件加载（包内相对导入）
-    from ...prompts import sanitize_memory_content
-except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
-    from prompts import sanitize_memory_content
 
 # 巡检优先的风险词：相对时间、指令腔、情绪记账、例行任务回执与脚本执行流水噪音
 _INSPECTION_RISK_RE = re.compile(

@@ -14,6 +14,12 @@ import unittest
 from unittest.mock import patch
 
 from astrbot.api.provider import ProviderRequest
+from astrbot_plugin_simple_long_memory.core.recall import (
+    is_query_length_error,
+    query_max_chars,
+    recall_timeout,
+    retrieve_with_vector,
+)
 from real_stack import (
     CHAT_PROVIDER_ID,
     EMBED_DIM,
@@ -25,9 +31,6 @@ from real_stack import (
 )
 from sqlalchemy import event as sql_event
 from sqlalchemy import text
-
-from dense_recall import retrieve_with_vector
-from recall_utils import is_query_length_error, query_max_chars, recall_timeout
 
 RECENT_CREATED_AT = "2026-11-27T00:00:00+00:00"
 OWNER_USER_ID = "qq_u1"

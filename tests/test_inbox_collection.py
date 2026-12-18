@@ -16,14 +16,16 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
+from astrbot_plugin_simple_long_memory.maintenance.inbox import (
+    INBOX_MAX_RETRIES,
+    InboxRecord,
+)
 from real_stack import (
     CHAT_PROVIDER_ID,
     RealStackTestCase,
     real_message_event,
 )
 from sqlalchemy import text as sa_text
-
-from maintenance.inbox import INBOX_MAX_RETRIES, InboxRecord
 
 
 def _now() -> datetime:

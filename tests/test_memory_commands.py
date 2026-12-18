@@ -17,6 +17,16 @@ from unittest.mock import AsyncMock, patch
 import astrbot.api.message_components as Comp
 from astrbot.core.pipeline.process_stage.stage import ProcessStage
 from astrbot.core.utils.session_waiter import FILTERS, USER_SESSIONS
+from astrbot_plugin_simple_long_memory.core.contact_index import (
+    ContactIndex,
+    ContactObservation,
+)
+from astrbot_plugin_simple_long_memory.handlers import commands
+from astrbot_plugin_simple_long_memory.maintenance.inbox import (
+    InboxRecord,
+    MaintenanceInbox,
+)
+from astrbot_plugin_simple_long_memory.maintenance.links import MemoryLinkManager
 from real_stack import (
     CHAT_PROVIDER_ID,
     EMBEDDING_PROVIDER_ID,
@@ -26,13 +36,8 @@ from real_stack import (
     decisions_by_request_probability,
     make_memory_meta,
     memory_manager_module,
-    plugin_main,
     real_message_event,
 )
-
-from contact_index import ContactIndex, ContactObservation
-from maintenance.inbox import InboxRecord, MaintenanceInbox
-from maintenance.links import MemoryLinkManager
 
 PRIVATE_UMO = "qq:private:u1"
 OTHER_PRIVATE_UMO = "qq:private:u2"
@@ -155,7 +160,7 @@ class _PluginCase(RealStackTestCase):
         handler = getattr(MemoryPlugin, name)
         if not replies:
             return await collect_command_text(handler(self.plugin, event))
-        session_id = plugin_main._ConfirmationSessionFilter(event).session_id
+        session_id = commands._ConfirmationSessionFilter(event).session_id
         collector = asyncio.ensure_future(
             collect_command_text(handler(self.plugin, event))
         )
@@ -173,7 +178,7 @@ class ConfirmationSessionTests(RealStackTestCase):
     async def test_confirmation_filter_and_lifecycle(self):
         # 过滤器只认原事件的身份组合：同群不同发送者、同发送者不同群都不得进入
         original = _event(sender="admin", admin=True, umo=GROUP_UMO, group_id="g1")
-        session_filter = plugin_main._ConfirmationSessionFilter(original)
+        session_filter = commands._ConfirmationSessionFilter(original)
         self.assertEqual(session_filter.filter(original), session_filter.session_id)
         self.assertEqual(
             session_filter.filter(_event(sender="admin", umo=GROUP_UMO, group_id="g1")),
@@ -191,10 +196,10 @@ class ConfirmationSessionTests(RealStackTestCase):
 
         # 确认：无关消息不结束等待，确认词返回 confirmed 并清空会话与等待集合
         event = _event(message_str="memory clear")
-        session_id = plugin_main._ConfirmationSessionFilter(event).session_id
+        session_id = commands._ConfirmationSessionFilter(event).session_id
         waiters: set = set()
         waiter_task = asyncio.ensure_future(
-            plugin_main._wait_for_confirmation(event, waiters, timeout=5)
+            commands._wait_for_confirmation(event, waiters, timeout=5)
         )
         await _await_session(session_id)
         await _dispatch_reply(event, "其他消息")
@@ -209,14 +214,14 @@ class ConfirmationSessionTests(RealStackTestCase):
 
         # 超时与取消各自返回对应状态，同样不残留等待者
         timeout_waiters: set = set()
-        timed_out = await plugin_main._wait_for_confirmation(
+        timed_out = await commands._wait_for_confirmation(
             event, timeout_waiters, timeout=0.1
         )
         self.assertEqual(timed_out.status, "timeout")
         self.assertEqual(timeout_waiters, set())
         cancel_waiters: set = set()
         cancel_task = asyncio.ensure_future(
-            plugin_main._wait_for_confirmation(event, cancel_waiters, timeout=5)
+            commands._wait_for_confirmation(event, cancel_waiters, timeout=5)
         )
         await _await_session(session_id)
         await _dispatch_reply(event, "取消")
@@ -254,16 +259,16 @@ class MemoryCommandTests(_PluginCase):
     async def test_clear_and_forget_scope_paths(self):
         # 普通用户只能改自己的记忆，跨用户与全量清空都需要管理员
         member = _event(sender="u1")
-        self.assertIsNone(plugin_main.authorize_memory_mutation(member))
+        self.assertIsNone(commands.authorize_memory_mutation(member))
         self.assertIsNone(
-            plugin_main.authorize_memory_mutation(member, target_user_id="qq_u1")
+            commands.authorize_memory_mutation(member, target_user_id="qq_u1")
         )
-        rejected = plugin_main.authorize_memory_mutation(member, target_user_id="qq_u2")
+        rejected = commands.authorize_memory_mutation(member, target_user_id="qq_u2")
         self.assertEqual(rejected, "普通用户只能修改自己的记忆")
-        rejected = plugin_main.authorize_memory_mutation(member, all_users=True)
+        rejected = commands.authorize_memory_mutation(member, all_users=True)
         self.assertEqual(rejected, "该操作需要管理员权限")
         self.assertIsNone(
-            plugin_main.authorize_memory_mutation(
+            commands.authorize_memory_mutation(
                 _event(sender="admin", admin=True),
                 target_user_id="qq_u2",
                 all_users=True,
@@ -295,7 +300,7 @@ class MemoryCommandTests(_PluginCase):
         ]
         denied = [r async for r in self.plugin.confirm_cancel_button(outsider)]
         self.assertIn("仅原发起者", denied[0].get_plain_text())
-        session_id = plugin_main._ConfirmationSessionFilter(event).session_id
+        session_id = commands._ConfirmationSessionFilter(event).session_id
         self.assertIn(session_id, USER_SESSIONS)
         owner_click = _reply_event(event, "")
         owner_click.message_obj.message = outsider.message_obj.message
@@ -553,7 +558,7 @@ class MemoryCommandTests(_PluginCase):
         self.assertEqual(cancelled[-1], "操作已取消，未审批任何条目")
         self.assertEqual(len(await self.active_docs()), 0)
 
-        session_id = plugin_main._ConfirmationSessionFilter(admin_event).session_id
+        session_id = commands._ConfirmationSessionFilter(admin_event).session_id
         collector = asyncio.ensure_future(
             collect_command_text(MemoryPlugin.cmd_review(self.plugin, admin_event))
         )
@@ -720,7 +725,7 @@ class AdministratorMemoryToolTests(_PluginCase):
         # 预览给出精确目标与指纹，确认码匹配后才真正删除
         uri = "facts://personal-rule"
         preview = await self.preview_removal(uri, "personal", "qq_alice")
-        confirmation = plugin_main._confirmation_code(
+        confirmation = commands._confirmation_code(
             "remove-admin", preview["fingerprint"]
         )
         result = await self.remove_admin(admin, uri, "personal", "qq_alice")
@@ -741,7 +746,7 @@ class AdministratorMemoryToolTests(_PluginCase):
         await self.mgr.vec_db.insert(
             "个人规则 rule（更新）", record, "doc-personal-new"
         )
-        stale = plugin_main._confirmation_code("remove-admin", fingerprint)
+        stale = commands._confirmation_code("remove-admin", fingerprint)
         result = await self.remove_admin(admin, uri, "personal", "qq_alice", stale)
         # 指纹已变：旧确认码不再匹配，只回新的预览，不执行任何删除
         self.assertTrue(
@@ -753,10 +758,10 @@ class AdministratorMemoryToolTests(_PluginCase):
         current = await self.preview_removal(uri, "personal", "qq_alice")
         self.assertNotEqual(current["fingerprint"], fingerprint)
         self.assertIn(
-            plugin_main._confirmation_code("remove-admin", current["fingerprint"]),
+            commands._confirmation_code("remove-admin", current["fingerprint"]),
             result,
         )
-        fresh = plugin_main._confirmation_code("remove-admin", current["fingerprint"])
+        fresh = commands._confirmation_code("remove-admin", current["fingerprint"])
         result = await self.remove_admin(admin, uri, "personal", "qq_alice", fresh)
         self.assertEqual(result, f"Memory deleted: {uri} (2 record(s))")
         self.assertNotIn(uri, await _active_uris(self.mgr))
@@ -949,7 +954,7 @@ class RebuildMigrationTests(_PluginCase):
     async def answers(self, name, event, *replies):
         """依次投递多轮回复：先等上一轮退场，再等新会话注册。"""
         handler = getattr(MemoryPlugin, name)
-        session_id = plugin_main._ConfirmationSessionFilter(event).session_id
+        session_id = commands._ConfirmationSessionFilter(event).session_id
         collector = asyncio.ensure_future(
             collect_command_text(handler(self.plugin, event))
         )

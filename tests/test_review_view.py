@@ -14,7 +14,8 @@ import yaml
 from astrbot.api.interactive_ui import ViewSpec
 from astrbot.core.star.filter.ui_action import UIActionFilter
 from astrbot.core.star.star_handler import EventType, star_handlers_registry
-from real_stack import RealStackTestCase, plugin_main, real_message_event
+from astrbot_plugin_simple_long_memory.handlers import chatui_views
+from real_stack import RealStackTestCase, real_message_event
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CARD_ACTIONS = {"inspect", "approve", "reject", "approve_all", "refresh"}
@@ -216,7 +217,7 @@ class ReviewViewContractTests(unittest.TestCase):
                 self.assertTrue(
                     str(data["metadata"].get(key, "")).strip(), f"{locale}:{key}"
                 )
-            card_text = data["views"][plugin_main.REVIEW_VIEW_NAME]
+            card_text = data["views"][chatui_views.REVIEW_VIEW_NAME]
             for key in (
                 "title",
                 "description",
@@ -230,7 +231,7 @@ class ReviewViewContractTests(unittest.TestCase):
                 "action_failed",
             ):
                 self.assertTrue(str(card_text.get(key, "")).strip(), f"{locale}:{key}")
-            detail_text = data["views"][plugin_main.REVIEW_DETAIL_VIEW_NAME]
+            detail_text = data["views"][chatui_views.REVIEW_DETAIL_VIEW_NAME]
             for key in (
                 "title",
                 "description",
@@ -252,7 +253,7 @@ class ReviewViewContractTests(unittest.TestCase):
                 )
 
     def test_review_op_stale_and_detail_rendering_contract(self):
-        from review_views import (
+        from astrbot_plugin_simple_long_memory.handlers.chatui_views import (
             build_review_detail_item,
             review_item_summary,
             review_op_has_active_memory,
@@ -385,7 +386,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         action_id: str,
         target_id: int | None = None,
         *,
-        view_name: str = plugin_main.REVIEW_VIEW_NAME,
+        view_name: str = chatui_views.REVIEW_VIEW_NAME,
         payload: dict | None = None,
         view_data: dict | None = None,
         support_ui_interaction: bool = True,
@@ -434,7 +435,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         self.assertEqual(len(results), 1)
         result = results[0]
         self.assertIsInstance(result, ViewResult)
-        self.assertEqual(result.name, plugin_main.REVIEW_VIEW_NAME)
+        self.assertEqual(result.name, chatui_views.REVIEW_VIEW_NAME)
         self.assertEqual(result.title, "记忆待审列表")
         # 文本回退必须保留 approve/reject 用法说明
         self.assertIn("/memory review approve <id>", result.text)
@@ -668,7 +669,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
                 data={"id": "not-a-number"},
                 view=ViewContext(
                     id="view-1",
-                    name=plugin_main.REVIEW_VIEW_NAME,
+                    name=chatui_views.REVIEW_VIEW_NAME,
                     version=1,
                     revision=1,
                     data={"items": []},
@@ -814,7 +815,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         self.assertEqual(len(results), 2)
         workbench_res, card_res = results
         self.assertIsInstance(workbench_res, ViewResult)
-        self.assertEqual(workbench_res.name, plugin_main.REVIEW_DETAIL_VIEW_NAME)
+        self.assertEqual(workbench_res.name, chatui_views.REVIEW_DETAIL_VIEW_NAME)
         self.assertEqual(workbench_res.title, "记忆审核详情")
         self.assertIn("2026-10-20 日报执行完成", workbench_res.text)
         self.assertIn("2026-10-21 日报执行完成", workbench_res.text)
@@ -838,7 +839,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
 
         # 工作台同标签切换到 #11：能同时呈现旧记忆与新记忆详情
         select_event = self._interaction_event(
-            "select", 11, view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME
+            "select", 11, view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME
         )
         selected_results = await self._collect(
             self.plugin.review_select_action(select_event)
@@ -882,7 +883,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
 
         # 在工作台直接批准 #21：执行写入并自动切到下一条 #22，提示明确标出已切换目标
         approve_event = self._interaction_event(
-            "approve", 21, view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME
+            "approve", 21, view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME
         )
         approved = await self._collect(self.plugin.review_approve_action(approve_event))
         self.assertEqual(len(approved), 1)
@@ -895,7 +896,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
 
         # 刷新工作台保持当前选中项
         refresh_event = self._interaction_event(
-            "refresh", 22, view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME
+            "refresh", 22, view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME
         )
         refreshed = await self._collect(
             self.plugin.review_refresh_action(refresh_event)
@@ -971,9 +972,9 @@ class ReviewViewRealStackTests(RealStackTestCase):
             self.assertEqual(len(sent_chains), 1)
             comp = sent_chains[0].chain[0]
             self.assertIsInstance(comp, InteractiveView)
-            self.assertEqual(comp.name, plugin_main.REVIEW_DETAIL_VIEW_NAME)
+            self.assertEqual(comp.name, chatui_views.REVIEW_DETAIL_VIEW_NAME)
             persisted = store.get(comp.view_id)
-            self.assertEqual(persisted["name"], plugin_main.REVIEW_DETAIL_VIEW_NAME)
+            self.assertEqual(persisted["name"], chatui_views.REVIEW_DETAIL_VIEW_NAME)
             self.assertEqual(persisted["data"]["selected"]["id"], 31)
             # 第二次 yield 原样返回未命名 ViewResult，用于更新原卡片快照
             self.assertEqual(yielded[-1].name, None)
@@ -1013,7 +1014,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         chatui_res = await self._collect(self.plugin.cmd_review(chatui_event))
         self.assertEqual(len(chatui_res), 1)
         self.assertIsInstance(chatui_res[0], ViewResult)
-        self.assertEqual(chatui_res[0].name, plugin_main.REVIEW_DETAIL_VIEW_NAME)
+        self.assertEqual(chatui_res[0].name, chatui_views.REVIEW_DETAIL_VIEW_NAME)
         self.assertIn("源记忆正文 A", chatui_res[0].text)
         self.assertIn("目标记忆正文 B", chatui_res[0].text)
 
@@ -1060,7 +1061,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         # 废弃 source 记忆：保留当前待审项，原地刷新为已废弃，target 保持活跃
         dep_event = self._interaction_event(
             "deprecate_memory",
-            view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME,
+            view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME,
             payload={"id": 51, "uri": uri_a},
         )
         res = await self._collect(self.plugin.review_deprecate_memory_action(dep_event))
@@ -1082,7 +1083,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         # 不属于当前待审项的 URI 必须拒绝
         bad_uri_event = self._interaction_event(
             "deprecate_memory",
-            view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME,
+            view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME,
             payload={"id": 51, "uri": uri_unrelated},
         )
         with self.assertRaises(ValueError):
@@ -1093,7 +1094,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         # 非管理员必须拒绝
         non_admin_event = self._interaction_event(
             "deprecate_memory",
-            view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME,
+            view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME,
             payload={"id": 51, "uri": uri_b},
         )
         non_admin_event.role = "member"
@@ -1105,7 +1106,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         # 废弃同一待审项的最后一条活跃记忆后，当前待审项自动清理，队列归零
         dep_b_event = self._interaction_event(
             "deprecate_memory",
-            view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME,
+            view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME,
             payload={"id": 51, "uri": uri_b},
         )
         done_res = await self._collect(
@@ -1196,7 +1197,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
             ),
         )
         approve_stale = self._interaction_event(
-            "approve", 64, view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME
+            "approve", 64, view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME
         )
         res = await self._collect(self.plugin.review_approve_action(approve_stale))
         self.assertEqual(res[0].data.get("error", ""), "")
@@ -1246,7 +1247,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         # 在 #71 废弃 uri_a：#71 因 uri_b 仍活跃而留屏，同时另一条引用 uri_a 的 #72 自动消失
         dep_a = self._interaction_event(
             "deprecate_memory",
-            view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME,
+            view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME,
             payload={"id": 71, "uri": uri_a},
         )
         res = await self._collect(self.plugin.review_deprecate_memory_action(dep_a))
@@ -1257,7 +1258,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         # 再废弃 uri_b：#71 关联记忆全部失效，自动清理并切到 #73
         dep_b = self._interaction_event(
             "deprecate_memory",
-            view_name=plugin_main.REVIEW_DETAIL_VIEW_NAME,
+            view_name=chatui_views.REVIEW_DETAIL_VIEW_NAME,
             payload={"id": 71, "uri": uri_b},
         )
         res2 = await self._collect(self.plugin.review_deprecate_memory_action(dep_b))

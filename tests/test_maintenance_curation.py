@@ -16,6 +16,26 @@ from pathlib import Path
 from astrbot.api.provider import LLMResponse
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
+from astrbot_plugin_simple_long_memory.maintenance.agents.analyst import AnalystAgent
+from astrbot_plugin_simple_long_memory.maintenance.agents.organizer import (
+    OrganizerAgent,
+)
+from astrbot_plugin_simple_long_memory.maintenance.agents.reviewer import ReviewerAgent
+from astrbot_plugin_simple_long_memory.maintenance.inbox import InboxRecord
+from astrbot_plugin_simple_long_memory.maintenance.persona import PersonaSummaryProvider
+from astrbot_plugin_simple_long_memory.maintenance.refusals import REFUSALS_KEY
+from astrbot_plugin_simple_long_memory.maintenance.runner import (
+    AgentManifest,
+    MaintenanceReport,
+    MaintenanceRunner,
+)
+from astrbot_plugin_simple_long_memory.maintenance.verifier import (
+    VERIFICATION_BUDGET_RESERVE,
+    VERIFICATION_MAX_STEPS,
+    MaintenanceVerifier,
+    VerificationTask,
+    build_internal_event,
+)
 from real_stack import (
     CHAT_PROVIDER_ID,
     PLUGIN_DECISION_MODEL,
@@ -26,21 +46,6 @@ from real_stack import (
     decisions_by_request_choices,
     decisions_by_request_probability,
     make_memory_meta,
-)
-
-from maintenance.agents.analyst import AnalystAgent
-from maintenance.agents.organizer import OrganizerAgent
-from maintenance.agents.reviewer import ReviewerAgent
-from maintenance.inbox import InboxRecord
-from maintenance.persona import PersonaSummaryProvider
-from maintenance.refusals import REFUSALS_KEY
-from maintenance.runner import AgentManifest, MaintenanceReport, MaintenanceRunner
-from maintenance.verifier import (
-    VERIFICATION_BUDGET_RESERVE,
-    VERIFICATION_MAX_STEPS,
-    MaintenanceVerifier,
-    VerificationTask,
-    build_internal_event,
 )
 
 UMO_U1 = "qq:private:u1"

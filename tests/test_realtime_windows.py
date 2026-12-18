@@ -16,6 +16,11 @@ from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
 from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
+from astrbot_plugin_simple_long_memory.maintenance.extraction_journal import (
+    JOURNAL_KV_KEY,
+    ExtractionJournal,
+)
+from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
 from real_stack import (
     CHAT_PROVIDER_ID,
     EMBEDDING_PROVIDER_ID,
@@ -27,9 +32,6 @@ from real_stack import (
 )
 from sqlalchemy import event as sql_event
 from sqlalchemy import text
-
-from maintenance.extraction_journal import JOURNAL_KV_KEY, ExtractionJournal
-from maintenance.runner import MaintenanceRunner
 
 
 class RealtimeWindowTests(RealStackTestCase):
@@ -759,7 +761,9 @@ class RealtimeWindowTests(RealStackTestCase):
         )
 
     async def test_legacy_schema_migration_and_inbox_clear(self):
-        from maintenance.inbox import _CREATE_TABLE_SQL
+        from astrbot_plugin_simple_long_memory.maintenance.inbox import (
+            _CREATE_TABLE_SQL,
+        )
 
         await self.sql("DROP TABLE maintenance_inbox")
         await self.sql(_CREATE_TABLE_SQL)

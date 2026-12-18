@@ -1,6 +1,9 @@
 import unittest
 
-from memory_protocol import format_memory_for_injection, format_memory_for_user
+from astrbot_plugin_simple_long_memory.core.protocol import (
+    format_memory_for_injection,
+    format_memory_for_user,
+)
 
 
 def _memory(index: int) -> dict:

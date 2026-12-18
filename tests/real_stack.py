@@ -29,7 +29,7 @@ for _path in (_PROJECT_PARENT, _PROJECT_ROOT):
 
 plugin_main = importlib.import_module("astrbot_plugin_simple_long_memory.main")
 memory_manager_module = importlib.import_module(
-    "astrbot_plugin_simple_long_memory.memory_manager"
+    "astrbot_plugin_simple_long_memory.core.manager"
 )
 MemoryPlugin = plugin_main.MemoryPlugin
 MemoryManager = memory_manager_module.MemoryManager
@@ -659,7 +659,7 @@ class RealStackTestCase(unittest.IsolatedAsyncioTestCase):
 
     def make_llm(self, *, max_calls: int = 50, cache_enabled: bool = False):
         """构造走本地脚本化 chat provider 的后台整理 LLM。"""
-        from maintenance.llm import MaintenanceLLM
+        from astrbot_plugin_simple_long_memory.maintenance.llm import MaintenanceLLM
 
         cache_dir = tempfile.mkdtemp(prefix="real-stack-llm-cache-")
         self.addCleanup(shutil.rmtree, cache_dir, True)

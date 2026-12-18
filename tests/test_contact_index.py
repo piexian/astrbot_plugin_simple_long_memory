@@ -6,7 +6,7 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
-from astrbot_plugin_simple_long_memory.contact_index import (
+from astrbot_plugin_simple_long_memory.core.contact_index import (
     ContactIndex,
     ContactObservation,
 )

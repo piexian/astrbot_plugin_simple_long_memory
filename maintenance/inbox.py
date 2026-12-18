@@ -20,12 +20,8 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ..core.protocol import UMOInfo
 from .realtime_inbox import REALTIME_COLUMNS, RealtimeWindows, ensure_realtime_columns
-
-try:  # 正常插件加载（包内相对导入）
-    from ..memory_protocol import UMOInfo
-except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
-    from memory_protocol import UMOInfo
 
 INBOX_QUIET_MINUTES = 10
 """末块距当前不足该分钟数且未达字符上限时留待下周期合并。"""
