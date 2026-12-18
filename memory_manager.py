@@ -16,6 +16,7 @@ import hashlib
 import html
 import json
 import math
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -637,9 +638,10 @@ class MemoryManager:
         """
         if not self._kb_helper:
             return 0
-        await self.ensure_kb_ready()
+        vec_db = await self.ensure_kb_ready()
+        kb_id = self._kb_helper.kb.kb_id
         try:
-            doc_storage = self.vec_db.document_storage
+            doc_storage = vec_db.document_storage
             async with doc_storage.get_session() as session, session.begin():
                 from sqlalchemy import text as sa_text
 
@@ -647,11 +649,14 @@ class MemoryManager:
                     sa_text(
                         f"UPDATE documents SET metadata = {set_clause} WHERE {where_clause}"
                     ),
-                    params,
+                    {**params, "kb_id": kb_id},
                 )
                 return int(result.rowcount or 0)
         except Exception as e:
-            logger.warning(f"[简单长期记忆] metadata 原地更新失败（不影响检索）: {e}")
+            logger.warning(
+                "[简单长期记忆] metadata 原地更新失败（不影响检索）: %s",
+                type(e).__name__,
+            )
             return 0
 
     async def _bump_recall_stats(self, uris: list[str], trace_id: str = "") -> int:
@@ -668,7 +673,8 @@ class MemoryManager:
         placeholders = ",".join(f":u{i}" for i in range(len(uris)))
         where_clause = (
             f"json_extract(metadata,'$.uri') IN ({placeholders}) "
-            "AND json_extract(metadata,'$.is_memory_record') = 1"
+            "AND json_extract(metadata,'$.is_memory_record') = 1 "
+            "AND json_extract(metadata,'$.kb_id') = :kb_id"
         )
         params: dict[str, Any] = {"now": now}
         params.update({f"u{i}": u for i, u in enumerate(uris)})
@@ -690,13 +696,10 @@ class MemoryManager:
         """
         if ttl_days <= 0 or not self._kb_helper:
             return 0
-        await self.ensure_kb_ready()
-        kb_id = self._kb_helper.kb.kb_id
         cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=ttl_days)).isoformat()
         set_clause = TTL_EXPIRE_SET_CLAUSE
         where_clause = TTL_EXPIRE_WHERE_CLAUSE
         params: dict[str, Any] = {
-            "kb_id": kb_id,
             "cutoff": cutoff_iso,
             "now_iso": datetime.now(timezone.utc).isoformat(),
         }
@@ -3352,14 +3355,11 @@ class MemoryManager:
         clauses: list[str] = []
         params: dict[str, Any] = {}
         for key, value in filters.items():
-            if key == "is_memory_record":
-                clauses.append("json_extract(metadata,'$.is_memory_record') = 1")
-            elif key == "deprecated":
-                if value:
-                    clauses.append("json_extract(metadata,'$.deprecated') = 1")
-                else:
-                    # deprecated=False 意为“未废弃”，NULL 也视为未废弃
-                    clauses.append("json_extract(metadata,'$.deprecated') IS NOT 1")
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_]+", key):
+                raise ValueError(f"非法 metadata 过滤键: {key!r}")
+            if key in ("is_memory_record", "deprecated"):
+                operator = "= 1" if bool(value) else "IS NOT 1"
+                clauses.append(f"json_extract(metadata,'$.{key}') {operator}")
             else:
                 param_name = f"f_{key}"
                 clauses.append(f"json_extract(metadata,'$.{key}') = :{param_name}")
