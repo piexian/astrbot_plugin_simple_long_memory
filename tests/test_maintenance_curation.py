@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -963,6 +965,18 @@ class ReviewerPerOpTests(_CurationCase):
         self.assertEqual(len(_chat_prompts(self.server)), 3)
         cache_key = cached.op_review_cache_key(op, CHAT_PROVIDER_ID)
         self.assertTrue(Path(cached._cache_path(cache_key)).exists())
+
+        for age in (31, 29):
+            path = cached._cache_path(str(age))
+            path.touch()
+            mtime = time.time() - age * 86400
+            os.utime(path, (mtime, mtime))
+        await self.runner(llm=cached).run_cycle(stage="purge", purge_after_days=0)
+        self.assertEqual(
+            {p.stem for p in cached._cache_dir.iterdir()}, {cache_key, "29"}
+        )
+        cached.prune_cache(max_files=1)
+        self.assertEqual({p.stem for p in cached._cache_dir.iterdir()}, {cache_key})
 
     async def test_needs_context_retries_with_merged_related_operations(self):
         ops = [

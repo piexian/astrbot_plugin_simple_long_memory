@@ -446,9 +446,17 @@ class MaintenanceRunner:
             except Exception as exc:
                 report.errors.append(f"backlog: {type(exc).__name__}")
             finally:
-                self._running = False
-                if dry_run and previous_cache_enabled is not None:
-                    self._llm._cache_enabled = previous_cache_enabled
+                try:
+                    if not dry_run:
+                        await asyncio.to_thread(self._llm.prune_cache)
+                except Exception as exc:
+                    logger.warning(
+                        "[简单长期记忆] LLM 缓存清理失败: %s", type(exc).__name__
+                    )
+                finally:
+                    self._running = False
+                    if dry_run and previous_cache_enabled is not None:
+                        self._llm._cache_enabled = previous_cache_enabled
             finished = datetime.now(timezone.utc)
             report.finished_at = finished.isoformat()
             report.duration_ms = (finished - started).total_seconds() * 1000
