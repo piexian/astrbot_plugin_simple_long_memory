@@ -411,28 +411,16 @@ class MaintenanceRunner:
                 finally:
                     self._extract_manifest_for_review = None
 
-            # ── 阶段 3.5: 互审模式（驳回理由回传修正，最多 2 轮）──
-            max_revision_rounds = 2
-            for round_num in range(max_revision_rounds):
-                # 检查是否有 reject 且 controversial 的项
-                controversial_items = [
-                    v
-                    for v in report.reviewer_verdicts
-                    if v.get("verdict") == "reject" and v.get("controversial", False)
-                ]
-                if not controversial_items:
-                    break
-
+            disputed_rejections = 0
+            for verdict in report.reviewer_verdicts:
+                if verdict.get("verdict") == "reject" and verdict.get("controversial"):
+                    verdict["needs_human_review"] = True
+                    disputed_rejections += 1
+            if disputed_rejections:
                 logger.info(
-                    f"[简单长期记忆] 第 {round_num + 1} 轮互审："
-                    f"{len(controversial_items)} 个争议项回传修正"
+                    "[简单长期记忆] 标记了 %s 条有争议的驳回，需人工审核",
+                    disputed_rejections,
                 )
-
-                # 回传修正（简化版：重新运行原角色，输入包含驳回理由）
-                # Phase 5 完善：将驳回理由注入原角色的 prompt
-                # 目前先跳过修正，直接标记为待人工审核
-                for item in controversial_items:
-                    item["needs_human_review"] = True
 
             # ── 阶段 4: Host 执行（根据审核结果执行操作）──
             if dry_run:
