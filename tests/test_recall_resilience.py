@@ -23,6 +23,7 @@ from real_stack import (
     plugin_main,
     real_message_event,
 )
+from sqlalchemy import event as sql_event
 from sqlalchemy import text
 
 from dense_recall import retrieve_with_vector
@@ -208,6 +209,7 @@ class RerankShortCircuitTests(RealStackTestCase):
         pairs = {"高相似": [1, 0], "次高": [0.8, 0.6], "低相似": [0, 1], "咖啡": [1, 0]}
         self.server.set_embedding_vectors({k: v + unit for k, v in pairs.items()})
         for doc_id, content, meta in memories:
+            meta["kb_id"] = self.mgr._kb_helper.kb.kb_id
             await self.mgr.vec_db.insert(content, meta, doc_id)
 
     async def asyncTearDown(self):
@@ -372,11 +374,13 @@ class RecallResilienceTests(RealStackTestCase):
         self.assertEqual(lengths, [400, 200])
 
     async def test_server_error_keeps_disclosure_hit_without_network_retry(self):
-        await self._seed(disclosure="咖啡 饮品")
+        kb_id = self.mgr._kb_helper.kb.kb_id
+        await self._seed(disclosure="咖啡 饮品", kb_id=kb_id)
         await self.mgr.vec_db.insert(
             "用户喜欢喝咖啡",
             make_memory_meta(
                 "facts://global-hit",
+                kb_id=kb_id,
                 scope="global",
                 created_at=RECENT_CREATED_AT,
                 disclosure="咖啡 饮品",
@@ -627,6 +631,33 @@ class ScopeFanOutTests(RealStackTestCase):
                 "facts://group-own",
                 "facts://personal",
             ],
+        )
+
+    async def test_sparse_and_disclosure_scan_once_across_scopes(self):
+        self.mgr.config.update(recall_sparse_fusion=True, recall_dense_weight=0.0)
+        kb_id = self.mgr._kb_helper.kb.kb_id
+        db = self.mgr.vec_db
+        await db.insert("coffee", _group_meta("facts://sparse", kb_id=kb_id), "sparse")
+        for name, kb in (("own", kb_id), ("other", "another-kb")):
+            meta = _group_meta(
+                f"facts://{name}", scope="personal", kb_id=kb, disclosure="coffee"
+            )
+            await db.insert("饮品偏好", meta, name)
+        engine = db.document_storage.engine.sync_engine
+        scans = []
+
+        def observe(conn, cursor, statement, params, context, many):
+            if " MATCH " in statement:
+                scans.append("fts")
+            if "$.disclosure" in statement:
+                scans.append("disclosure")
+
+        sql_event.listen(engine, "before_cursor_execute", observe)
+        self.addCleanup(sql_event.remove, engine, "before_cursor_execute", observe)
+        hits = await self.mgr.recall_memories(_group_event(), "coffee")
+        self.assertCountEqual(scans, ["fts", "disclosure"])
+        self.assertCountEqual(
+            [m["metadata"]["uri"] for m in hits], ["facts://own", "facts://sparse"]
         )
 
     async def test_length_retry_is_not_multiplied_by_scope_filters(self):

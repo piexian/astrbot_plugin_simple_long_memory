@@ -706,7 +706,10 @@ class MemoryManager:
         return await self._exec_metadata_update(set_clause, where_clause, params)
 
     def _rerank_by_signal(
-        self, memories: list[dict[str, Any]], query: str = ""
+        self,
+        memories: list[dict[str, Any]],
+        query: str = "",
+        tokens: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """融合相关性（rerank_score > rrf_score > 同源 similarity）与重要性/频次/新近度/disclosure 排序。"""
         if len(memories) <= 1:
@@ -722,7 +725,8 @@ class MemoryManager:
         # 预计算 query tokens 用于 disclosure 匹配
         query_tokens: set[str] = set()
         if query and disclosure_bonus > 0:
-            tokens = self._tokenize_query(query)
+            if tokens is None:
+                tokens = self._tokenize_query(query)
             if not tokens:
                 tokens = [t for t in query.lower().split() if len(t) >= 2]
             query_tokens = set(tokens)
@@ -1139,6 +1143,7 @@ class MemoryManager:
         domain: str | None,
         trace_id: str = "",
         vec_db: Any | None = None,
+        tokens: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         docs = await self._shared_personal_documents(
             event,
@@ -1147,7 +1152,9 @@ class MemoryManager:
             trace_id=trace_id,
             vec_db=vec_db,
         )
-        tokens = self._tokenize_query(query) or query.lower().split()
+        if tokens is None:
+            tokens = self._tokenize_query(query)
+        tokens = tokens or query.lower().split()
         for doc in docs:
             text = doc.get("text", "").lower()
             doc["similarity"] = sum(token.lower() in text for token in tokens) / max(
@@ -2759,6 +2766,7 @@ class MemoryManager:
         if top_k is None:
             top_k = self.config.get("max_memories_per_inject", 5)
         fetch_k = max(top_k, min(top_k * 3, 20))
+        tokens = self._tokenize_query(query)
 
         if all_users:
             filters = {"is_memory_record": True, "deprecated": False}
@@ -2778,6 +2786,7 @@ class MemoryManager:
                     trace_id=trace_id,
                     deadline=deadline,
                     vec_db=vec_db,
+                    tokens=tokens,
                 ),
                 deadline,
                 trace_id,
@@ -2815,28 +2824,37 @@ class MemoryManager:
                     query, deadline, trace_id, retry_budget, vec_db
                 )
 
-            tasks = [
-                self._retrieve_with_filter(
-                    query,
-                    fetch_k,
-                    filters,
-                    query_vector,
-                    trace_id=trace_id,
-                    event=event,
-                    deadline=deadline,
-                    vec_db=vec_db,
-                )
-                for filters in filters_list
-            ]
-            if memory_scope in (None, MemoryScope.PERSONAL):
-                tasks.append(
-                    self._retrieve_shared_personal(
-                        event, query, fetch_k, domain, trace_id, vec_db=vec_db
-                    )
-                )
-            results_list = await asyncio.gather(
-                *(self._run_recall_channel(call, deadline, trace_id) for call in tasks)
+            scopes = self._retrieve_scopes(
+                query,
+                fetch_k,
+                filters_list,
+                query_vector,
+                tokens,
+                vec_db,
+                deadline,
+                trace_id,
+                event,
             )
+            if memory_scope in (None, MemoryScope.PERSONAL):
+                results_list, shared = await asyncio.gather(
+                    scopes,
+                    self._run_recall_channel(
+                        self._retrieve_shared_personal(
+                            event,
+                            query,
+                            fetch_k,
+                            domain,
+                            trace_id,
+                            vec_db=vec_db,
+                            tokens=tokens,
+                        ),
+                        deadline,
+                        trace_id,
+                    ),
+                )
+                results_list.append(shared)
+            else:
+                results_list = await scopes
             channel_counts = [len(items) for items in results_list]
             combined = [item for sublist in results_list for item in sublist]
             visible = self._filter_visible_shared_personal(event, combined)
@@ -2861,7 +2879,7 @@ class MemoryManager:
         before_rerank = [
             memory.get("metadata", {}).get("uri", "") for memory in deduped[:top_k]
         ]
-        memories = self._rerank_by_signal(deduped, query=query)[:top_k]
+        memories = self._rerank_by_signal(deduped, query=query, tokens=tokens)[:top_k]
         after_rerank = [
             memory.get("metadata", {}).get("uri", "") for memory in memories
         ]
@@ -3112,18 +3130,91 @@ class MemoryManager:
         event: AstrMessageEvent | None = None,
         deadline: float | None = None,
         vec_db: Any | None = None,
+        tokens: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """单路检索：共享查询向量做稠密检索，再融合稀疏与 Disclosure 通道。"""
-        started_at = time.monotonic()
-        vec_db = vec_db if vec_db is not None else self.vec_db
-        logger.debug(
-            "[简单长期记忆] 检索通道开始: trace_id=%s, top_k=%s, filter=%s",
-            trace_id or "-",
+        """单路检索沿用传入的完整过滤条件。"""
+        results = await self._retrieve_scopes(
+            query,
             top_k,
-            _debug_filter_summary(filters),
+            [filters],
+            query_vector,
+            tokens if tokens is not None else self._tokenize_query(query),
+            vec_db if vec_db is not None else self.vec_db,
+            deadline or time.monotonic() + recall_timeout(self.config),
+            trace_id,
+            event,
         )
-        # 稠密检索复用整轮共享向量（本阶段不 rerank，融合后再统一 rerank）
-        deadline = deadline or time.monotonic() + recall_timeout(self.config)
+        return results[0]
+
+    async def _retrieve_scopes(
+        self,
+        query: str,
+        top_k: int,
+        filters_list: list[dict[str, Any]],
+        query_vector: Any,
+        tokens: list[str],
+        vec_db: Any,
+        deadline: float,
+        trace_id: str,
+        event: AstrMessageEvent | None,
+    ) -> list[list[dict[str, Any]]]:
+        """各作用域独立执行向量检索，共享稀疏和触发条件扫描。"""
+        if not filters_list or vec_db is None:
+            return [[] for _ in filters_list]
+        dense_weight = (
+            _read_ratio(self.config.get("recall_dense_weight"), 0.9)
+            if self.config.get("recall_sparse_fusion", True)
+            else 1.0
+        )
+        dense_calls = [
+            self._dense_retrieve(
+                vec_db, query_vector, top_k, filters, deadline, trace_id
+            )
+            for filters in filters_list
+        ]
+        sparse_tokens = tokens if dense_weight < 1.0 else []
+        disclosure_tokens = tokens or [t for t in query.lower().split() if len(t) >= 2]
+        sparse, disclosure, *results = await asyncio.gather(
+            self._run_recall_channel(
+                self._sparse_retrieve(vec_db, sparse_tokens, top_k, filters_list),
+                deadline,
+                trace_id,
+            ),
+            self._run_recall_channel(
+                self._disclosure_retrieve(
+                    vec_db, disclosure_tokens, top_k, filters_list
+                ),
+                deadline,
+                trace_id,
+            ),
+            *(
+                self._run_recall_channel(call, deadline, trace_id)
+                for call in dense_calls
+            ),
+        )
+        buckets = []
+        for index, dense in enumerate(results):
+            memories = self._rrf_fuse(
+                dense,
+                sparse[index] if sparse else [],
+                disclosure[index] if disclosure else [],
+                limit=top_k,
+                weights=(dense_weight, 1.0 - dense_weight, 1.0),
+            )
+            if event is not None:
+                memories = [m for m in memories if self._is_memory_visible(event, m)]
+            buckets.append(memories)
+        return buckets
+
+    async def _dense_retrieve(
+        self,
+        vec_db: Any,
+        query_vector: Any,
+        top_k: int,
+        filters: dict[str, Any],
+        deadline: float,
+        trace_id: str,
+    ) -> list[dict[str, Any]]:
         dense_results = []
         if query_vector is not None:
             try:
@@ -3147,46 +3238,7 @@ class MemoryManager:
                     "similarity": result.similarity,
                 }
             )
-
-        # P0.3 稀疏检索（FTS5）
-        sparse_enabled = bool(self.config.get("recall_sparse_fusion", True))
-        dense_weight = (
-            _read_ratio(self.config.get("recall_dense_weight"), 0.9)
-            if sparse_enabled
-            else 1.0
-        )
-        sparse_memories: list[dict[str, Any]] = []
-        if sparse_enabled and dense_weight < 1.0:
-            sparse_memories = await self._sparse_retrieve(
-                query, top_k, filters, trace_id=trace_id, vec_db=vec_db
-            )
-
-        # Disclosure 精确匹配通道
-        disclosure_memories = await self._disclosure_retrieve(
-            query, top_k, filters, trace_id=trace_id, vec_db=vec_db
-        )
-
-        # 固定 dense/sparse/disclosure 三路，空通道不偏移权重；关闭稀疏时忽略隐藏权重
-        memories = self._rrf_fuse(
-            dense_memories,
-            sparse_memories,
-            disclosure_memories,
-            limit=top_k,
-            weights=(dense_weight, 1.0 - dense_weight, 1.0),
-        )
-        if event is not None:
-            memories = [m for m in memories if self._is_memory_visible(event, m)]
-        logger.debug(
-            "[简单长期记忆] 检索通道完成: trace_id=%s, dense=%s, sparse=%s, "
-            "disclosure=%s, output=%s, elapsed_ms=%s",
-            trace_id or "-",
-            len(dense_memories),
-            len(sparse_memories),
-            len(disclosure_memories),
-            len(memories),
-            round((time.monotonic() - started_at) * 1000),
-        )
-        return memories
+        return dense_memories
 
     async def _resolve_rerank_provider(self) -> Any:
         """每次检索实时解析 Rerank Provider，避免重载后继续调用已关闭的旧实例。"""
@@ -3256,52 +3308,31 @@ class MemoryManager:
 
     async def _sparse_retrieve(
         self,
-        query: str,
+        vec_db: Any,
+        tokens: list[str],
         top_k: int,
-        filters: dict[str, Any],
-        trace_id: str = "",
-        vec_db: Any | None = None,
-    ) -> list[dict[str, Any]]:
-        """FTS5 稀疏检索（P0.3）。不可用或失败时返回空列表，调用方回退纯稠密。"""
-        vec_db = vec_db if vec_db is not None else self.vec_db
-        tokens = self._tokenize_query(query)
+        filters_list: list[dict[str, Any]],
+    ) -> list[list[dict[str, Any]]]:
+        """FTS5 只查询一次，各桶按原始命中顺序独立排名。"""
         if not tokens:
-            logger.debug(
-                "[简单长期记忆] 稀疏检索跳过: trace_id=%s, reason=no_tokens",
-                trace_id or "-",
-            )
             return []
-        try:
-            docs = await vec_db.document_storage.search_sparse(
-                query_tokens=tokens, limit=max(top_k * 3, 20)
-            )
-        except Exception as e:
-            logger.debug(f"[简单长期记忆] 稀疏检索失败，回退纯稠密: {e}")
-            return []
-        if not docs:
-            return []
-        out: list[dict[str, Any]] = []
-        for doc in docs:
-            meta = _safe_parse_metadata(doc.get("metadata", {}))
-            if not self._matches_filters(meta, filters):
-                continue
-            out.append(
-                {
-                    "text": doc.get("text", ""),
-                    "metadata": meta,
-                    "similarity": -float(doc.get("score", 0) or 0),
-                }
-            )
-        logger.debug(
-            "[简单长期记忆] 稀疏检索完成: trace_id=%s, tokens=%s, scanned=%s, "
-            "filtered_out=%s, matched=%s",
-            trace_id or "-",
-            len(tokens),
-            len(docs),
-            len(docs) - len(out),
-            len(out),
+        limit = max(top_k * 3, 20)
+        docs = await vec_db.document_storage.search_sparse(
+            query_tokens=tokens, limit=limit * len(filters_list)
         )
-        return out
+        buckets: list[list[dict[str, Any]]] = [[] for _ in filters_list]
+        for doc in docs or []:
+            meta = _safe_parse_metadata(doc.get("metadata", {}))
+            for filters, bucket in zip(filters_list, buckets, strict=True):
+                if len(bucket) < limit and self._matches_filters(meta, filters):
+                    bucket.append(
+                        {
+                            "text": doc.get("text", ""),
+                            "metadata": meta,
+                            "similarity": -float(doc.get("score", 0) or 0),
+                        }
+                    )
+        return buckets
 
     def _tokenize_query(self, query: str) -> list[str]:
         """分词（依赖缓存）。AstrBot 检索依赖不可用时返回空列表。"""
@@ -3368,103 +3399,73 @@ class MemoryManager:
 
     async def _disclosure_retrieve(
         self,
-        query: str,
+        vec_db: Any,
+        tokens: list[str],
         top_k: int,
-        filters: dict[str, Any],
-        trace_id: str = "",
-        vec_db: Any | None = None,
-    ) -> list[dict[str, Any]]:
-        """Disclosure 精确匹配检索通道。
+        filters_list: list[dict[str, Any]],
+    ) -> list[list[dict[str, Any]]]:
+        """一次按时间倒序读取触发条件，每个作用域单独计算扫描和命中配额。"""
+        from sqlalchemy import text
 
-        查找 disclosure 字段与查询关键词有交集的记忆，
-        确保“当用户问 X 时”类型的触发条件不会被向量相似度漏掉。
-        """
-        if vec_db is None:
-            if not self._kb_helper:
-                return []
-            vec_db = self.vec_db
-
-        # 分词：优先用 AstrBot 分词器，不可用时 fallback 到空格分词
-        query_tokens = self._tokenize_query(query)
-        if not query_tokens:
-            query_tokens = [t for t in query.lower().split() if len(t) >= 2]
-        if not query_tokens:
+        if not tokens:
             return []
-
-        # 构建 SQL：在现有 filters 基础上追加 disclosure 非空条件
-        where_clause, params = self._filters_to_sql(filters)
-        where_clause += (
-            " AND json_extract(metadata,'$.disclosure') IS NOT NULL"
-            " AND json_extract(metadata,'$.disclosure') != ''"
+        if len(filters_list) == 1:
+            filters = filters_list[0]
+        else:
+            filters = {
+                "kb_id": self._kb_helper.kb.kb_id,
+                "is_memory_record": True,
+                "deprecated": False,
+            }
+        where, params = self._filters_to_sql(filters)
+        statement = text(
+            f"SELECT text, metadata FROM documents WHERE {where} "
+            "AND json_extract(metadata,'$.disclosure') != '' "
+            "ORDER BY json_extract(metadata,'$.created_at') DESC"
         )
-        # 分页扫描直到找到足够匹配或遍历完所有候选
         try:
             scan_limit = int(self.config.get("disclosure_scan_limit", 200))
         except (TypeError, ValueError):
             scan_limit = 200
         scan_limit = max(10, min(scan_limit, 5000))
-
-        query_token_set = set(query_tokens)
-        matched: list[dict[str, Any]] = []
-        target_matches = min(top_k * 2, 10)
-        page_size = min(scan_limit, 200)
-        offset = 0
-
-        try:
-            doc_storage = vec_db.document_storage
-            async with doc_storage.get_session() as session:
-                from sqlalchemy import text as sa_text
-
-                while offset < scan_limit and len(matched) < target_matches:
-                    batch_limit = min(page_size, scan_limit - offset)
-                    rows = (
-                        await session.execute(
-                            sa_text(
-                                f"SELECT text, metadata FROM documents "
-                                f"WHERE {where_clause} "
-                                "ORDER BY json_extract(metadata,'$.created_at') DESC "
-                                "LIMIT :batch_lim OFFSET :batch_off"
-                            ),
-                            {**params, "batch_lim": batch_limit, "batch_off": offset},
-                        )
-                    ).all()
-                    if not rows:
-                        break
-                    offset += len(rows)
-
-                    for row in rows:
-                        meta = _safe_parse_metadata(getattr(row, "metadata", {}) or {})
-                        disclosure = str(meta.get("disclosure", "")).lower()
-                        if not disclosure:
-                            continue
-                        disc_tokens = self._tokenize_query(disclosure)
-                        if not disc_tokens:
-                            disc_tokens = [t for t in disclosure.split() if len(t) >= 2]
-                        if query_token_set & set(disc_tokens):
-                            matched.append(
+        target = min(top_k * 2, 10)
+        query_tokens = set(tokens)
+        buckets: list[list[dict[str, Any]]] = [[] for _ in filters_list]
+        remaining = [scan_limit] * len(filters_list)
+        async with vec_db.document_storage.get_session() as session:
+            rows = await session.stream(statement, params)
+            try:
+                async for row in rows:
+                    meta = _safe_parse_metadata(row.metadata)
+                    indexes = [
+                        i
+                        for i, scope in enumerate(filters_list)
+                        if remaining[i] and self._matches_filters(meta, scope)
+                    ]
+                    if not indexes:
+                        continue
+                    disclosure = str(meta["disclosure"]).lower()
+                    words = self._tokenize_query(disclosure) or [
+                        t for t in disclosure.split() if len(t) >= 2
+                    ]
+                    matched = not query_tokens.isdisjoint(words)
+                    for i in indexes:
+                        remaining[i] -= 1
+                        if matched:
+                            buckets[i].append(
                                 {
-                                    "text": getattr(row, "text", "") or "",
+                                    "text": row.text or "",
                                     "metadata": meta,
                                     "similarity": 0.0,
                                 }
                             )
-                            if len(matched) >= target_matches:
-                                break
-        except Exception as e:
-            logger.debug(f"[简单长期记忆] disclosure 检索失败: {e}")
-            return []
-
-        logger.debug(
-            "[简单长期记忆] disclosure 检索完成: trace_id=%s, tokens=%s, "
-            "scanned=%s, scan_limit=%s, target=%s, matched=%s",
-            trace_id or "-",
-            len(query_tokens),
-            offset,
-            scan_limit,
-            target_matches,
-            len(matched),
-        )
-        return matched
+                            if len(buckets[i]) >= target:
+                                remaining[i] = 0
+                    if not any(remaining):
+                        break
+            finally:
+                await rows.close()
+        return buckets
 
     def _rrf_fuse(
         self,
