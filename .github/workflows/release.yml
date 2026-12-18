@@ -109,9 +109,19 @@ jobs:
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    container:
+      image: python:3.12-slim-bookworm
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write
     steps:
+      - name: 准备 git 与 gh
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git gh ca-certificates
+
       - name: 检出仓库
         uses: actions/checkout@v7
 
@@ -137,34 +147,55 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          set -euo pipefail
-          STAGE=astrbot_plugin_simple_long_memory
-          ZIP_NAME="${STAGE}-${TAG}.zip"
-          rm -rf "$STAGE" "$ZIP_NAME"
-          mkdir -p "$STAGE"
-          cp -r .astrbot-plugin core handlers maintenance skills views "$STAGE"/
-          find "$STAGE" -type d -name '__pycache__' -exec rm -rf {} +
-          find "$STAGE" -type f -name '*.pyc' -delete
-          cp CHANGELOG.md LICENSE README.md _conf_schema.json logo.png metadata.yaml ./*.py "$STAGE"/
-          zip -qr "$ZIP_NAME" "$STAGE"
-          test -s "$ZIP_NAME"
-          # metadata.yaml 声明的视图入口必须真的进了包，缺一个就中止发布
-          VIEW_NAMES=$(awk '
-            /^views:/ { inside = 1; next }
-            inside && /^[^[:space:]]/ { inside = 0 }
-            inside && /^[[:space:]]*-[[:space:]]*name:/ {
-              sub(/^[[:space:]]*-[[:space:]]*name:[[:space:]]*/, "")
-              sub(/[[:space:]]+$/, "")
-              print
-            }
-          ' metadata.yaml)
-          for view_name in $VIEW_NAMES; do
-            ENTRY="${STAGE}/views/${view_name}/index.html"
-            if ! unzip -Z1 "$ZIP_NAME" | grep -qx "$ENTRY"; then
-              echo "::error::metadata.yaml 声明了视图 ${view_name}，但发布包缺少 ${ENTRY}"
-              exit 1
-            fi
-          done
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          source = Path(os.environ.get("GITHUB_WORKSPACE", "."))
+          root = "astrbot_plugin_simple_long_memory"
+          tag = os.environ["TAG"]
+          archive = f"{root}-{tag}.zip"
+          with ZipFile(archive, "x", compression=ZIP_DEFLATED) as package:
+              package.write(source, root)
+              for name in (
+                  "CHANGELOG.md", "LICENSE", "README.md", "_conf_schema.json", "logo.png",
+                  "main.py", "metadata.yaml",
+              ):
+                  package.write(source / name, f"{root}/{name}")
+              for name in (".astrbot-plugin", "core", "handlers", "maintenance", "skills", "views"):
+                  directory = source / name
+                  package.write(directory, f"{root}/{name}")
+                  for path in sorted(directory.rglob("*")):
+                      relative = path.relative_to(source)
+                      if "__pycache__" not in relative.parts and path.suffix != ".pyc":
+                          package.write(path, f"{root}/{relative.as_posix()}")
+
+          views = []
+          inside = False
+          for line in (source / "metadata.yaml").read_text(encoding="utf-8").splitlines():
+              if line.startswith("views:"):
+                  inside = True
+                  continue
+              if inside and line and not line[0].isspace():
+                  inside = False
+              if inside and line.lstrip().startswith("- name:"):
+                  views.append(line.split("name:", 1)[1].strip())
+
+          with ZipFile(archive) as package:
+              for required in (
+                  "main.py", "metadata.yaml", "_conf_schema.json", "logo.png",
+                  "CHANGELOG.md", "LICENSE", "README.md", ".astrbot-plugin/i18n/zh-CN.json",
+              ):
+                  package.getinfo(f"{root}/{required}")
+              for view in views:
+                  entry = f"{root}/views/{view}/index.html"
+                  try:
+                      package.getinfo(entry)
+                  except KeyError:
+                      raise SystemExit(f"metadata.yaml 声明了视图 {view}，但发布包缺少 {entry}")
+          PY
+          test -s "astrbot_plugin_simple_long_memory-${TAG}.zip"
 
       - name: 创建并推送版本标签
         env:
