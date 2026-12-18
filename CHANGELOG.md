@@ -1,5 +1,26 @@
 <!-- 更新日志只记录插件用户最终可见的功能变化和插件运行行为变化；仓库整理、开发工具、测试、文档与 CI 等内部改动不记录，未发布版本的中间开发过程和阶段性修复不单独记录，按最终交付的插件用户可见行为归纳。 -->
 
+## v0.7.0 (2026-12-18)
+
+### 新增
+- **WebChat 全量嵌入管理视图**：在原有审核工作台基础上，新增记忆浏览卡片（`/memory`、`/memory list`、`/memory search`）、右侧详情与编辑工作台（`/memory show`、`/memory add`、`/memory edit`）及系统状态与运维面板（`/memory stats`、`/memory run`、`/memory clear`、`/memory rebuild`），支持在 WebChat 内直接筛选、翻页、表单编辑、废弃/恢复、触发维护阶段与弹窗确认高危操作；待审工作台同步新增「批量批准」入口。
+- **外部 IM 原生交互按钮**：在支持回调按钮的外部 IM 平台（QQ 官方机器人、Telegram、飞书、钉钉、Discord、Slack、LINE、KOOK、Satori、企业微信等）上，为待审推送、记忆列表翻页、单条详情废弃/恢复及高危 60 秒确认流提供原生交互按钮；不支持按钮的平台（如 OneBot v11）自动通过文本提示回退，WebChat 仍走专属嵌入视图。
+- **管理员指令体系补全**：`/memory list` 与 `/memory search` 新增 `--user`、`--scope`、`--domain`、`--deprecated` 精准过滤；新增 `/memory show <URI>`、`/memory add`、`/memory edit`、`/memory restore`、`/memory run <stage>`（真实执行单阶段或完整维护）以及 `/memory review approve-all`；`/memory stats --all` 补充展示废弃数、关联边数、待审队列及缓冲积压概览。
+- **管理员 LLM 工具整合**：将原 3 个分散的管理员工具整合为 `memory_admin_query`、`memory_admin_mutate`、`memory_admin_ops`（由 `sharing.enable_admin_tools` 统一控制），覆盖跨用户检索/统计、全作用域增改删恢复与对话内审核/维护触发；新增 `sharing.admin_delete_require_confirm` 控制管理员删除是否需要二次确认码。普通用户 `memory_update` 新增可选 `importance` 参数。
+
+### 变更
+- **最低版本与升级说明**：支持范围升级为 AstrBot `>=4.30.5`；移除旧版平铺 `maintenance_*` 自动迁移、早期缺字段启动全表修补及已被后台整理管线取代的旧版记忆巩固功能（含 `summarization_provider_id` 等旧配置项）。升级后请在新配置面板重新核对知识库与模型设置；早期老库如遇历史记录字段缺失，执行一次 `/memory rebuild` 即可。
+- **配置面板全面重构**：取消「显示高级配置」扁平开关，首屏仅保留知识库、自动记忆、提取模型与判断模型 4 项基础配置（判断模型接入 AstrBot `4.30.4+` 专用选择器），其余配置按语义收纳进 `sharing`、`recall`、`extraction`、`maintenance` 四个折叠组，并为数值/比例项配备滑块与开关联动。
+- **稠密/稀疏融合与关联可调**：召回融合接入 `recall_dense_weight`（默认 `0.9`，对齐 AstrBot `4.30.5` 权重模型；设为 `1.0` 时跳过稀疏检索），并开放一跳关联最大注入数（`linked_memories_max`）与最低置信度（`linked_min_confidence`）配置。
+
+### 修复
+- **召回排序与多作用域扫描性能**：跨作用域召回改为按 RRF 分数合并去重、对候选池统一执行一次 Reranker 并在 `top_k` 截断前融合相关性与信号权重，不再被异构原始相似度覆盖重排结果；多作用域召回对同一查询仅执行一次分词、稀疏检索与触发条件扫描。
+- **一跳关联记忆触发与过滤**：解除仅在主命中不足 `top_k` 时才补充关联记忆的限制，改为独立附加配额并按工具指定的记忆域过滤；修复 `deprecated` 为 `NULL` 的活跃邻居被漏查的问题。
+- **重建与并发写入可靠性**：重建期间的写入缓冲与在途直写增加串行保护和多轮排空，修复并发写入丢失及重建/迁移时已废弃记忆被误重新激活的问题；同 URI 写入与替换加锁并按真实正文比对去重。
+- **实时提取与卸载生命周期**：实时记忆提取改为后台异步执行，补充 LLM 调用超时保护与启动/热重载后的残留批次自动续跑，不再阻塞消息回复；插件卸载时完整取消后台任务并清理缓存状态。
+- **权限闭环与后台维护稳定性**：`memory_update` 补齐写入准入闸门；修复 `AnalystAgent` 将 `none`/`link` 误计入已消费 URI、Chat 降级重复分类、`OrganizerAgent` 忽略专用模型配置及上游拒答误拉黑单条记忆的问题；修复无效 `auto_purge_cron` 阻断后台整理周期启动的故障，并为后台 LLM 磁盘缓存增加按过期时间与数量上限的自动淘汰。
+
+
 ## v0.6.6 (2026-12-03)
 
 ### 修复
