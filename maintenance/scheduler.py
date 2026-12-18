@@ -21,7 +21,7 @@ from .llm import MaintenanceLLM
 from .runner import MaintenanceRunner
 
 if TYPE_CHECKING:
-    from astrbot.core.star.context import Context
+    from astrbot.api.star import Context
 
     from ..core.manager import MemoryManager
 

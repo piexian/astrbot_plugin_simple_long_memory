@@ -38,8 +38,8 @@ from .protocol import (
 )
 
 if TYPE_CHECKING:
+    from astrbot.api.event import AstrMessageEvent
     from astrbot.core.knowledge_base.kb_helper import KBHelper
-    from astrbot.core.platform import AstrMessageEvent
 
 
 class MemoryRebuildingError(RuntimeError):

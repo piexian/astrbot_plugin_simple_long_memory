@@ -29,7 +29,7 @@ from .protocol import (
 )
 
 if TYPE_CHECKING:
-    from astrbot.core.platform import AstrMessageEvent
+    from astrbot.api.event import AstrMessageEvent
 
 
 DEFAULT_QUERY_MAX_CHARS = 1200
@@ -319,7 +319,7 @@ class RecallMixin:
             vec_db=vec_db,
         )
         if tokens is None:
-            tokens = self._tokenize_query(query)
+            tokens = self._tokenize_query(query, vec_db=vec_db)
         tokens = tokens or query.lower().split()
         for doc in docs:
             text = doc.get("text", "").lower()
@@ -668,7 +668,7 @@ class RecallMixin:
         if top_k is None:
             top_k = self.config.get("max_memories_per_inject", 5)
         fetch_k = max(top_k, min(top_k * 3, 20))
-        tokens = self._tokenize_query(query)
+        tokens = self._tokenize_query(query, vec_db=vec_db)
 
         if all_users:
             filters = {"is_memory_record": True, "deprecated": False}
@@ -1040,7 +1040,9 @@ class RecallMixin:
             top_k,
             [filters],
             query_vector,
-            tokens if tokens is not None else self._tokenize_query(query),
+            tokens
+            if tokens is not None
+            else self._tokenize_query(query, vec_db=vec_db),
             vec_db if vec_db is not None else self.vec_db,
             deadline or time.monotonic() + recall_timeout(self.config),
             trace_id,
@@ -1236,24 +1238,42 @@ class RecallMixin:
                     )
         return buckets
 
-    def _tokenize_query(self, query: str) -> list[str]:
-        """分词（依赖缓存）。AstrBot 检索依赖不可用时返回空列表。"""
+    def _tokenize_query(self, query: str, vec_db: Any | None = None) -> list[str]:
+        """复用当前向量库的停用词分词；向量库不可用时回退内置停用词文件。"""
         cache = getattr(self, "_sparse_tokenize", None)
         if cache is None:
             try:
-                import os
-
-                from astrbot.core.knowledge_base.retrieval import (
-                    sparse_retriever as _sr,
-                )
                 from astrbot.core.knowledge_base.retrieval.tokenizer import (
-                    load_stopwords,
                     tokenize_text,
                 )
 
-                stopwords = load_stopwords(
-                    os.path.join(os.path.dirname(_sr.__file__), "hit_stopwords.txt")
-                )
+                stopwords = None
+                if vec_db is None:
+                    try:
+                        vec_db = self.vec_db
+                    except (AttributeError, RuntimeError):
+                        vec_db = None
+                if vec_db is not None:
+                    storage = getattr(vec_db, "document_storage", None)
+                    try:
+                        cached_stopwords = getattr(storage, "stopwords", None)
+                    except Exception:
+                        cached_stopwords = None
+                    if isinstance(cached_stopwords, (set, frozenset)):
+                        stopwords = cached_stopwords
+                if stopwords is None:
+                    import os
+
+                    from astrbot.core.knowledge_base.retrieval import (
+                        sparse_retriever as _sr,
+                    )
+                    from astrbot.core.knowledge_base.retrieval.tokenizer import (
+                        load_stopwords,
+                    )
+
+                    stopwords = load_stopwords(
+                        os.path.join(os.path.dirname(_sr.__file__), "hit_stopwords.txt")
+                    )
                 self._sparse_tokenize = (tokenize_text, stopwords)
                 cache = self._sparse_tokenize
             except Exception as e:
@@ -1353,7 +1373,7 @@ class RecallMixin:
                     disclosure = str(meta.get("disclosure") or "").lower()
                     if not disclosure:
                         continue
-                    words = self._tokenize_query(disclosure) or [
+                    words = self._tokenize_query(disclosure, vec_db=vec_db) or [
                         t for t in disclosure.split() if len(t) >= 2
                     ]
                     matched = not query_tokens.isdisjoint(words)

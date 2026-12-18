@@ -13,10 +13,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import astrbot.api.message_components as Comp
-from astrbot.api import logger
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.util import SessionController, SessionWaiter
-from astrbot.core.config import AstrBotConfig
 
 from ..core.kb_readiness import KBNotReadyError
 from ..core.prompts import ALLOWED_MEMORY_TYPES, VALID_TOOL_DOMAINS

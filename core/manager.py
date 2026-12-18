@@ -20,9 +20,9 @@ from .rebuild import RebuildMixin
 from .recall import RecallMixin
 
 if TYPE_CHECKING:
+    from astrbot.api.event import AstrMessageEvent
     from astrbot.core.knowledge_base.kb_helper import KBHelper
     from astrbot.core.knowledge_base.kb_mgr import KnowledgeBaseManager
-    from astrbot.core.platform import AstrMessageEvent
 
 
 # KV 存储回调类型

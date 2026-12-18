@@ -401,6 +401,37 @@ class RecallResilienceTests(RealStackTestCase):
             ["facts://coffee", "facts://global-hit"],
         )
 
+    async def test_query_tokens_reuse_cached_stopwords_with_fallback(self):
+        mgr = self.mgr
+        storage = mgr.vec_db.document_storage
+        with (
+            patch(
+                "astrbot.core.knowledge_base.retrieval.tokenizer.load_stopwords"
+            ) as loader,
+            patch.object(storage, "_stopwords", frozenset({"tea"})),
+        ):
+            self.assertEqual(mgr._tokenize_query("tea coffee"), ["coffee"])
+            self.assertEqual(mgr._tokenize_query("tea coffee"), ["coffee"])
+            loader.assert_not_called()
+        with patch.object(storage, "_stopwords", object()):
+            mgr._sparse_tokenize = None
+            with patch(
+                "astrbot.core.knowledge_base.retrieval.tokenizer.load_stopwords",
+                return_value={"coffee"},
+            ) as loader:
+                self.assertEqual(mgr._tokenize_query("tea coffee"), ["tea"])
+                loader.assert_called_once()
+        mgr._sparse_tokenize = None
+        with (
+            patch.object(type(mgr), "vec_db", property(lambda _: None)),
+            patch(
+                "astrbot.core.knowledge_base.retrieval.tokenizer.load_stopwords",
+                return_value={"coffee"},
+            ) as loader,
+        ):
+            self.assertEqual(mgr._tokenize_query("tea coffee"), ["tea"])
+            loader.assert_called_once()
+
     async def test_shared_personal_ranks_token_overlap_before_signal(self):
         self.mgr.config["recall_weight_importance"] = 2.0
         shared = {
