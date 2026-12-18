@@ -641,27 +641,60 @@ class ScopeFanOutTests(RealStackTestCase):
         kb_id = self.mgr._kb_helper.kb.kb_id
         db = self.mgr.vec_db
         await db.insert("coffee", _group_meta("facts://sparse", kb_id=kb_id), "sparse")
-        for name, kb in (("own", kb_id), ("other", "another-kb")):
-            meta = _group_meta(
-                f"facts://{name}", scope="personal", kb_id=kb, disclosure="coffee"
-            )
-            await db.insert("饮品偏好", meta, name)
+        for name, extra in (
+            ("own", {}),
+            ("other-kb", {"kb_id": "another-kb"}),
+            ("other-user", {"owner": "qq_u2"}),
+            ("other-domain", {"domain": "preferences"}),
+            ("other-chat", {"scope": "conversation", "umo": OTHER_GROUP_UMO}),
+        ):
+            meta = make_memory_meta(f"facts://{name}", disclosure="coffee", **extra)
+            meta.setdefault("kb_id", kb_id)
+            await db.insert(name, meta, name)
         engine = db.document_storage.engine.sync_engine
         scans = []
+        disclosure_queries = []
 
         def observe(conn, cursor, statement, params, context, many):
             if " MATCH " in statement:
                 scans.append("fts")
             if "$.disclosure" in statement:
                 scans.append("disclosure")
+                disclosure_queries.append((statement, params))
 
         sql_event.listen(engine, "before_cursor_execute", observe)
-        self.addCleanup(sql_event.remove, engine, "before_cursor_execute", observe)
-        hits = await self.mgr.recall_memories(_group_event(), "coffee")
+        try:
+            hits = await self.mgr.recall_memories(
+                _group_event(), "coffee", domain="facts"
+            )
+        finally:
+            sql_event.remove(engine, "before_cursor_execute", observe)
         self.assertCountEqual(scans, ["fts", "disclosure"])
+        # 重放捕获的 SQL，核对 Python 分桶前 SQLite 实际返回的行。
+        async with db.document_storage.engine.connect() as conn:
+            rows = await conn.exec_driver_sql(*disclosure_queries[0])
+            self.assertEqual(rows.scalars().all(), ["own"])
         self.assertCountEqual(
             [m["metadata"]["uri"] for m in hits], ["facts://own", "facts://sparse"]
         )
+
+    async def test_invalid_metadata_does_not_hide_disclosure_hits(self):
+        db = self.mgr.vec_db
+        meta = _group_meta(
+            "facts://valid", kb_id=self.mgr._kb_helper.kb.kb_id, disclosure="coffee"
+        )
+        await db.insert("饮品偏好", meta, "valid")
+        # 旧库没有 JSON 生成列，可以存入损坏的 metadata。
+        async with db.document_storage.engine.begin() as conn:
+            execute = conn.exec_driver_sql
+            await execute("ALTER TABLE documents RENAME TO old_docs")
+            await execute("CREATE TABLE documents AS SELECT * FROM old_docs")
+            await execute(
+                "INSERT INTO documents(rowid, doc_id, text, metadata) VALUES (-1, 'bad', 'bad', '{')"
+            )
+        self.server.queue_embedding_error(500, "server down")
+        hits = await self.mgr.recall_memories(_group_event(), "coffee")
+        self.assertEqual([m["metadata"]["uri"] for m in hits], ["facts://valid"])
 
     async def test_length_retry_is_not_multiplied_by_scope_filters(self):
         before = len(self._embedding_requests())

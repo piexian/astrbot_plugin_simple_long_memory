@@ -407,15 +407,22 @@ class RecallMixin:
 
     async def has_any_active_memory(self, vec_db: Any | None = None) -> bool:
         """知识库中是否仍有活跃（未废弃）记忆。"""
+        from sqlalchemy import text
+
         if vec_db is None:
             if not self._kb_helper:
                 return False
             vec_db = await self.ensure_kb_ready()
-        docs = await vec_db.document_storage.get_documents(
-            metadata_filters={"is_memory_record": True, "deprecated": False},
-            limit=1,
+
+        # 旧库的坏行不能让召回在空库检查时提前退出。
+        where, params = self._filters_to_sql(
+            {"is_memory_record": True, "deprecated": False}
         )
-        return bool(docs)
+        statement = text(
+            f"SELECT 1 FROM documents WHERE json_valid(metadata) AND {where} LIMIT 1"
+        )
+        async with vec_db.document_storage.get_session() as session:
+            return await session.scalar(statement, params) is not None
 
     async def find_scoped_duplicate(
         self,
@@ -1273,7 +1280,9 @@ class RecallMixin:
         return True
 
     @staticmethod
-    def _filters_to_sql(filters: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    def _filters_to_sql(
+        filters: dict[str, Any], *, prefix: str = "f"
+    ) -> tuple[str, dict[str, Any]]:
         """将 metadata_filters dict 转为参数化 SQL WHERE 子句。
 
         返回 (where_clause, params)，where_clause 不含 WHERE 关键字。
@@ -1287,7 +1296,7 @@ class RecallMixin:
                 operator = "= 1" if bool(value) else "IS NOT 1"
                 clauses.append(f"json_extract(metadata,'$.{key}') {operator}")
             else:
-                param_name = f"f_{key}"
+                param_name = f"{prefix}_{key}"
                 clauses.append(f"json_extract(metadata,'$.{key}') = :{param_name}")
                 params[param_name] = value
         return " AND ".join(clauses) if clauses else "1=1", params
@@ -1302,20 +1311,22 @@ class RecallMixin:
         """一次按时间倒序读取触发条件，每个作用域单独计算扫描和命中配额。"""
         from sqlalchemy import text
 
-        if not tokens:
+        if not tokens or not filters_list:
             return []
-        if len(filters_list) == 1:
-            filters = filters_list[0]
-        else:
-            filters = {
-                "kb_id": self._kb_helper.kb.kb_id,
-                "is_memory_record": True,
-                "deprecated": False,
-            }
-        where, params = self._filters_to_sql(filters)
+        scopes = []
+        params = {}
+        for i, filters in enumerate(filters_list):
+            clause, values = self._filters_to_sql(filters, prefix=f"f{i}")
+            scopes.append(f"({clause})")
+            params.update(values)
+
+        where = f"({' OR '.join(scopes)})"
+        if self._kb_helper is not None:
+            where += " AND json_extract(metadata,'$.kb_id') = :kb_id"
+            params["kb_id"] = self._kb_helper.kb.kb_id
         statement = text(
-            f"SELECT text, metadata FROM documents WHERE {where} "
-            "AND json_extract(metadata,'$.disclosure') != '' "
+            "SELECT text, metadata FROM documents WHERE json_valid(metadata) "
+            f"AND {where} AND json_extract(metadata,'$.disclosure') != '' "
             "ORDER BY json_extract(metadata,'$.created_at') DESC"
         )
         try:
@@ -1339,7 +1350,9 @@ class RecallMixin:
                     ]
                     if not indexes:
                         continue
-                    disclosure = str(meta["disclosure"]).lower()
+                    disclosure = str(meta.get("disclosure") or "").lower()
+                    if not disclosure:
+                        continue
                     words = self._tokenize_query(disclosure) or [
                         t for t in disclosure.split() if len(t) >= 2
                     ]
