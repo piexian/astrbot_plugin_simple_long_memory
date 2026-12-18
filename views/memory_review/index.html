@@ -42,6 +42,7 @@
       }
       .toolbar-actions {
         display: flex;
+        flex-wrap: wrap;
         gap: 6px;
       }
       #notice:empty,
@@ -152,6 +153,81 @@
         opacity: 0.5;
         cursor: default;
       }
+      [hidden] {
+        display: none !important;
+      }
+      button:focus-visible {
+        outline: 2px solid var(--astrbot-color-primary);
+        outline-offset: 1px;
+      }
+      .confirm-dialog {
+        width: min(400px, calc(100% - 24px));
+        max-width: calc(100% - 24px);
+        max-height: calc(100vh - 24px);
+        padding: 0;
+        border: 1px solid var(--astrbot-color-border);
+        border-radius: 10px;
+        background: var(--astrbot-color-surface);
+        color: var(--astrbot-color-text);
+        overflow: hidden;
+      }
+      .confirm-dialog[open] {
+        display: flex;
+        flex-direction: column;
+      }
+      .confirm-dialog::backdrop {
+        background: rgba(0, 0, 0, 0.45);
+      }
+      .dialog-body {
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        overflow-y: auto;
+        min-height: 0;
+      }
+      .dialog-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .dialog-text {
+        margin: 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .dialog-warning {
+        margin: 0;
+        font-size: 12px;
+        color: var(--astrbot-color-error);
+        overflow-wrap: anywhere;
+      }
+      #approve-all-error {
+        margin: 0;
+        font-size: 12px;
+        color: var(--astrbot-color-error);
+        overflow-wrap: anywhere;
+      }
+      #approve-all-error:empty {
+        display: none;
+      }
+      .dialog-actions {
+        display: flex;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 10px 14px;
+        border-top: 1px solid var(--astrbot-color-border);
+        flex-shrink: 0;
+      }
+      @media (max-width: 420px) {
+        .toolbar-actions {
+          width: 100%;
+        }
+        .toolbar-actions button {
+          flex: 1;
+        }
+      }
     </style>
   </head>
   <body>
@@ -162,6 +238,7 @@
       </div>
       <div class="toolbar-actions">
         <button id="open-workbench" type="button" class="detail"></button>
+        <button id="approve-all" type="button" class="primary"></button>
         <button id="refresh" type="button"></button>
       </div>
     </div>
@@ -169,6 +246,18 @@
     <p id="error" role="alert"></p>
     <p id="empty" hidden></p>
     <div id="items"></div>
+    <dialog id="approve-all-dialog" class="confirm-dialog" aria-labelledby="approve-all-title">
+      <div class="dialog-body">
+        <h2 id="approve-all-title" class="dialog-title"></h2>
+        <p id="approve-all-scope" class="dialog-text"></p>
+        <p id="approve-all-warning" class="dialog-warning"></p>
+        <p id="approve-all-error" role="alert"></p>
+      </div>
+      <div class="dialog-actions">
+        <button id="approve-all-cancel" type="button"></button>
+        <button id="approve-all-confirm" type="button" class="primary"></button>
+      </div>
+    </dialog>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

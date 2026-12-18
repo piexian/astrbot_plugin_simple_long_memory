@@ -14,9 +14,18 @@
   const nextBtn = document.querySelector("#next-btn");
   const approveBtn = document.querySelector("#approve-btn");
   const rejectBtn = document.querySelector("#reject-btn");
+  const approveAllBtn = document.querySelector("#approve-all-btn");
+  const approveAllDialog = document.querySelector("#approve-all-dialog");
+  const approveAllTitleEl = document.querySelector("#approve-all-title");
+  const approveAllScopeEl = document.querySelector("#approve-all-scope");
+  const approveAllWarningEl = document.querySelector("#approve-all-warning");
+  const approveAllErrorEl = document.querySelector("#approve-all-error");
+  const approveAllCancelBtn = document.querySelector("#approve-all-cancel");
+  const approveAllConfirmBtn = document.querySelector("#approve-all-confirm");
 
   let busy = false;
   let lastData = null;
+  let approveAllOpen = false;
 
   function t(key, fallback) {
     return bridge.t(`views.memory_review_detail.${key}`, fallback);
@@ -28,6 +37,45 @@
       text = text.replace(`{${key}}`, String(val));
     }
     return text;
+  }
+
+  function renderApproveAllDialog() {
+    const items = lastData && Array.isArray(lastData.items) ? lastData.items : [];
+    const overflowCount = Number((lastData && lastData.overflow_count) || 0);
+    approveAllTitleEl.textContent = t("approve_all_title", "批量批准当前待审");
+    approveAllScopeEl.textContent = formatTemplate(
+      t(
+        "approve_all_scope",
+        "本次将批准当前列表中的 {count} 条待审操作，不含排队中的 {overflow} 条溢出项。",
+      ),
+      { count: items.length, overflow: overflowCount },
+    );
+    approveAllWarningEl.textContent = t(
+      "approve_all_warning",
+      "批准后会立即逐条执行记忆写入或变更，请确认已了解各条提案内容。",
+    );
+    approveAllCancelBtn.textContent = t("button_cancel", "取消");
+    approveAllConfirmBtn.textContent = t(
+      "button_confirm_approve_all",
+      "确认批量批准",
+    );
+    approveAllCancelBtn.disabled = busy;
+    approveAllConfirmBtn.disabled = busy || items.length === 0;
+  }
+
+  function openApproveAllDialog() {
+    if (busy || !lastData) return;
+    const items = Array.isArray(lastData.items) ? lastData.items : [];
+    if (items.length === 0) return;
+    approveAllOpen = true;
+    approveAllErrorEl.textContent = "";
+    renderApproveAllDialog();
+    approveAllDialog.showModal();
+  }
+
+  function closeApproveAllDialog() {
+    approveAllOpen = false;
+    if (approveAllDialog.open) approveAllDialog.close();
   }
 
   function roleLabel(role) {
@@ -352,6 +400,8 @@
       nextBtn.disabled = true;
       approveBtn.disabled = true;
       rejectBtn.disabled = true;
+      approveAllBtn.disabled = true;
+      approveAllConfirmBtn.disabled = true;
     } else if (lastData) {
       updateNavAndFooterState(lastData);
     }
@@ -367,6 +417,8 @@
     rejectBtn.disabled = busy || !selected;
     selectEl.disabled = busy || items.length === 0;
     refreshBtn.disabled = busy;
+    approveAllBtn.hidden = items.length === 0;
+    approveAllBtn.disabled = busy || items.length === 0;
   }
 
   function render(data) {
@@ -411,6 +463,7 @@
     }
 
     refreshBtn.textContent = t("button_refresh", "刷新");
+    approveAllBtn.textContent = t("button_approve_all", "批量批准当前待审");
     prevBtn.textContent = t("button_prev", "上一条");
     nextBtn.textContent = t("button_next", "下一条");
     approveBtn.textContent = t("button_approve", "通过并执行");
@@ -424,6 +477,11 @@
     emptyEl.textContent = t("empty", "当前无待审争议项");
     footerEl.hidden = !hasDetail;
     renderDetail(selected);
+    if (approveAllOpen && items.length === 0) {
+      closeApproveAllDialog();
+    } else if (approveAllOpen) {
+      renderApproveAllDialog();
+    }
     updateNavAndFooterState(data);
   }
 
@@ -432,15 +490,21 @@
     busy = true;
     noticeEl.textContent = "";
     errorEl.textContent = "";
+    approveAllErrorEl.textContent = "";
     setControlsDisabled(true);
+    if (approveAllOpen) renderApproveAllDialog();
     try {
       await bridge.view.action(actionId, payload || {});
+      if (actionId === "approve_all") closeApproveAllDialog();
     } catch (failure) {
-      errorEl.textContent =
+      const message =
         (failure && failure.message) || t("action_failed", "操作失败，请重试");
+      errorEl.textContent = message;
+      if (approveAllOpen) approveAllErrorEl.textContent = message;
     } finally {
       busy = false;
       setControlsDisabled(false);
+      if (approveAllOpen) renderApproveAllDialog();
     }
   }
 
@@ -454,6 +518,18 @@
   refreshBtn.addEventListener("click", () => {
     const currentId = lastData && lastData.selected ? lastData.selected.id : null;
     submit("refresh", currentId !== null ? { id: currentId } : {});
+  });
+
+  approveAllBtn.addEventListener("click", openApproveAllDialog);
+  approveAllCancelBtn.addEventListener("click", () => {
+    if (!busy) closeApproveAllDialog();
+  });
+  approveAllConfirmBtn.addEventListener("click", () => {
+    if (!busy && approveAllOpen) submit("approve_all", { confirm: true });
+  });
+  approveAllDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    if (!busy) closeApproveAllDialog();
   });
 
   prevBtn.addEventListener("click", () => {

@@ -51,7 +51,11 @@ try:  # 正常插件加载（包内相对导入）
         normalize_memory_scope,
         validate_owner_ids,
     )
-    from ..review_views import collect_review_uris, review_op_stale_reason
+    from ..review_views import (
+        build_review_action_row,
+        collect_review_uris,
+        review_op_stale_reason,
+    )
 except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.path
     from extraction_utils import normalize_extracted_scope
     from memory_protocol import (
@@ -60,7 +64,11 @@ except ImportError:  # 测试环境：仓库根作为顶层目录直接在 sys.p
         normalize_memory_scope,
         validate_owner_ids,
     )
-    from review_views import collect_review_uris, review_op_stale_reason
+    from review_views import (
+        build_review_action_row,
+        collect_review_uris,
+        review_op_stale_reason,
+    )
 
 
 VALID_RUN_STAGES = frozenset(
@@ -1501,14 +1509,55 @@ class MaintenanceRunner:
                     len(queue),
                 )
             if added and self._config.get("review_notify_enabled", True):
-                await self._send_review_notification(len(queue))
+                pending_items = [
+                    it
+                    for it in queue
+                    if isinstance(it, dict)
+                    and it.get("status") == "pending"
+                    and isinstance(it.get("id"), int)
+                    and not isinstance(it.get("id"), bool)
+                    and it["id"] > 0
+                ]
+                first_item = pending_items[0] if pending_items else None
+                next_id = pending_items[1].get("id") if len(pending_items) > 1 else None
+                await self._send_review_notification(
+                    len(pending_items), first_item=first_item, next_id=next_id
+                )
             return existing_sigs | stale_incoming_sigs
         except Exception as e:
             logger.warning("[简单长期记忆] 写入待审队列失败: %s", type(e).__name__)
             return set()
 
-    async def _send_review_notification(self, pending_count: int) -> None:
-        """向管理员推送待审通知。"""
+    def _is_chatui_target(self, umo: str) -> bool:
+        """判断通知目标是否为 ChatUI；平台未知或查询失败时按 webchat 纯文字处理。"""
+        try:
+            platform = self._context.get_platform_inst(UMOInfo.parse(umo).platform_id)
+            if platform is not None:
+                return bool(platform.meta().support_ui_interaction)
+        except Exception as e:
+            logger.debug(
+                "[简单长期记忆] 查询待审通知平台信息失败: %s", type(e).__name__
+            )
+        return True
+
+    def _cmd_prefix(self, umo: str) -> str:
+        """读取会话命令前缀，用于生成可直接执行的文字回退命令。"""
+        try:
+            cfg = self._context.get_config(umo=umo)
+            prefixes = cfg.get("wake_prefix", []) if isinstance(cfg, dict) else []
+            if prefixes and isinstance(prefixes, list):
+                return str(prefixes[0])
+        except Exception as e:
+            logger.debug("[简单长期记忆] 读取会话命令前缀失败: %s", type(e).__name__)
+        return "/"
+
+    async def _send_review_notification(
+        self,
+        pending_count: int,
+        first_item: dict[str, Any] | None = None,
+        next_id: int | None = None,
+    ) -> None:
+        """向管理员推送待审通知；外部 IM 附带审核按钮，WebChat 保留纯文字。"""
         try:
             umo = self._config.get("review_notify_umo", "")
             if not umo:
@@ -1516,13 +1565,58 @@ class MaintenanceRunner:
             from astrbot.api.event import MessageChain
             from astrbot.api.message_components import Plain
 
-            msg = MessageChain(
-                chain=[
-                    Plain(
-                        text=f"📝 记忆整理待审通知\n当前有 {pending_count} 条争议操作等待审查。\n回复 /memory review 查看详情并处理"
+            is_chatui = self._is_chatui_target(umo)
+            if not is_chatui and first_item is None and self._kv_get is not None:
+                try:
+                    queue = await self._kv_get("maintenance_pending_review", None) or []
+                except Exception as e:
+                    logger.debug(
+                        "[简单长期记忆] 读取待审队列失败: %s", type(e).__name__
                     )
-                ]
-            )
+                    queue = []
+                if isinstance(queue, list):
+                    pending = [
+                        it
+                        for it in queue
+                        if isinstance(it, dict)
+                        and it.get("status") == "pending"
+                        and isinstance(it.get("id"), int)
+                        and not isinstance(it.get("id"), bool)
+                        and it["id"] > 0
+                    ]
+                    if pending:
+                        first_item = pending[0]
+                        next_id = pending[1].get("id") if len(pending) > 1 else None
+
+            item_id = first_item.get("id") if isinstance(first_item, dict) else None
+            lines = [
+                f"📝 记忆整理待审通知\n当前有 {pending_count} 条争议操作等待审查。"
+            ]
+            row = None
+            if (
+                not is_chatui
+                and isinstance(item_id, int)
+                and not isinstance(item_id, bool)
+                and item_id > 0
+            ):
+                prefix = self._cmd_prefix(umo)
+                op = (
+                    first_item.get("op")
+                    if isinstance(first_item.get("op"), dict)
+                    else {}
+                )
+                op_type = str(first_item.get("op_type") or op.get("type") or "?")
+                lines.append(f"当前待审 #{item_id} [{op_type}]")
+                lines.append(f"{prefix}memory review 查看详情并处理")
+                row = build_review_action_row(
+                    first_item, next_id=next_id, prefix=prefix
+                )
+            else:
+                lines.append("回复 /memory review 查看详情并处理")
+
+            msg = MessageChain(chain=[Plain(text="\n".join(lines))])
+            if row is not None:
+                msg.chain.append(row)
             if hasattr(msg, "use_markdown"):
                 msg.use_markdown(False)
             await self._context.send_message(umo, msg)

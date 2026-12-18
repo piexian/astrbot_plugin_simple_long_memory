@@ -17,12 +17,34 @@ from astrbot.core.star.star_handler import EventType, star_handlers_registry
 from real_stack import RealStackTestCase, plugin_main, real_message_event
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-VIEW_DIR = PROJECT_ROOT / "views" / "memory_review"
-DETAIL_VIEW_DIR = PROJECT_ROOT / "views" / "memory_review_detail"
+CARD_ACTIONS = {"inspect", "approve", "reject", "approve_all", "refresh"}
+DETAIL_ACTIONS = {
+    "select",
+    "approve",
+    "reject",
+    "approve_all",
+    "deprecate_memory",
+    "refresh",
+}
+BROWSER_ACTIONS = {"memory_list_query", "memory_detail", "memory_open_editor"}
+EDITOR_ACTIONS = {
+    "memory_detail",
+    "memory_save",
+    "memory_toggle_deprecated",
+    "memory_delete",
+}
+CONSOLE_ACTIONS = {"memory_stats_refresh", "memory_run_stage", "memory_danger_op"}
+ALL_VIEW_ACTIONS = (
+    CARD_ACTIONS | DETAIL_ACTIONS | BROWSER_ACTIONS | EDITOR_ACTIONS | CONSOLE_ACTIONS
+)
 
-CARD_ACTIONS = {"inspect", "approve", "reject", "refresh"}
-DETAIL_ACTIONS = {"select", "approve", "reject", "deprecate_memory", "refresh"}
-ALL_VIEW_ACTIONS = CARD_ACTIONS | DETAIL_ACTIONS
+EXPECTED_VIEWS = {
+    "memory_review": ("chat_message", CARD_ACTIONS),
+    "memory_review_detail": ("chat_workbench", DETAIL_ACTIONS),
+    "memory_browser": ("chat_message", BROWSER_ACTIONS),
+    "memory_editor": ("chat_workbench", EDITOR_ACTIONS),
+    "memory_console": ("chat_message", CONSOLE_ACTIONS),
+}
 
 
 def _registered_view_actions() -> set[str]:
@@ -140,38 +162,31 @@ class ReviewViewContractTests(unittest.TestCase):
             spec.name: spec
             for spec in (ViewSpec.model_validate(view) for view in meta["views"])
         }
-        self.assertEqual(
-            set(specs),
-            {plugin_main.REVIEW_VIEW_NAME, plugin_main.REVIEW_DETAIL_VIEW_NAME},
-        )
-        card_spec = specs[plugin_main.REVIEW_VIEW_NAME]
-        detail_spec = specs[plugin_main.REVIEW_DETAIL_VIEW_NAME]
-        self.assertEqual(card_spec.target, "chat_message")
-        self.assertEqual(set(card_spec.actions), CARD_ACTIONS)
-        self.assertEqual(detail_spec.target, "chat_workbench")
-        self.assertEqual(set(detail_spec.actions), DETAIL_ACTIONS)
-        # 两个视图的入口文件都必须真实存在
-        self.assertTrue((PROJECT_ROOT / card_spec.entry).is_file())
-        self.assertTrue((PROJECT_ROOT / detail_spec.entry).is_file())
+        self.assertEqual(set(specs), set(EXPECTED_VIEWS))
+        for name, (target, actions) in EXPECTED_VIEWS.items():
+            with self.subTest(view=name):
+                spec = specs[name]
+                self.assertEqual(spec.target, target)
+                self.assertEqual(spec.version, 1)
+                self.assertEqual(set(spec.actions), actions)
+                self.assertTrue((PROJECT_ROOT / spec.entry).is_file())
         self.assertEqual(_registered_view_actions(), ALL_VIEW_ACTIONS)
 
     def test_view_js_uses_official_bridge_and_safe_dom(self):
         node = shutil.which("node")
-        for view_dir, expected_actions in (
-            (VIEW_DIR, CARD_ACTIONS),
-            (DETAIL_VIEW_DIR, DETAIL_ACTIONS),
-        ):
+        for view_name, (_, expected_actions) in EXPECTED_VIEWS.items():
+            view_dir = PROJECT_ROOT / "views" / view_name
             script = (view_dir / "app.js").read_text(encoding="utf-8")
-            self.assertIn("window.AstrBotPluginView", script, view_dir.name)
-            self.assertIn("bridge.ready()", script, view_dir.name)
-            self.assertIn("bridge.view.subscribe", script, view_dir.name)
-            self.assertIn("bridge.view.action", script, view_dir.name)
+            self.assertIn("window.AstrBotPluginView", script, view_name)
+            self.assertIn("bridge.ready()", script, view_name)
+            self.assertIn("bridge.view.subscribe", script, view_name)
+            self.assertIn("bridge.view.action", script, view_name)
             for action in expected_actions:
-                self.assertIn(f'"{action}"', script, f"{view_dir.name}:{action}")
-            self.assertIn("textContent", script, view_dir.name)
-            self.assertIn("disabled", script, view_dir.name)
+                self.assertIn(f'"{action}"', script, f"{view_name}:{action}")
+            self.assertIn("textContent", script, view_name)
+            self.assertIn("disabled", script, view_name)
             # 桥接初始化失败必须落到错误区域，不允许未处理的 Promise
-            self.assertIn("start().catch", script, view_dir.name)
+            self.assertIn("start().catch", script, view_name)
             for banned in (
                 "innerHTML",
                 "insertAdjacentHTML",
@@ -179,9 +194,9 @@ class ReviewViewContractTests(unittest.TestCase):
                 "postMessage",
                 "fetch(",
             ):
-                self.assertNotIn(banned, script, f"{view_dir.name}:{banned}")
+                self.assertNotIn(banned, script, f"{view_name}:{banned}")
             html = (view_dir / "index.html").read_text(encoding="utf-8")
-            self.assertIn("./app.js", html, view_dir.name)
+            self.assertIn("./app.js", html, view_name)
             if node:
                 result = subprocess.run(
                     [node, "--check", str(view_dir / "app.js")],
@@ -372,6 +387,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         *,
         view_name: str = plugin_main.REVIEW_VIEW_NAME,
         payload: dict | None = None,
+        view_data: dict | None = None,
         support_ui_interaction: bool = True,
     ):
         from astrbot.core.message.components import UIInteraction, ViewContext
@@ -392,7 +408,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
                     name=view_name,
                     version=1,
                     revision=1,
-                    data={"items": []},
+                    data={"items": []} if view_data is None else view_data,
                 ),
             )
         ]
@@ -427,6 +443,25 @@ class ReviewViewRealStackTests(RealStackTestCase):
         self.assertEqual(result.data["items"][0]["op_type"], "create")
         self.assertEqual(result.data["items"][0]["summary"], "用户喜欢拿铁")
 
+        uri = await self._store_review_memory("手冲偏好")
+        await self._store_review_memory("咖啡不加糖")
+        await self._store_review_memory("咖啡偏好浅烘焙")
+        memories, total, truncated = await self.plugin._fetch_memory_page(
+            event, query="咖啡", page_size=1, all_users=True
+        )
+        self.assertEqual(len(memories), 1)
+        self.assertEqual(total, 3)
+        self.assertFalse(truncated)
+        for args, handler, expected in (
+            ("list", self.plugin.cmd_list, "memory_browser"),
+            (f"show {uri}", self.plugin.cmd_show, "memory_editor"),
+        ):
+            event.message_str = f"memory {args}"
+            (card,) = await self._collect(handler(event))
+            self.assertIsInstance(card, ViewResult)
+            self.assertEqual(card.name, expected)
+            self.assertNotIn("buttons", card.data)
+
     async def _store_review_memory(
         self,
         content: str,
@@ -447,6 +482,7 @@ class ReviewViewRealStackTests(RealStackTestCase):
         )
 
     async def test_plain_platform_yields_text_listing(self):
+        import astrbot.api.message_components as Comp
         from astrbot.api.interactive_ui import ViewResult
 
         uri = await self._store_review_memory("旧事实", uri="facts://old")
@@ -462,6 +498,20 @@ class ReviewViewRealStackTests(RealStackTestCase):
         self.assertIn("#2", text)
         self.assertIn("archive", text)
         self.assertIn("/memory review approve <id>", text)
+        row = result.chain[1]
+        self.assertIsInstance(row, Comp.ActionRow)
+        self.assertIn("/memory review approve 2", row.fallback_text)
+        self.assertIn("/memory review reject 2", row.fallback_text)
+        button = next(b for b in row.buttons if b.id.endswith(":review_approve"))
+        click = real_message_event(sender_id="u2", admin=False)
+        click.message_obj.message = [
+            Comp.ButtonInteraction(
+                action_id=button.id, data=button.action.data, interaction_id="review-2"
+            )
+        ]
+        rejected = await self._collect(self.plugin.review_approve_button(click))
+        self.assertIn("仅管理员可操作待审队列", rejected[0].chain[0].text)
+        self.assertEqual((await self._queue())[0]["status"], "pending")
 
     async def test_overflow_is_visible_and_clearable(self):
         await self._seed_queue()
@@ -502,6 +552,42 @@ class ReviewViewRealStackTests(RealStackTestCase):
             await self._collect(self.plugin.review_approve_action(event))
         queue = await self._queue()
         self.assertEqual(queue[0]["status"], "pending")
+
+        event = self._interaction_event(
+            "memory_danger_op",
+            view_name="memory_console",
+            payload={"op": "clear", "confirm": True},
+        )
+        event.role = "member"
+        with self.assertRaises(PermissionError):
+            await self._collect(self.plugin.memory_danger_op_action(event))
+
+        owner_uri = await self._store_review_memory("u1 的私密偏好")
+        snapshot = await self.plugin._build_memory_editor_payload(
+            self._admin_event(), owner_uri
+        )
+        for action, view_name, payload in (
+            ("memory_list_query", "memory_browser", {"all_users": True}),
+            (
+                "memory_save",
+                "memory_editor",
+                {"uri": owner_uri, "content": "试图篡改"},
+            ),
+        ):
+            member_event = self._interaction_event(
+                action,
+                view_name=view_name,
+                payload=payload,
+                view_data=snapshot if action == "memory_save" else {"page": 1},
+            )
+            member_event.role = "member"
+            (result,) = await self._collect(
+                getattr(self.plugin, f"{action}_action")(member_event)
+            )
+            self.assertIsNone(result.name)
+            self.assertTrue(result.data["error"])
+        stored = await self.mgr.get_memories_by_uris([owner_uri])
+        self.assertEqual(stored[owner_uri]["content"], "u1 的私密偏好")
 
     async def test_ui_action_approve_success_updates_card_and_kb(self):
         op = {
