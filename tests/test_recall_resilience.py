@@ -739,7 +739,3 @@ class ScopeFanOutTests(RealStackTestCase):
         ]
         self.assertEqual(lengths, [400, 200])
         self.assertIn("facts://personal", {m["metadata"]["uri"] for m in memories})
-
-
-if __name__ == "__main__":
-    unittest.main()

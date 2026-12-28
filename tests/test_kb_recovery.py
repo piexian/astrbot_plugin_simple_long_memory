@@ -8,7 +8,6 @@ MemoryManager/ContactIndex/MemoryLinkManager/MaintenanceInbox。
 from __future__ import annotations
 
 import asyncio
-import unittest
 
 from astrbot_plugin_simple_long_memory.maintenance.inbox import InboxRecord
 from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
@@ -249,7 +248,3 @@ class KBRecoveryTests(RealStackTestCase):
         self.assertEqual((result["total"], result["verification"]["actual"]), (1, 1))
         for uri in ("facts://coffee", "facts://green-tea", "facts://shanghai"):
             self.assertTrue((await self.doc_meta(uri))["is_memory_record"])
-
-
-if __name__ == "__main__":
-    unittest.main()

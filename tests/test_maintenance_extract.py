@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -1045,7 +1044,3 @@ class WriteQualityTests(RealStackTestCase):
         conversation = self.plugin._build_conversation_from_snapshots(legacy)
         self.assertIn("[用户:u2]: 短问题", conversation)
         self.assertEqual(self.plugin._snapshot_user_text_length(legacy), 3)
-
-
-if __name__ == "__main__":
-    unittest.main()

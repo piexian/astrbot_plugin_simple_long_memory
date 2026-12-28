@@ -425,7 +425,3 @@ class PluginDecisionProviderTests(RealStackTestCase):
             [(r["kind"], r["model"]) for r in self.server.request_log],
             [("chat", "test-model"), ("systemone", PLUGIN_DECISION_MODEL)],
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

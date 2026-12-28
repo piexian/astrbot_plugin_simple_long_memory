@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import unittest
 from unittest.mock import patch
 
 from astrbot_plugin_simple_long_memory.core.contact_index import (
@@ -321,7 +320,3 @@ class ContactIndexTests(RealStackTestCase):
                 [],
             )
             self.assertIsNone(await broken.clear_all())
-
-
-if __name__ == "__main__":
-    unittest.main()

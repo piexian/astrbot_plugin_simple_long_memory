@@ -14,21 +14,28 @@ import unittest
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_NAME = PROJECT_ROOT.name
+PACKAGE_NAME = "astrbot_plugin_simple_long_memory"
 
 
 class PackageImportBoundaryTests(unittest.TestCase):
     def test_imports_as_package_without_project_root_on_path(self):
-        script = (
-            "import sys\n"
-            f"project_root = {str(PROJECT_ROOT)!r}\n"
-            f"sys.path.insert(0, {str(PROJECT_ROOT.parent)!r})\n"
-            "sys.path = [item for item in sys.path if item not in ('', project_root)]\n"
-            f"assert project_root not in sys.path\n"
-            f"import {PACKAGE_NAME}.main as plugin_main\n"
-            "print(plugin_main.MemoryPlugin.__name__)\n"
-        )
         with tempfile.TemporaryDirectory() as workdir:
+            package_link = Path(workdir) / PACKAGE_NAME
+            package_link.symlink_to(PROJECT_ROOT, target_is_directory=True)
+            script = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"project_root = {str(PROJECT_ROOT)!r}\n"
+                f"workdir = {workdir!r}\n"
+                "sys.path = [workdir, *[\n"
+                "    item for item in sys.path\n"
+                "    if item not in ('', project_root, workdir)\n"
+                "]]\n"
+                "assert project_root not in sys.path\n"
+                f"import {PACKAGE_NAME}.main as plugin_main\n"
+                "assert Path(plugin_main.__file__).resolve().parent == Path(project_root)\n"
+                "print(plugin_main.MemoryPlugin.__name__)\n"
+            )
             result = subprocess.run(
                 [sys.executable, "-c", script],
                 capture_output=True,
@@ -83,7 +90,3 @@ class PackageImportBoundaryTests(unittest.TestCase):
             ],
             [f"memory_{name}" for name in tools.split()],
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

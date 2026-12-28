@@ -1281,7 +1281,3 @@ class ReviewViewRealStackTests(RealStackTestCase):
             self.assertEqual((await self._queue())[0]["status"], "pending")
         finally:
             self.mgr._rebuilding = False
-
-
-if __name__ == "__main__":
-    unittest.main()

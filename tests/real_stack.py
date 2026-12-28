@@ -7,8 +7,12 @@ Context、AstrMessageEvent 全部使用真实类，LLM/Embedding/Decision/Rerank
 
 from __future__ import annotations
 
+import atexit
 import importlib
+import importlib.machinery
+import importlib.util
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -20,12 +24,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+if not os.environ.get("ASTRBOT_ROOT"):
+    _tmp_astrbot_root = tempfile.mkdtemp(prefix="slm-test-root-")
+    os.environ["ASTRBOT_ROOT"] = _tmp_astrbot_root
+    atexit.register(shutil.rmtree, _tmp_astrbot_root, True)
+
+_PACKAGE_NAME = "astrbot_plugin_simple_long_memory"
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
-_PROJECT_PARENT = _PROJECT_ROOT.parent
-for _path in (_PROJECT_PARENT, _PROJECT_ROOT):
-    _path_str = str(_path)
-    if _path_str not in sys.path:
-        sys.path.insert(0, _path_str)
+
+
+def _bind_plugin_package(project_root: Path) -> None:
+    """将固定插件包名绑定到当前 worktree。"""
+    project_path = str(project_root)
+    existing = sys.modules.get(_PACKAGE_NAME)
+    if existing is not None and list(getattr(existing, "__path__", ())) == [
+        project_path
+    ]:
+        return
+
+    for module_name in tuple(sys.modules):
+        if module_name == _PACKAGE_NAME or module_name.startswith(f"{_PACKAGE_NAME}."):
+            del sys.modules[module_name]
+
+    spec = importlib.machinery.ModuleSpec(
+        _PACKAGE_NAME,
+        loader=None,
+        is_package=True,
+    )
+    spec.submodule_search_locations = [project_path]
+    sys.modules[_PACKAGE_NAME] = importlib.util.module_from_spec(spec)
+
+
+_bind_plugin_package(_PROJECT_ROOT)
 
 plugin_main = importlib.import_module("astrbot_plugin_simple_long_memory.main")
 memory_manager_module = importlib.import_module(

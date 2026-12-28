@@ -140,7 +140,3 @@ class SchedulerStartTests(RealStackTestCase):
             ),
             (["WARNING", "INFO"], True, True),
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

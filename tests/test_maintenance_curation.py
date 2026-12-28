@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import os
 import time
-import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1588,7 +1587,3 @@ class DryRunZeroWriteTests(_SeededMemoryCase):
         self.assertEqual(purge_stage["purge"]["candidates"], 0)
         with self.assertRaisesRegex(ValueError, "合法值"):
             await runner.run_test_stage("unknown")
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import unittest
 from datetime import datetime, timedelta, timezone
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
@@ -549,7 +548,3 @@ class InboxPurgeTests(_RealChainCase):
         counts = await self.inbox.status_counts()
         self.assertEqual(counts.get("pending"), 2)
         self.assertEqual(counts.get("processed"), 1)
-
-
-if __name__ == "__main__":
-    unittest.main()

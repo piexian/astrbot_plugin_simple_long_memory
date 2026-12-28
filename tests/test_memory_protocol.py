@@ -87,7 +87,3 @@ class FormatMemoryForUserTests(unittest.TestCase):
         self.assertIn(
             "curated: merged 2 records on 2026-08-19 00:30 Asia/Shanghai", result
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

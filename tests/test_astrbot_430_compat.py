@@ -698,7 +698,3 @@ class MetadataAndI18nSchemaTests(unittest.TestCase):
                         )
 
             assert_mirror(schema, cfg)
-
-
-if __name__ == "__main__":
-    unittest.main()

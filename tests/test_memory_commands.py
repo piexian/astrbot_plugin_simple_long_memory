@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -1576,7 +1575,3 @@ class UserMemoryToolTests(_PluginCase):
             await self.plugin.tool_update(admin, new_uri, importance=0.9),
             f"Error: memory not found or not yours: {new_uri}",
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

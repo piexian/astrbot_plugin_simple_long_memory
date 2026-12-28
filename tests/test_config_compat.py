@@ -153,7 +153,3 @@ class PluginInitConfigTests(unittest.TestCase):
             self.assertEqual(
                 plugin._flat_config.get("maintenance_window"), "05:00-06:00"
             )
-
-
-if __name__ == "__main__":
-    unittest.main()
