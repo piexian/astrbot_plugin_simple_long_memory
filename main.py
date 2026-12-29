@@ -1167,9 +1167,14 @@ class MemoryPlugin(
             return
         umo = event.unified_msg_origin
         parsed = UMOInfo.parse(umo)
-        cid = source["cid"]
-        if not parsed.is_valid or source["umo"] != umo or cid is None:
+        if not parsed.is_valid or source["umo"] != umo:
             return
+        cid = source["cid"]
+        if cid is None:
+            # 仅夜间采集可用空 ID 兜底，避免把归属不明的消息混入实时窗口。
+            if interval:
+                return
+            cid = ""
         if _is_inbox_command_event(event) or _is_inbox_command_turn(initial):
             return
         prompt = source["prompt"] or initial

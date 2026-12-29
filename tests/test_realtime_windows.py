@@ -222,6 +222,39 @@ class RealtimeWindowTests(RealStackTestCase):
         self.assertEqual(row["assistant_brief"], "夜间回复")
         self.assertIsNone(row["realtime_snapshot"])
 
+    async def test_nightly_inbox_keeps_turns_when_cid_lookup_fails(self):
+        self.plugin.config["extraction_interval"] = 0
+        manager = self.context.conversation_manager
+        with patch.object(
+            manager, "get_curr_conversation_id", side_effect=TimeoutError
+        ):
+            await self.turn("查询超时的夜间消息", agent=False, reply="第一条回复")
+
+        self.plugin.config.update(auto_memorize=False, extraction_interval=1)
+        with patch.object(manager, "get_curr_conversation_id", None):
+            await self.turn("缺少查询方法的夜间消息", reply="第二条回复")
+
+        rows = await self.mgr.inbox.export_all()
+        assert [(row["user_text"], row["assistant_brief"]) for row in rows] == [
+            ("查询超时的夜间消息", "第一条回复"),
+            ("缺少查询方法的夜间消息", "第二条回复"),
+        ]
+        for row in rows:
+            assert row["conversation_id"] == ""
+            assert row["status"] == "pending"
+            assert row["realtime_snapshot"] is None
+
+    async def test_realtime_window_skips_failed_cid_lookup(self):
+        self.plugin.config["extraction_interval"] = 1
+        manager = self.context.conversation_manager
+        with patch.object(
+            manager, "get_curr_conversation_id", side_effect=TimeoutError
+        ):
+            await self.turn("会话查询失败时不要触发实时提取")
+
+        assert await self.mgr.inbox.export_all() == []
+        assert self.prompts() == []
+
     async def _run_split_window(self, *, nightly):
         turns = 16
         self.plugin.config.update(
