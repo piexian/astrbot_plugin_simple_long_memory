@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import unittest
 from unittest.mock import AsyncMock, patch
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
@@ -484,25 +483,24 @@ class ConfigAndNotificationFixTests(RealStackTestCase):
         self.assertIs(resolved, sentinel_rerank)
 
 
-class AnalystContentTests(unittest.TestCase):
-    def test_extracts_plain_text_from_structured_content_parts(self):
-        user_text = extract_plain_text(
-            [
-                {"type": "text", "text": "我最喜欢拿铁"},
-                {"type": "text", "text": "<temp>", "_no_save": True},
-                {"type": "image_url", "image_url": {"url": "data:..."}},
-            ]
-        )
-        assistant_text = extract_plain_text(
-            [
-                {"type": "think", "think": "内部思考", "encrypted": "SECRET_SIG"},
-                {"type": "text", "text": "记住了，你喜欢拿铁。"},
-            ]
-        )
+def test_extracts_plain_text_from_structured_content_parts():
+    user_text = extract_plain_text(
+        [
+            {"type": "text", "text": "我最喜欢拿铁"},
+            {"type": "text", "text": "<temp>", "_no_save": True},
+            {"type": "image_url", "image_url": {"url": "data:..."}},
+        ]
+    )
+    assistant_text = extract_plain_text(
+        [
+            {"type": "think", "think": "内部思考", "encrypted": "SECRET_SIG"},
+            {"type": "text", "text": "记住了，你喜欢拿铁。"},
+        ]
+    )
 
-        self.assertEqual(user_text, "我最喜欢拿铁")
-        self.assertEqual(assistant_text, "记住了，你喜欢拿铁。")
-        self.assertNotIn("思考", assistant_text)
-        self.assertNotIn("SECRET_SIG", assistant_text)
-        self.assertNotIn("<temp>", user_text)
-        self.assertNotIn("data:...", user_text)
+    assert user_text == "我最喜欢拿铁"
+    assert assistant_text == "记住了，你喜欢拿铁。"
+    assert "思考" not in assistant_text
+    assert "SECRET_SIG" not in assistant_text
+    assert "<temp>" not in user_text
+    assert "data:..." not in user_text

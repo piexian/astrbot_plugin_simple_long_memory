@@ -52,6 +52,15 @@ def _chat_gate_payload(candidates, durable=0.95, risk=0.05):
     }
 
 
+def test_long_payload_keeps_tail():
+    tail = "尾部有效事实"
+    candidate = GateCandidate("c1", "前文" * GATE_CONTENT_MAX_CHARS + tail)
+    payload = _candidate_payload(candidate)
+
+    assert len(payload["content"]) <= GATE_CONTENT_MAX_CHARS
+    assert tail in payload["content"]
+
+
 class MemoryGateRealChainTests(RealStackTestCase):
     def _gate(self, context):
         # Chat 降级判定端按实时路径绑定：context.llm_generate + 配置的提取模型
@@ -73,15 +82,6 @@ class MemoryGateRealChainTests(RealStackTestCase):
         await self.start_stack(with_decision=False)
         self.gate = self._gate(self.context)
         return self.gate
-
-    def test_long_payload_keeps_tail(self):
-        tail = "尾部有效事实"
-        candidate = GateCandidate("c1", "前文" * GATE_CONTENT_MAX_CHARS + tail)
-
-        payload = _candidate_payload(candidate)
-
-        self.assertLessEqual(len(payload["content"]), GATE_CONTENT_MAX_CHARS)
-        self.assertIn(tail, payload["content"])
 
     async def test_decision_path_approves_and_rejects(self):
         candidates = [

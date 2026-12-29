@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from astrbot_plugin_simple_long_memory.core.config import build_flat_config_view
 from real_stack import (
     EMBED_DIM,
@@ -79,159 +80,113 @@ class SharingConfigTests(RealStackTestCase):
         self.assertFalse(self.mgr._is_memory_visible(stranger, docs[0]))
 
 
-class SharingPolicyTests(RealStackTestCase):
-    async def asyncSetUp(self):
-        await self.start_stack(with_decision=False)
+def _policy_manager(**config):
+    mgr = MemoryManager(kb_mgr=None, config={"kb_name": "policy", **config})
+    mgr.initialize()
+    return mgr
 
-    def manager(self, **config):
-        mgr = MemoryManager(
-            self.context.kb_manager, {"kb_name": self.kb_name, **config}
-        )
-        mgr.initialize()
-        return mgr
 
-    def test_umo_normalizes_without_rewriting_origin(self):
-        for raw, expected in (
-            ("GroupMessage", "group"),
-            ("FriendMessage", "private"),
-            ("OtherMessage", "other"),
-            ("group", "group"),
-        ):
-            parsed = UMOInfo.parse(f"qq:{raw}:id:with:colons")
-            self.assertEqual(parsed.session_type, expected)
-            self.assertEqual(parsed.session_id, "id:with:colons")
-            self.assertTrue(parsed.is_valid)
-        for raw in ("HEX", "qq::id", "qq:unknown:id", ":group:id", "qq:private:"):
-            self.assertFalse(UMOInfo.parse(raw).is_valid)
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("GroupMessage", "group"),
+        ("FriendMessage", "private"),
+        ("OtherMessage", "other"),
+        ("group", "group"),
+    ],
+)
+def test_umo_normalizes_session_type(raw, expected):
+    parsed = UMOInfo.parse(f"qq:{raw}:id:with:colons")
+    assert parsed.is_valid
+    assert parsed.session_type == expected
+    assert parsed.session_id == "id:with:colons"
 
-        event = _group_event()
-        self.assertEqual(event.unified_msg_origin, GROUP_UMO)
-        self.assertEqual(UMOInfo.parse(event.unified_msg_origin).session_type, "group")
 
-    def test_independent_switch_matrix(self):
-        destinations = (GROUP_UMO, OTHER_GROUP_UMO, PRIVATE_UMO)
-        for personal in (False, True):
-            for group in (False, True):
-                mgr = self.manager(
-                    global_memory=personal, share_group_across_groups=group
-                )
-                for destination in destinations:
-                    event = real_message_event(
-                        umo=destination,
-                        sender_id="bob",
-                        group_id=destination.split(":", 2)[2]
-                        if ":GroupMessage:" in destination
-                        else "",
-                    )
-                    same = destination == GROUP_UMO
-                    is_group_destination = ":GroupMessage:" in destination
-                    with self.subTest(
-                        personal=personal, group=group, destination=destination
-                    ):
-                        self.assertEqual(
-                            mgr._is_memory_visible(event, _memory()),
-                            personal or same,
-                        )
-                        self.assertFalse(
-                            mgr._is_memory_visible(event, _memory(owner="qq_alice"))
-                        )
-                        multi = _memory(
-                            owner="qq_alice",
-                            visibility="group",
-                            owner_user_ids=["qq_alice", "qq_bob"],
-                        )
-                        self.assertEqual(
-                            mgr._is_memory_visible(event, multi), personal or same
-                        )
-                        self.assertEqual(
-                            mgr._is_memory_visible(
-                                event, _memory(scope="group", domain="")
-                            ),
-                            same,
-                        )
-                        self.assertEqual(
-                            mgr._is_memory_visible(
-                                event, _memory(scope="group", domain="facts")
-                            ),
-                            same or (group and is_group_destination),
-                        )
-                        self.assertEqual(
-                            mgr._is_memory_visible(
-                                event, _memory(scope="group", domain="preferences")
-                            ),
-                            same,
-                        )
-                        self.assertEqual(
-                            mgr._is_memory_visible(
-                                event, _memory(scope="group", domain="events")
-                            ),
-                            same,
-                        )
-                        self.assertEqual(
-                            mgr._is_memory_visible(
-                                event, _memory(scope="conversation")
-                            ),
-                            same,
-                        )
-                        self.assertTrue(
-                            mgr._is_memory_visible(event, _memory(scope="global"))
-                        )
-                        self.assertFalse(
-                            mgr._is_memory_visible(event, _memory(deprecated=True))
-                        )
-                        self.assertFalse(
-                            mgr._is_memory_visible(
-                                event,
-                                _memory(umo="tg:GroupMessage:g1", owner="tg_other_bob"),
-                            )
-                        )
-                        self.assertFalse(
-                            mgr._is_memory_visible(
-                                event, _memory(scope="group", umo="tg:GroupMessage:g1")
-                            )
-                        )
+@pytest.mark.parametrize(
+    "raw", ["HEX", "qq::id", "qq:unknown:id", ":group:id", "qq:private:"]
+)
+def test_umo_rejects_invalid_origin(raw):
+    assert not UMOInfo.parse(raw).is_valid
 
-    def test_explicit_group_search_in_private_has_no_filters(self):
-        mgr = self.manager(share_group_across_groups=True)
-        private_event = real_message_event(umo=PRIVATE_UMO, sender_id="bob")
-        self.assertEqual(
-            mgr._build_recall_filters(private_event, True, memory_scope="group"), []
-        )
-        broken = real_message_event(umo=":GroupMessage:g1", sender_id="bob")
-        self.assertEqual(mgr._build_recall_filters(broken, True), [])
-        self.assertFalse(
-            mgr._is_memory_visible(
-                real_message_event(umo="qq:private:g1", sender_id="g1"),
-                _memory(scope="group"),
-            )
-        )
 
-    def test_group_filter_never_relaxes_personal_scope(self):
-        mgr = self.manager(global_memory=False, share_group_across_groups=True)
-        event = _group_event(OTHER_GROUP_UMO)
-        personal_filter = mgr._scope_filter(event, "personal")
-        self.assertEqual(personal_filter["umo"], event.unified_msg_origin)
-        self.assertEqual(personal_filter["owner_user_id"], "qq_bob")
-        group_filter = mgr._scope_filter(event, "group")
-        self.assertEqual(group_filter["owner_session_id"], "qq_g2")
-        self.assertNotIn("platform_id", group_filter)
+def test_umo_normalizes_without_rewriting_origin():
+    event = _group_event()
+    assert event.unified_msg_origin == GROUP_UMO
+    assert UMOInfo.parse(event.unified_msg_origin).session_type == "group"
 
-        recall_filters = mgr._build_recall_filters(event, True)
-        cross = [f for f in recall_filters if f.get("platform_id") == "qq"]
-        self.assertEqual({f["domain"] for f in cross}, {"facts"})
-        self.assertTrue(all("owner_session_id" not in f for f in cross))
 
-        # 显式 domain 参数保持精确语义：单数 fact 不跨群，facts 只查 facts
-        fact_filters = mgr._build_recall_filters(event, True, domain="fact")
-        self.assertEqual([f for f in fact_filters if f.get("platform_id") == "qq"], [])
-        facts_filters = mgr._build_recall_filters(event, True, domain="facts")
-        self.assertEqual(
-            {f["domain"] for f in facts_filters if f.get("platform_id") == "qq"},
-            {"facts"},
-        )
-        pref_filters = mgr._build_recall_filters(event, True, domain="preferences")
-        self.assertEqual([f for f in pref_filters if f.get("platform_id") == "qq"], [])
-        self.assertEqual(mgr._build_user_filter(event), {"user_id": "qq_bob"})
+@pytest.mark.parametrize("personal", [False, True])
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("destination", [GROUP_UMO, OTHER_GROUP_UMO, PRIVATE_UMO])
+def test_independent_switch_matrix(personal, group, destination):
+    mgr = _policy_manager(global_memory=personal, share_group_across_groups=group)
+    same = destination == GROUP_UMO
+    is_group = destination != PRIVATE_UMO
+    event = (
+        _group_event(destination)
+        if is_group
+        else real_message_event(umo=destination, sender_id="bob")
+    )
+    multi = _memory(
+        owner="qq_alice", visibility="group", owner_user_ids=["qq_alice", "qq_bob"]
+    )
+    assert mgr._is_memory_visible(event, _memory()) == (personal or same)
+    assert mgr._is_memory_visible(event, multi) == (personal or same)
+    assert not mgr._is_memory_visible(event, _memory(owner="qq_alice"))
+
+    facts = _memory(scope="group", domain="facts")
+    assert mgr._is_memory_visible(event, facts) == (same or (group and is_group))
+    for domain in ("", "preferences", "events"):
+        memory = _memory(scope="group", domain=domain)
+        assert mgr._is_memory_visible(event, memory) == same
+    assert mgr._is_memory_visible(event, _memory(scope="conversation")) == same
+    assert mgr._is_memory_visible(event, _memory(scope="global"))
+    assert not mgr._is_memory_visible(event, _memory(deprecated=True))
+    assert not mgr._is_memory_visible(
+        event, _memory(umo="tg:GroupMessage:g1", owner="tg_other_bob")
+    )
+    assert not mgr._is_memory_visible(
+        event, _memory(scope="group", umo="tg:GroupMessage:g1")
+    )
+
+
+def test_explicit_group_search_in_private_has_no_filters():
+    mgr = _policy_manager(share_group_across_groups=True)
+    private_event = real_message_event(umo=PRIVATE_UMO, sender_id="bob")
+    assert mgr._build_recall_filters(private_event, True, memory_scope="group") == []
+    broken = real_message_event(umo=":GroupMessage:g1", sender_id="bob")
+    assert mgr._build_recall_filters(broken, True) == []
+    assert not mgr._is_memory_visible(
+        real_message_event(umo="qq:private:g1", sender_id="g1"), _memory(scope="group")
+    )
+
+
+def test_group_filter_never_relaxes_personal_scope():
+    mgr = _policy_manager(global_memory=False, share_group_across_groups=True)
+    event = _group_event(OTHER_GROUP_UMO)
+    personal_filter = mgr._scope_filter(event, "personal")
+    assert personal_filter["umo"] == event.unified_msg_origin
+    assert personal_filter["owner_user_id"] == "qq_bob"
+    group_filter = mgr._scope_filter(event, "group")
+    assert group_filter["owner_session_id"] == "qq_g2"
+    assert "platform_id" not in group_filter
+    assert mgr._build_user_filter(event) == {"user_id": "qq_bob"}
+
+    recall_filters = mgr._build_recall_filters(event, True)
+    cross = [f for f in recall_filters if f.get("platform_id") == "qq"]
+    assert {f["domain"] for f in cross} == {"facts"}
+    assert all("owner_session_id" not in f for f in cross)
+
+
+@pytest.mark.parametrize(
+    ("domain", "expected"),
+    [("fact", set()), ("facts", {"facts"}), ("preferences", set())],
+)
+def test_cross_group_filter_requires_exact_domain(domain, expected):
+    mgr = _policy_manager(global_memory=False, share_group_across_groups=True)
+    event = _group_event(OTHER_GROUP_UMO)
+    filters = mgr._build_recall_filters(event, True, domain=domain)
+    assert {f["domain"] for f in filters if f.get("platform_id") == "qq"} == expected
 
 
 class SharingReadTests(RealStackTestCase):

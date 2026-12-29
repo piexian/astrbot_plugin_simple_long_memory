@@ -203,61 +203,70 @@ class RealtimeWindowTests(RealStackTestCase):
         ):
             await session.execute(text(statement))
 
-    async def fifty_turns(self, *, nightly, reload):
-        self.plugin.config.update(maintenance_enabled=nightly, extraction_interval=50)
-        umo = "webchat:FriendMessage:fifty"
+    async def _run_split_window(self, *, nightly):
+        turns = 16
+        self.plugin.config.update(
+            maintenance_enabled=nightly, extraction_interval=turns
+        )
+        umo = "webchat:FriendMessage:window"
         cid = await self.context.conversation_manager.new_conversation(umo)
-        # 只移动时钟；事件、ConversationManager、两个 provider 和 SQLite 都使用真实实现。
-        start = time.time() - 600
-        for number in range(1, 51):
-            if number == 26:
-                self.assertEqual(self.prompts(), [])
-                rows = await self.mgr.inbox.export_all()
-                self.assertEqual(len(rows), 25)
-                self.assertTrue(all(row["conversation_id"] == cid for row in rows))
-                if reload:
-                    await self.reload()
-                await self.turn(
-                    "另一会话触发旧 TTL 扫描", umo="webchat:FriendMessage:other"
-                )
-            clock = start if number <= 25 else start + 600
-            with patch.object(time, "time", return_value=clock):
-                await self.turn(
-                    f"TURN-{number:02d}|" + "界" * 1250,
-                    reply=f"ANSWER-{number:02d}|",
-                    agent=number % 2 == 1,
-                    umo=umo,
-                    sender_id="fifty",
-                    age=600 if number <= 25 else 0,
-                )
+        now = time.time()
+
+        async def send(numbers, *, age):
+            with patch.object(time, "time", return_value=now - age):
+                for number in numbers:
+                    await self.turn(
+                        f"TURN-{number:02d}|" + "界" * 4000,
+                        reply=f"ANSWER-{number:02d}|",
+                        agent=number % 2 == 1,
+                        umo=umo,
+                        sender_id="window",
+                        age=age,
+                    )
+                    if number < turns:
+                        self.assertEqual(self.prompts(), [])
+
+        await send(range(1, 9), age=1200)
+        rows = await self.mgr.inbox.export_all()
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(row["conversation_id"] == cid for row in rows))
+        self.assertTrue(all(row["realtime_snapshot"] for row in rows))
+        await self.reload()
+        self.assertEqual(await self.mgr.inbox.export_all(), rows)
+
+        # 第一段空闲期跨重载，第二段在同一插件实例内跨会话。
+        other = "webchat:FriendMessage:other"
+        with patch.object(time, "time", return_value=now - 600):
+            await self.turn("另一会话触发旧 TTL 扫描", umo=other, age=600)
+        await send(range(9, 13), age=600)
+        await self.turn("另一会话再次触发旧 TTL 扫描", umo=other)
+        await send(range(13, turns + 1), age=0)
+
         prompts = self.prompts()
         self.assertGreater(len(prompts), 1)
         self.assertTrue(
             all(len(p) <= plugin_main.REALTIME_PROMPT_MAX_CHARS for p in prompts)
         )
         joined = "\n".join(prompts)
-        expected = [f"{n:02d}" for n in range(1, 51)]
+        expected = [f"{n:02d}" for n in range(1, turns + 1)]
         self.assertEqual(re.findall(r"TURN-(\d\d)\|", joined), expected)
         self.assertEqual(re.findall(r"ANSWER-(\d\d)\|", joined), expected)
         self.assertNotIn("另一会话", joined)
-        rows = [r for r in await self.mgr.inbox.export_all() if r["umo"] == umo]
-        self.assertEqual(len(rows), 50 if nightly else 0)
+        return [r for r in await self.mgr.inbox.export_all() if r["umo"] == umo]
+
+    async def test_split_window_keeps_nightly_rows_across_reload_and_idle_gap(self):
+        rows = await self._run_split_window(nightly=True)
+        self.assertEqual(len(rows), 16)
         for row in rows:
             self.assertEqual(
                 (row["status"], row["realtime_extracted"], row["realtime_snapshot"]),
                 ("pending", 1, None),
             )
-        if not nightly:
-            self.assertEqual(await self.mgr.inbox.backlog(), (0, None))
 
-    async def test_fifty_with_idle_gap(self):
-        await self.fifty_turns(nightly=True, reload=False)
-
-    async def test_fifty_across_reload_with_nightly(self):
-        await self.fifty_turns(nightly=True, reload=True)
-
-    async def test_fifty_across_reload_without_nightly(self):
-        await self.fifty_turns(nightly=False, reload=True)
+    async def test_realtime_only_window_is_removed_after_reload_and_extraction(self):
+        rows = await self._run_split_window(nightly=False)
+        self.assertEqual(rows, [])
+        self.assertEqual(await self.mgr.inbox.backlog(), (0, None))
 
     async def test_cid_at_request_and_concurrent_closures(self):
         group = {"umo": "webchat:GroupMessage:group", "sender_id": "alice"}

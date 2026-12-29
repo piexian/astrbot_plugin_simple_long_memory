@@ -118,7 +118,7 @@ async def _active_uris(mgr):
     return [str(meta.get("uri", "")) for meta in metas]
 
 
-async def _await_session(session_id, timeout=5.0):
+async def _await_session(session_id, timeout=1.5):
     """等待命令注册确认会话与派发过滤器，避免与命令生成器抢跑。"""
     for _ in range(int(timeout / 0.01)):
         registered = any(
@@ -166,7 +166,7 @@ class _PluginCase(RealStackTestCase):
         for reply in replies:
             await _await_session(session_id)
             await _dispatch_reply(event, reply)
-        return await asyncio.wait_for(collector, timeout=60)
+        return await asyncio.wait_for(collector, timeout=5)
 
     async def assert_memory_uri(self, uri):
         """断言该 URI 的记忆仍可读且未被改写。"""
@@ -963,7 +963,7 @@ class RebuildMigrationTests(_PluginCase):
         for reply in replies[1:]:
             waiter = await _await_next_waiter(session_id, waiter)
             await _dispatch_reply(event, reply)
-        return await asyncio.wait_for(collector, timeout=60)
+        return await asyncio.wait_for(collector, timeout=5)
 
     async def test_missing_target_asks_then_creates_and_migrates(self):
         await self.seed("facts://a", "用户喜欢手冲咖啡")
