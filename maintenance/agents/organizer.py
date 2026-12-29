@@ -508,7 +508,7 @@ class OrganizerAgent:
         try:
             import numpy as np
 
-            vecs = np.array(vectors, dtype=np.float32)
+            vecs: np.ndarray = np.asarray(vectors, dtype=np.float32)
             norms = np.linalg.norm(vecs, axis=1, keepdims=True)
             norms[norms == 0] = 1.0
             vecs = vecs / norms
