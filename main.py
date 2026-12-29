@@ -932,6 +932,7 @@ class MemoryPlugin(
                 self.context.llm_generate(
                     chat_provider_id=provider_id,
                     prompt=prompt,
+                    request_max_retries=1,
                 ),
                 timeout=timeout,
             )

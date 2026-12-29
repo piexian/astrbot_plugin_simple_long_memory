@@ -196,6 +196,7 @@ class LlmGenerateJudge:
                 self._context.llm_generate(
                     chat_provider_id=self._provider_id,
                     prompt=f"{system_prompt}\n\n{user_prompt}",
+                    request_max_retries=1,
                 ),
                 timeout=self._timeout_seconds,
             )

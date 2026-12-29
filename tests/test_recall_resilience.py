@@ -174,9 +174,16 @@ class NonEmptyPoolTests(RealStackTestCase):
         await self.mgr.vec_db.insert(
             "用户喜欢喝手冲咖啡", _own_meta("facts://coffee"), "doc-coffee"
         )
-        self.server.queue_chat(json.dumps(["咖啡"], ensure_ascii=False))
+        self.server.queue_chat_error(503)
 
-    async def test_non_empty_pool_optimizes_query_and_injects_memories(self):
+    async def test_query_optimization_failure_falls_back_to_raw_query(self):
+        from astrbot.core.provider.sources import request_retry
+
+        retry_attempts = request_retry.REQUEST_RETRY_ATTEMPTS
+        request_retry.REQUEST_RETRY_ATTEMPTS = 5
+        self.addCleanup(
+            setattr, request_retry, "REQUEST_RETRY_ATTEMPTS", retry_attempts
+        )
         event = _private_event()
         request = ProviderRequest(prompt="我平时喝什么", contexts=[])
 
@@ -189,8 +196,8 @@ class NonEmptyPoolTests(RealStackTestCase):
             entry for entry in self.server.request_log if entry["kind"] == "embeddings"
         ]
         self.assertTrue(embeddings)
-        # 检索词来自优化结果而非原始提问
-        self.assertTrue(all("咖啡" in str(entry["input"]) for entry in embeddings))
+        # 失败后继续使用原始查询完成真实召回
+        self.assertIn("我平时喝什么", str(embeddings[-1]["input"]))
         injected = "".join(
             str(getattr(part, "text", "")) for part in request.extra_user_content_parts
         )

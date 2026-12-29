@@ -246,6 +246,35 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcomes3["c1"].reason, "rejected:persona_or_behavior_control")
 
 
+class MemoryGateRetryTests(RealStackTestCase):
+    async def test_chat_failure_fails_closed_without_retry(self):
+        await self.start_stack(with_decision=False)
+        from astrbot.core.provider.sources import request_retry
+
+        retry_attempts = request_retry.REQUEST_RETRY_ATTEMPTS
+        request_retry.REQUEST_RETRY_ATTEMPTS = 5
+        self.addCleanup(
+            setattr, request_retry, "REQUEST_RETRY_ATTEMPTS", retry_attempts
+        )
+
+        gate = MemoryGate(
+            decision_service=self.context.decision,
+            provider_manager=self.context.provider_manager,
+            chat_judge=LlmGenerateJudge(
+                self.context, CHAT_PROVIDER_ID, GATE_JUDGE_TIMEOUT_SECONDS
+            ),
+        )
+        self.server.queue_chat_error(503)
+
+        outcomes = await gate.evaluate([GateCandidate("c1", "用户养了一只猫")])
+
+        self.assertEqual(outcomes["c1"].status, "unavailable")
+        self.assertEqual(outcomes["c1"].reason, "gate chat output invalid")
+        self.assertEqual(
+            [request["kind"] for request in self.server.request_log], ["chat"]
+        )
+
+
 class PluginDecisionProviderTests(RealStackTestCase):
     async def test_tool_and_realtime_use_named_provider_after_late_load(self):
         await self.start_stack(
