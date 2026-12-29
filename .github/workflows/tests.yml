@@ -10,6 +10,7 @@ on:
       - ".astrbot-plugin/**"
       - "views/**"
       - ".github/workflows/tests.yml"
+      - "pyrightconfig.json"
       - "pytest.ini"
   pull_request:
     branches: [main, master]
@@ -20,6 +21,7 @@ on:
       - ".astrbot-plugin/**"
       - "views/**"
       - ".github/workflows/tests.yml"
+      - "pyrightconfig.json"
       - "pytest.ini"
   workflow_call:
   workflow_dispatch:
@@ -56,7 +58,12 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "astrbot==4.30.5" "pytest==9.0.3" "pytest-asyncio==1.5.0" "pytest-xdist==3.8.0" "pytest-timeout==2.4.0"
+          python -m pip install "astrbot==4.30.5" "pytest==9.0.3" "pytest-asyncio==1.5.0" "pytest-xdist==3.8.0" "pytest-timeout==2.4.0" "pyright==1.1.411"
+
+      - name: Run Pyright
+        run: |
+          PYTHONPATH="$(python -c 'import site; print(\":\".join(site.getsitepackages()))')" \
+            pyright --threads 4
 
       - name: Run full test suite
         env:

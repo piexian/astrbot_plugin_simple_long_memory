@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from astrbot.api import logger
 
@@ -18,6 +18,7 @@ from ..maintenance.inbox import INBOX_RETENTION_DAYS
 from .kb_readiness import KBNotReadyError
 from .prompts import VALID_TOOL_DOMAINS
 from .protocol import (
+    MemoryMetadata,
     MemoryScope,
     MemoryType,
     MemoryURI,
@@ -38,8 +39,21 @@ from .protocol import (
 )
 
 if TYPE_CHECKING:
+    from weakref import WeakValueDictionary
+
     from astrbot.api.event import AstrMessageEvent
+    from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
     from astrbot.core.knowledge_base.kb_helper import KBHelper
+
+    from ..maintenance.inbox import MaintenanceInbox
+    from ..maintenance.links import MemoryLinkManager
+    from .contact_index import ContactIndex
+
+    class _MemoryEvent(Protocol):
+        @property
+        def unified_msg_origin(self) -> str: ...
+
+        def get_sender_id(self) -> str: ...
 
 
 class MemoryRebuildingError(RuntimeError):
@@ -147,6 +161,75 @@ class MemoryClearResult:
 
 class MutationMixin:
     """记忆写入、更新、删除与统计。"""
+
+    if TYPE_CHECKING:
+        config: dict[str, Any]
+        _kb_helper: KBHelper | None
+        _link_manager: MemoryLinkManager | None
+        _contact_index: ContactIndex | None
+        inbox: MaintenanceInbox | None
+        _uri_locks: WeakValueDictionary[str, asyncio.Lock]
+        _purge_restore_lock: asyncio.Lock
+        _rebuild_lock: asyncio.Lock
+        _rebuild_finished: asyncio.Event
+        _direct_writes_idle: asyncio.Event
+        _pending_writes: list[dict[str, Any]]
+        _pending_writes_lock: asyncio.Lock
+        _rebuilding: bool
+        vec_db: FaissVecDB
+        is_rebuilding: bool
+
+        async def ensure_kb_ready(self) -> FaissVecDB: ...
+
+        def _build_user_filter(self, event: AstrMessageEvent) -> dict[str, Any]: ...
+
+        def _event_scope_ids(
+            self, event: _MemoryEvent, owner_sender_id: str | None = None
+        ) -> tuple[UMOInfo, str, str]: ...
+
+        def _build_owner_user_ids(
+            self, platform_id: str, owner_sender_ids: list[str]
+        ) -> list[str]: ...
+
+        def _current_owner_user_id(self, event: AstrMessageEvent) -> str: ...
+
+        def _build_query_filter(
+            self,
+            event: AstrMessageEvent | None,
+            *,
+            all_users: bool,
+            domain: str | None = None,
+            include_deprecated: bool = False,
+            respect_global: bool = False,
+        ) -> dict[str, Any]: ...
+
+        def _memory_content_from_text(
+            self,
+            text: str,
+            metadata: MemoryMetadata | dict[str, Any] | None = None,
+        ) -> str: ...
+
+        async def find_scoped_duplicate(self, **kwargs: Any) -> str | None: ...
+
+        async def recall_memories(
+            self, *args: Any, **kwargs: Any
+        ) -> list[dict[str, Any]]: ...
+
+        async def get_memories_by_uris(
+            self, *args: Any, **kwargs: Any
+        ) -> dict[str, dict[str, Any]]: ...
+
+        @staticmethod
+        def _prepare_faiss_index(faiss_index: Any) -> dict[str, Any]: ...
+
+        @staticmethod
+        def _reconstruct_faiss_vector(
+            faiss_index: Any, doc_int_id: int, prepared: dict[str, Any]
+        ) -> tuple[list[float] | None, str, str]: ...
+
+        async def _persist_pending_writes_locked(
+            self, *, require_persist: bool = False
+        ) -> None: ...
 
     async def purge_deprecated(
         self, after_days: int = 7, *, dry_run: bool = False
@@ -276,6 +359,8 @@ class MutationMixin:
         from astrbot.core.knowledge_base.models import KBDocument
 
         kb = kb_helper or self._kb_helper
+        if kb is None:
+            raise KBNotReadyError("知识库未就绪")
         doc = KBDocument(
             doc_id=doc_id,
             kb_id=kb.kb.kb_id,
@@ -447,6 +532,8 @@ class MutationMixin:
         from sqlmodel import col, delete
 
         kb = kb_helper or self._kb_helper
+        if kb is None:
+            return
         async with kb.kb_db.get_db() as session:
             async with session.begin():
                 stmt = delete(KBDocument).where(col(KBDocument.doc_id).in_(doc_ids))
@@ -456,6 +543,8 @@ class MutationMixin:
     async def _sync_kb_stats(self, kb_helper: KBHelper | None = None) -> None:
         """同步知识库统计数据"""
         kb = kb_helper or self._kb_helper
+        if kb is None:
+            return
         await kb.kb_db.update_kb_stats(
             kb_id=kb.kb.kb_id,
             vec_db=kb.vec_db,
@@ -464,7 +553,7 @@ class MutationMixin:
 
     def _build_memory_metadata(
         self,
-        event: AstrMessageEvent,
+        event: _MemoryEvent,
         **extra: Any,
     ) -> dict[str, Any]:
         """构建完整的记忆元数据
@@ -514,7 +603,7 @@ class MutationMixin:
 
     async def store_memory(
         self,
-        event: AstrMessageEvent,
+        event: _MemoryEvent,
         content: str,
         domain: str,
         uri: str | None = None,
@@ -703,11 +792,14 @@ class MutationMixin:
             # 调用方附加的 provenance 字段（如 created_by）；系统字段以显式赋值为准
             if extra_metadata:
                 metadata.update(extra_metadata)
+            kb_helper = self._kb_helper
+            if kb_helper is None:
+                raise KBNotReadyError("知识库未就绪")
 
             async with self._uri_lock(uri):
-                existing = await self._find_uri_doc(self._kb_helper, uri)
+                existing = await self._find_uri_doc(kb_helper, uri)
                 if existing and self._matches_uri_doc(
-                    existing, metadata, content, self._kb_helper.kb.kb_id
+                    existing, metadata, content, kb_helper.kb.kb_id
                 ):
                     logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
                     return uri
@@ -719,7 +811,7 @@ class MutationMixin:
                 # 生成 KB 文档 ID 并关联到向量条目
                 doc_id = str(uuid.uuid4())
                 metadata["kb_doc_id"] = doc_id
-                metadata["kb_id"] = self._kb_helper.kb.kb_id
+                metadata["kb_id"] = kb_helper.kb.kb_id
                 metadata["chunk_index"] = 0
                 metadata["is_memory_record"] = True
 
@@ -1156,7 +1248,7 @@ class MutationMixin:
         owner_id: str = "",
         *,
         old_meta: dict[str, Any] | None = None,
-    ) -> tuple[AstrMessageEvent, str | None]:
+    ) -> tuple[_MemoryEvent, str | None]:
         """解析管理员写入目标事件，不修改原事件；未指定归属时保持原会话与 UMO。"""
         from ..maintenance.runner import _MaintenanceEvent
 
@@ -1246,7 +1338,7 @@ class MutationMixin:
 
     def _scope_metadata_updates(
         self,
-        target_event: AstrMessageEvent,
+        target_event: _MemoryEvent,
         memory_scope: str,
         old_meta: dict[str, Any],
         *,
@@ -1272,7 +1364,7 @@ class MutationMixin:
         )
         old_owner_ids = (
             list(dict.fromkeys(str(uid) for uid in raw_owner_ids))
-            if keep_owners
+            if keep_owners and isinstance(raw_owner_ids, list)
             else []
         )
         speaker_id = (
@@ -1330,7 +1422,7 @@ class MutationMixin:
             return None, f"无效域: {domain}"
         if importance is not None and not 1 <= importance <= 5:
             return None, f"重要度必须在 1 到 5 之间，收到 {importance}"
-        target_event = event
+        target_event: _MemoryEvent = event
         if is_admin:
             target_event, err = self._resolve_admin_write_event(
                 event, memory_scope, owner_id
@@ -1843,7 +1935,7 @@ class MutationMixin:
         page_size = max(1, page_size)
         offset = 0
         records: list[dict[str, Any]] = []
-        fingerprint_items: list[dict[str, str]] = []
+        fingerprint_items: list[dict[str, str | int]] = []
         while True:
             docs = await self.vec_db.document_storage.get_documents(
                 metadata_filters=filters, offset=offset, limit=page_size

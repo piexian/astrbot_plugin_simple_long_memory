@@ -1,0 +1,25 @@
+{
+  "typeCheckingMode": "basic",
+  "pythonVersion": "3.12",
+  "pythonPlatform": "Linux",
+  "include": [
+    "main.py",
+    "core",
+    "maintenance",
+    "handlers"
+  ],
+  "exclude": [
+    "data",
+    "plans",
+    "plan",
+    "**/__pycache__"
+  ],
+  "extraPaths": [
+    ".",
+    "..",
+    "tests"
+  ],
+  "reportMissingImports": "error",
+  "reportMissingTypeStubs": "none",
+  "reportMissingModuleSource": "none"
+}

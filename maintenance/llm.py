@@ -332,7 +332,7 @@ class MaintenanceLLM:
             if not insts:
                 get_all = getattr(self._context, "get_all_providers", None)
                 insts = get_all() if callable(get_all) else None
-            if insts:
+            if isinstance(insts, (list, tuple)) and insts:
                 return self._extract_provider_id(insts[0])
         except Exception:
             pass

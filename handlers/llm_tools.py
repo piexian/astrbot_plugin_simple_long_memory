@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import html
 import math
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from astrbot.api.event import AstrMessageEvent
 
@@ -23,6 +24,9 @@ from ..core.protocol import (
 )
 from ..maintenance.runner import VALID_RUN_STAGES
 from . import ADMIN_MANAGED_SCOPES, _ensure_initialized, _normalize_query_user_id
+
+if TYPE_CHECKING:
+    from ..core.manager import MemoryManager
 from .chatui_views import _format_memory_detail, review_item_summary
 from .commands import _confirmation_code, _strict_str
 
@@ -70,6 +74,18 @@ def _format_admin_removal_preview(
 
 class LLMToolMixin:
     """普通用户和管理员的记忆工具。"""
+
+    if TYPE_CHECKING:
+        config: dict[str, Any]
+        memory_mgr: MemoryManager
+
+        _decide_review_item: Callable[..., Any]
+        _gate_tool_content: Callable[..., Any]
+        _get_display_timezone: Callable[..., Any]
+        _get_viewer_user_id: Callable[..., Any]
+        _load_pending_review: Callable[..., Any]
+        _memory_stats_text: Callable[..., Any]
+        _run_maintenance_stage: Callable[..., Any]
 
     def _format_contact_records(self, records: list[dict[str, Any]], scope: str) -> str:
         """格式化已知接触记录，不包含消息正文。"""
@@ -234,12 +250,16 @@ class LLMToolMixin:
             if parsed_umo.session_type != "group":
                 return "Error: scope 'group' can only be used in group chats"
 
-        content, err = _strict_str(content, "content")
+        raw_content, err = _strict_str(content, "content")
         if err:
             return err
-        disclosure, err = _strict_str(disclosure, "disclosure")
+        assert raw_content is not None
+        content = raw_content
+        raw_disclosure, err = _strict_str(disclosure, "disclosure")
         if err:
             return err
+        assert raw_disclosure is not None
+        disclosure = raw_disclosure
 
         content = _sanitize_memory_content(content)
         if not content:
@@ -291,12 +311,16 @@ class LLMToolMixin:
                     f"Error: importance must be between 0.0 and 1.0, got '{importance}'"
                 )
             importance_val = 1 + int(weight * 4 + 0.5)
-        content, err = _strict_str(content, "content")
+        raw_content, err = _strict_str(content, "content")
         if err:
             return err
-        disclosure, err = _strict_str(disclosure, "disclosure")
+        assert raw_content is not None
+        content = raw_content
+        raw_disclosure, err = _strict_str(disclosure, "disclosure")
         if err:
             return err
+        assert raw_disclosure is not None
+        disclosure = raw_disclosure
 
         uri = uri.strip()
         records = await self.memory_mgr.get_memories_by_uris(
@@ -458,6 +482,7 @@ class LLMToolMixin:
             cleaned, err = _strict_str(value, name)
             if err:
                 return err
+            assert cleaned is not None
             strings[name] = cleaned
         if not isinstance(deprecated, bool):
             return f"Error: deprecated must be a boolean, got '{deprecated}'"
@@ -619,6 +644,7 @@ class LLMToolMixin:
             cleaned, err = _strict_str(value, name)
             if err:
                 return err
+            assert cleaned is not None
             strings[name] = cleaned
         if importance is not None and (
             isinstance(importance, bool)
@@ -655,7 +681,7 @@ class LLMToolMixin:
                 return (
                     f"Error: invalid memory_type '{memory_type}'. Valid types: {valid}"
                 )
-            uri, err = await self.memory_mgr.add_managed_memory(
+            stored_uri, err = await self.memory_mgr.add_managed_memory(
                 event,
                 content=cleaned,
                 memory_scope=scope_value or MemoryScope.PERSONAL,
@@ -666,7 +692,7 @@ class LLMToolMixin:
                 else "",
                 owner_id=owner_id,
             )
-            return f"Error: {err}" if err else f"Memory stored: {uri}"
+            return f"Error: {err}" if err else f"Memory stored: {stored_uri}"
 
         if action == "update":
             if memory_type or confirm:
@@ -801,6 +827,7 @@ class LLMToolMixin:
         stage_value, stage_err = _strict_str(stage, "stage")
         if stage_err:
             return stage_err
+        assert stage_value is not None
         if action == "run_stage":
             if review_id:
                 return "Error: run_stage does not accept review_id"

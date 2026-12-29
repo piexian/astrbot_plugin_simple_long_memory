@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, Coroutine
-from typing import Any
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from typing import TYPE_CHECKING, Any
 
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
@@ -31,12 +31,25 @@ from .chatui_views import (
 )
 from .commands import CONFIRMATION_TIMEOUT_SECONDS
 
+if TYPE_CHECKING:
+    from astrbot.api.star import Context
+
+    from ..core.manager import MemoryManager
+    from ..maintenance.scheduler import MaintenanceScheduler
+
 _MEMORY_LIST_QUERY_KEYS = frozenset(
     {"query", "page", "all_users", "scope", "domain", "user_id", "deprecated"}
 )
 _MEMORY_SAVE_KEYS = frozenset(
     {"uri", "content", "disclosure", "importance", "scope", "domain", "owner_id"}
 )
+
+
+def _require_action_interaction(event: AstrMessageEvent):
+    interaction = event.get_ui_interaction()
+    if interaction is None:
+        raise ValueError("视图操作参数必须是对象")
+    return interaction
 
 
 def _require_action_data(
@@ -116,6 +129,38 @@ def _optional_action_importance(data: dict[str, Any]) -> int | None:
 
 class ChatUIActionMixin:
     """WebChat 视图交互回调。"""
+
+    if TYPE_CHECKING:
+        context: Context
+        memory_mgr: MemoryManager
+        _background_tasks: set[asyncio.Task[Any]]
+        _danger_op_lock: asyncio.Lock
+        _review_lock: asyncio.Lock
+        _scheduler: MaintenanceScheduler | None
+
+        _build_clear_preview: Callable[..., Any]
+        _build_console_payload: Callable[..., Any]
+        _build_memory_editor_payload: Callable[..., Any]
+        _build_rebuild_preview: Callable[..., Any]
+        _build_review_card_payload: Callable[..., Any]
+        _build_review_workbench_payload: Callable[..., Any]
+        _decide_review_item: Callable[..., Any]
+        _execute_approve_all_snapshot: Callable[..., Any]
+        _execute_clear_memories: Callable[..., Any]
+        _fetch_review_memories: Callable[..., Any]
+        _format_pruned_notice: Callable[..., Any]
+        _gate_tool_content: Callable[..., Any]
+        _load_pending_review: Callable[..., Any]
+        _memory_action_error_result: Callable[..., Any]
+        _preview_clear_memories: Callable[..., Any]
+        _prune_stale_review_locked: Callable[..., Any]
+        _query_memory_browser_from_snapshot: Callable[..., Any]
+        _query_memory_browser_page: Callable[..., Any]
+        _resolve_review_memories: Callable[..., Any]
+        _run_maintenance_stage: Callable[..., Any]
+        _run_rebuild: Callable[..., Any]
+        get_kv_data: Callable[..., Any]
+        put_kv_data: Callable[..., Any]
 
     async def _save_new_editor_memory(
         self, event: AstrMessageEvent, data: dict[str, Any]
@@ -260,8 +305,9 @@ class ChatUIActionMixin:
         )
 
     async def memory_list_query_action(self, event: AstrMessageEvent):
-        interaction = event.get_ui_interaction()
+        interaction = None
         try:
+            interaction = _require_action_interaction(event)
             data = _require_action_data(interaction, _MEMORY_LIST_QUERY_KEYS)
             payload = await self._query_memory_browser_page(
                 event,
@@ -287,8 +333,9 @@ class ChatUIActionMixin:
         yield event.view_result(data=payload)
 
     async def memory_detail_action(self, event: AstrMessageEvent):
-        interaction = event.get_ui_interaction()
+        interaction = None
         try:
+            interaction = _require_action_interaction(event)
             data = _require_action_data(interaction, frozenset({"uri"}))
             uri = _required_action_str(data, "uri")
             if err := _ensure_initialized(self.memory_mgr):
@@ -328,8 +375,9 @@ class ChatUIActionMixin:
         yield event.view_result(data=browser_data)
 
     async def memory_open_editor_action(self, event: AstrMessageEvent):
-        interaction = event.get_ui_interaction()
+        interaction = None
         try:
+            interaction = _require_action_interaction(event)
             _require_action_data(interaction, frozenset())
             if err := _ensure_initialized(self.memory_mgr):
                 raise ValueError(err)
@@ -358,9 +406,10 @@ class ChatUIActionMixin:
         yield event.view_result(data=browser_data)
 
     async def memory_save_action(self, event: AstrMessageEvent):
-        interaction = event.get_ui_interaction()
+        interaction = None
         data: dict[str, Any] = {}
         try:
+            interaction = _require_action_interaction(event)
             data = _require_action_data(interaction, _MEMORY_SAVE_KEYS)
             if err := _ensure_initialized(self.memory_mgr):
                 raise ValueError(err)
@@ -401,8 +450,9 @@ class ChatUIActionMixin:
         yield event.view_result(data=payload)
 
     async def memory_toggle_deprecated_action(self, event: AstrMessageEvent):
-        interaction = event.get_ui_interaction()
+        interaction = None
         try:
+            interaction = _require_action_interaction(event)
             data = _require_action_data(
                 interaction, frozenset({"uri", "deprecated", "confirm"})
             )
@@ -447,8 +497,9 @@ class ChatUIActionMixin:
         yield event.view_result(data=payload)
 
     async def memory_delete_action(self, event: AstrMessageEvent):
-        interaction = event.get_ui_interaction()
+        interaction = None
         try:
+            interaction = _require_action_interaction(event)
             data = _require_action_data(interaction, frozenset({"uri", "confirm"}))
             if err := _ensure_initialized(self.memory_mgr):
                 raise ValueError(err)
@@ -691,8 +742,12 @@ class ChatUIActionMixin:
                 )
             )
             return
+        if not isinstance(preview, dict):
+            return
 
         async def execute_confirmed() -> str:
+            if not isinstance(preview, dict):
+                return "预览数据无效，请重新预览确认"
             async with self._danger_op_lock:
                 if not event.is_admin():
                     return "该操作需要管理员权限"
