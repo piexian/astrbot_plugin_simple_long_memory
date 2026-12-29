@@ -203,6 +203,25 @@ class RealtimeWindowTests(RealStackTestCase):
         ):
             await session.execute(text(statement))
 
+    async def test_nightly_inbox_keeps_conversation_id_without_realtime_window(self):
+        self.plugin.config["extraction_interval"] = 0
+        umo = "webchat:FriendMessage:nightly-only"
+        cid = await self.context.conversation_manager.new_conversation(umo)
+
+        await self.turn(
+            "夜间缓冲保持会话",
+            umo=umo,
+            reply="夜间回复",
+        )
+
+        rows = await self.mgr.inbox.export_all()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["conversation_id"], cid)
+        self.assertEqual(row["user_text"], "夜间缓冲保持会话")
+        self.assertEqual(row["assistant_brief"], "夜间回复")
+        self.assertIsNone(row["realtime_snapshot"])
+
     async def _run_split_window(self, *, nightly):
         turns = 16
         self.plugin.config.update(

@@ -798,11 +798,7 @@ class MemoryPlugin(
         """在请求开始时绑定对话，避免收口时已经切换到其他 cid。"""
         cid = getattr(request.conversation, "cid", None) if request else None
         if not cid:
-            cid = (
-                await self._get_current_conversation_id(event.unified_msg_origin)
-                if self._realtime_interval()
-                else ""
-            )
+            cid = await self._get_current_conversation_id(event.unified_msg_origin)
         prompt = (request.prompt if request else event.message_str) or ""
         return {
             "prompt": prompt[: self.MAX_SNAPSHOT_CHARS],
