@@ -463,15 +463,31 @@ def provider_configs(base_url):
 
 
 def _disable_client_retries(provider_manager, *provider_ids):
-    """关闭 SDK 与 AstrBot 传输层重试，使脚本化单次错误立即抛错且不退避等待。"""
+    """关闭 SDK 与 AstrBot 传输层重试，并返回幂等恢复回调。"""
     from astrbot.core.provider.sources import request_retry
 
-    request_retry.REQUEST_RETRY_ATTEMPTS = 1
+    original_attempts = request_retry.REQUEST_RETRY_ATTEMPTS
+    original_client_retries = []
     for provider_id in provider_ids:
         provider = provider_manager.inst_map.get(provider_id)
         client = getattr(provider, "client", None)
         if client is not None:
+            original_client_retries.append((client, client.max_retries))
             client.max_retries = 0
+
+    request_retry.REQUEST_RETRY_ATTEMPTS = 1
+    restored = False
+
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        request_retry.REQUEST_RETRY_ATTEMPTS = original_attempts
+        for client, max_retries in original_client_retries:
+            client.max_retries = max_retries
+
+    return restore
 
 
 async def build_real_context(
@@ -485,11 +501,14 @@ async def build_real_context(
     from astrbot.core.knowledge_base.kb_mgr import KnowledgeBaseManager
     from astrbot.core.persona_mgr import PersonaManager
     from astrbot.core.platform.manager import PlatformManager
+    from astrbot.core.platform_message_history_mgr import PlatformMessageHistoryManager
     from astrbot.core.provider.manager import ProviderManager
     from astrbot.core.star.context import Context
     from astrbot.core.umop_config_router import UmopConfigRouter
 
-    await db_helper.initialize()
+    if not getattr(db_helper, "inited", False):
+        await db_helper.initialize()
+
     acm = AstrBotConfigManager(
         default_config=astrbot_config,
         ucr=UmopConfigRouter(sp=sp),
@@ -497,44 +516,52 @@ async def build_real_context(
     )
     persona_manager = PersonaManager(db_helper, acm)
     provider_manager = ProviderManager(acm, db_helper, persona_manager)
-    configs = provider_configs(server.base_url)
-    await provider_manager.load_provider(configs["chat"])
-    await provider_manager.load_provider(configs["embedding"])
-    _disable_client_retries(provider_manager, CHAT_PROVIDER_ID, EMBEDDING_PROVIDER_ID)
-    if with_decision:
-        await provider_manager.load_provider(configs["decision"])
-    if with_rerank:
-        await provider_manager.load_provider(configs["rerank"])
-
-    kb_manager = KnowledgeBaseManager(provider_manager)
-    await kb_manager.initialize()
-    if kb_name:
-        await kb_manager.create_kb(
-            kb_name,
-            embedding_provider_id=EMBEDDING_PROVIDER_ID,
-            rerank_provider_id=RERANK_PROVIDER_ID if with_rerank else None,
+    restore_retries = None
+    try:
+        configs = provider_configs(server.base_url)
+        await provider_manager.load_provider(configs["chat"])
+        await provider_manager.load_provider(configs["embedding"])
+        restore_retries = _disable_client_retries(
+            provider_manager, CHAT_PROVIDER_ID, EMBEDDING_PROVIDER_ID
         )
+        if with_decision:
+            await provider_manager.load_provider(configs["decision"])
+        if with_rerank:
+            await provider_manager.load_provider(configs["rerank"])
 
-    platform_manager = PlatformManager(astrbot_config, Queue())
-    conversation_manager = ConversationManager(db_helper, acm)
-    from astrbot.core.platform_message_history_mgr import PlatformMessageHistoryManager
+        kb_manager = KnowledgeBaseManager(provider_manager)
+        await kb_manager.initialize()
+        if kb_name:
+            await kb_manager.create_kb(
+                kb_name,
+                embedding_provider_id=EMBEDDING_PROVIDER_ID,
+                rerank_provider_id=RERANK_PROVIDER_ID if with_rerank else None,
+            )
 
-    message_history_manager = PlatformMessageHistoryManager(db_helper)
-    cron_manager = CronJobManager(db_helper)
-    context = Context(
-        Queue(),
-        astrbot_config,
-        db_helper,
-        provider_manager,
-        platform_manager,
-        conversation_manager,
-        message_history_manager,
-        persona_manager,
-        acm,
-        kb_manager,
-        cron_manager,
-    )
-    return context
+        platform_manager = PlatformManager(astrbot_config, Queue())
+        conversation_manager = ConversationManager(db_helper, acm)
+
+        message_history_manager = PlatformMessageHistoryManager(db_helper)
+        cron_manager = CronJobManager(db_helper)
+        context = Context(
+            Queue(),
+            astrbot_config,
+            db_helper,
+            provider_manager,
+            platform_manager,
+            conversation_manager,
+            message_history_manager,
+            persona_manager,
+            acm,
+            kb_manager,
+            cron_manager,
+        )
+        context._real_stack_restore_retries = restore_retries
+        return context
+    except Exception:
+        if restore_retries is not None:
+            restore_retries()
+        raise
 
 
 def real_message_event(
@@ -645,7 +672,9 @@ class RealStackTestCase(unittest.IsolatedAsyncioTestCase):
             with_rerank=with_rerank,
             kb_name=self.kb_name,
         )
-        # 捕获本次创建的 manager 绑定方法，覆盖同用例多次 restart。
+        # 注册顺序确保 KB 先于 provider 关闭，最后恢复全局重试配置。
+        self.addCleanup(self.context._real_stack_restore_retries)
+        self.addAsyncCleanup(self.context.provider_manager.terminate)
         self.addAsyncCleanup(self.context.kb_manager.terminate)
         self.config = {"kb_name": self.kb_name, **(config or {})}
         self.mgr = MemoryManager(kb_mgr=self.context.kb_manager, config=self.config)
