@@ -62,7 +62,7 @@ jobs:
 
       - name: Run Pyright
         run: |
-          PYTHONPATH="$(python -c 'import site; print(\":\".join(site.getsitepackages()))')" \
+          PYTHONPATH="$(python -c 'import site; print(":".join(site.getsitepackages()))')" \
             pyright --threads 4
 
       - name: Check view JavaScript syntax

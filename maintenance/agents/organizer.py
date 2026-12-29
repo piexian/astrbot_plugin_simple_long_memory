@@ -552,7 +552,7 @@ class OrganizerAgent:
                         if umo_a != umo_b:
                             continue
                     # global：无 per-user 限制，直接通过
-                    cosine = float(sims[i, j])
+                    cosine = float(sims.item(i, j))
                     if cosine >= self._merge_cosine_threshold:
                         candidates.append((mem_a, mem_b, cosine))
             # 按余弦降序
