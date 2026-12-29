@@ -762,18 +762,30 @@ class BoundedExtractionTests(_ExtractionCase):
         await self.night().run_cycle()
         self.assertEqual(self.server.request_log, [])
 
-    async def test_curator_retries_transport_failures_but_not_refusals(self):
-        from astrbot.core.provider.sources import request_retry
-
+    async def test_curator_failure_classification_keeps_memory_and_journal_clean(self):
         await _seed_turn(self.inbox)
         self.server.queue_chat_error(503, {"error": {"message": "unavailable"}})
-        with patch.object(request_retry, "REQUEST_RETRY_ATTEMPTS", 3):
-            temporary = await self.night().run_cycle()
-        self.assertEqual([r["kind"] for r in self.requests()], ["systemone", "chat"])
-        self.assertEqual(temporary.extract_manifest.metrics["curator_unavailable"], 1)
+        unavailable = await self.night().run_cycle()
+
+        requests = self.requests()
+        self.assertEqual(
+            [request["kind"] for request in requests], ["systemone", "chat"]
+        )
+        self.assertEqual(sum(request["kind"] == "chat" for request in requests), 1)
+        self.assertEqual(unavailable.extract_manifest.metrics["curator_unavailable"], 1)
         self.assertEqual(await self.counts(), {"pending": 1})
+        self.assertEqual(await self.active_docs(), [])
+        self.assertFalse(await self.journal())
+
+        self.server.request_log.clear()
         self.server.queue_chat_error(400, {"error": {"message": "bad request"}})
         refused = await self.night().run_cycle()
+
+        requests = self.requests()
+        self.assertEqual(
+            [request["kind"] for request in requests], ["systemone", "chat"]
+        )
+        self.assertEqual(sum(request["kind"] == "chat" for request in requests), 1)
         self.assertEqual(refused.extract_manifest.metrics["curator_refused"], 1)
         self.assertEqual(await self.counts(), {"upstream_refused": 1})
         self.assertEqual(await self.active_docs(), [])

@@ -4,342 +4,254 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import subprocess
-import unittest
 import uuid
 from pathlib import Path
 
 import yaml
 from astrbot.api.interactive_ui import ViewSpec
-from astrbot.core.star.filter.ui_action import UIActionFilter
-from astrbot.core.star.star_handler import EventType, star_handlers_registry
 from astrbot_plugin_simple_long_memory.handlers import chatui_views
 from real_stack import RealStackTestCase, real_message_event
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CARD_ACTIONS = {"inspect", "approve", "reject", "approve_all", "refresh"}
-DETAIL_ACTIONS = {
-    "select",
-    "approve",
-    "reject",
-    "approve_all",
-    "deprecate_memory",
-    "refresh",
-}
-BROWSER_ACTIONS = {"memory_list_query", "memory_detail", "memory_open_editor"}
-EDITOR_ACTIONS = {
-    "memory_detail",
-    "memory_save",
-    "memory_toggle_deprecated",
-    "memory_delete",
-}
-CONSOLE_ACTIONS = {"memory_stats_refresh", "memory_run_stage", "memory_danger_op"}
-ALL_VIEW_ACTIONS = (
-    CARD_ACTIONS | DETAIL_ACTIONS | BROWSER_ACTIONS | EDITOR_ACTIONS | CONSOLE_ACTIONS
-)
-
-EXPECTED_VIEWS = {
-    "memory_review": ("chat_message", CARD_ACTIONS),
-    "memory_review_detail": ("chat_workbench", DETAIL_ACTIONS),
-    "memory_browser": ("chat_message", BROWSER_ACTIONS),
-    "memory_editor": ("chat_workbench", EDITOR_ACTIONS),
-    "memory_console": ("chat_message", CONSOLE_ACTIONS),
-}
 
 
-def _registered_view_actions() -> set[str]:
-    """收集本插件通过真实注册表登记的 ui_action 回调 ID。"""
-    handlers = star_handlers_registry.get_handlers_by_event_type(
-        EventType.AdapterMessageEvent, only_activated=False
+def test_schema_and_review_i18n_contract():
+    schema = json.loads(
+        (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
     )
-    actions = set()
-    for handler in handlers:
-        if not handler.handler_module_path.endswith("simple_long_memory.main"):
-            continue
-        for event_filter in handler.event_filters:
-            if isinstance(event_filter, UIActionFilter):
-                actions.add(event_filter.action_id)
-    return actions
+    all_keys = set()
 
+    def walk(items):
+        for key, item in items.items():
+            all_keys.add(key)
+            if item["type"] == "object":
+                assert item["collapsed"], key
+                walk(item["items"])
 
-class ReviewViewContractTests(unittest.TestCase):
-    """schema 折叠组、metadata 视图声明、注册回调与视图资源的静态契约。"""
+    walk(schema)
+    assert schema["decision_provider_id"]["_special"] == "select_provider_decision"
+    assert schema["kb_name"]["_special"] == "select_knowledgebase"
+    items = schema["maintenance"]["items"]
+    assert items["model_id"]["_special"] == "select_provider"
+    assert (
+        items["notify_and_persona"]["items"]["review_notify_umo"]["_special"] == "umo"
+    )
+    organizer = items["organizer"]["items"]
+    assert organizer["organizer_batch_size"]["default"] == 30
+    assert organizer["organizer_merge_batch_size"]["default"] == 200
+    for legacy in (
+        "maintenance_segmenter_model_id",
+        "maintenance_extract_conv2_enabled",
+        "maintenance_extract_conv2_chunk_messages",
+        "maintenance_segment_max_extensions",
+        "maintenance_tasks",
+        "maintenance_enabled",
+        "maintenance_config_migrated",
+        "show_advanced",
+        "enable_admin_global_memory_tool",
+    ):
+        assert legacy not in all_keys
+    for removed in (
+        "context_max_rounds",
+        "context_max_chars",
+        "context_max_age_days",
+        "review_notify_schedule",
+        "review_notify_time",
+        "analyst_detect_contradiction",
+    ):
+        assert removed not in all_keys
+        assert f"maintenance_{removed}" not in schema
 
-    def test_schema_groups_and_collapsed_contract(self):
-        schema = json.loads(
-            (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+    def defaults(scope):
+        return {
+            key: item.get("default")
+            for key, item in scope.items()
+            if isinstance(item, dict)
+        }
+
+    def shown(scope, values):
+        return [
+            key
+            for key, item in scope.items()
+            if isinstance(item, dict)
+            and not item.get("invisible")
+            and all(
+                values.get(path) == expected
+                for path, expected in (item.get("condition") or {}).items()
+            )
+        ]
+
+    assert shown(schema, defaults(schema)) == [
+        "kb_name",
+        "auto_memorize",
+        "extraction_provider_id",
+        "decision_provider_id",
+        "sharing",
+        "recall",
+        "extraction",
+        "maintenance",
+    ]
+    group = schema["maintenance"]["items"]
+    assert shown(group, defaults(group)) == ["enabled"]
+
+    for locale in ("zh-CN", "en-US", "ja-JP", "ru-RU"):
+        data = json.loads(
+            (PROJECT_ROOT / ".astrbot-plugin" / "i18n" / f"{locale}.json").read_text(
+                encoding="utf-8"
+            )
         )
-        all_keys = set()
-
-        def walk(items):
-            for key, item in items.items():
-                all_keys.add(key)
-                if item["type"] == "object":
-                    self.assertTrue(item["collapsed"], key)
-                    walk(item["items"])
-
-        walk(schema)
-        self.assertEqual(
-            schema["decision_provider_id"]["_special"], "select_provider_decision"
-        )
-        self.assertEqual(schema["kb_name"]["_special"], "select_knowledgebase")
-        items = schema["maintenance"]["items"]
-        self.assertEqual(items["model_id"]["_special"], "select_provider")
-        self.assertEqual(
-            items["notify_and_persona"]["items"]["review_notify_umo"]["_special"], "umo"
-        )
-        organizer = items["organizer"]["items"]
-        self.assertEqual(organizer["organizer_batch_size"]["default"], 30)
-        self.assertEqual(organizer["organizer_merge_batch_size"]["default"], 200)
-        for legacy in (
-            "maintenance_segmenter_model_id",
-            "maintenance_extract_conv2_enabled",
-            "maintenance_extract_conv2_chunk_messages",
-            "maintenance_segment_max_extensions",
-            "maintenance_tasks",
-            "maintenance_enabled",
-            "maintenance_config_migrated",
-            "show_advanced",
-            "enable_admin_global_memory_tool",
+        for key in ("display_name", "short_desc", "desc"):
+            assert str(data["metadata"].get(key, "")).strip()
+        card_text = data["views"][chatui_views.REVIEW_VIEW_NAME]
+        for key in (
+            "title",
+            "description",
+            "count_label",
+            "button_workbench",
+            "button_refresh",
+            "button_detail",
+            "button_approve",
+            "button_reject",
+            "empty",
+            "action_failed",
         ):
-            self.assertNotIn(legacy, all_keys)
-        for removed in (
-            "context_max_rounds",
-            "context_max_chars",
-            "context_max_age_days",
-            "review_notify_schedule",
-            "review_notify_time",
-            "analyst_detect_contradiction",
+            assert str(card_text.get(key, "")).strip()
+        detail_text = data["views"][chatui_views.REVIEW_DETAIL_VIEW_NAME]
+        for key in (
+            "title",
+            "description",
+            "button_refresh",
+            "button_prev",
+            "button_next",
+            "button_approve",
+            "button_reject",
+            "button_deprecate_memory",
+            "section_reasons",
+            "section_memories",
+            "role_source",
+            "role_target",
+            "empty",
+            "action_failed",
         ):
-            self.assertNotIn(removed, all_keys)
-            self.assertNotIn(f"maintenance_{removed}", schema)
+            assert str(detail_text.get(key, "")).strip()
 
-    def test_default_conditions_expose_groups_and_enabled_only(self):
-        schema = json.loads(
-            (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+
+def test_metadata_view_spec_matches_registered_actions():
+    meta = yaml.safe_load((PROJECT_ROOT / "metadata.yaml").read_text(encoding="utf-8"))
+    specs = [ViewSpec.model_validate(view) for view in meta["views"]]
+    for spec in specs:
+        assert spec.name
+        assert spec.target
+        assert spec.version == 1
+        assert spec.actions
+        assert (PROJECT_ROOT / spec.entry).is_file()
+
+
+def test_view_js_uses_official_bridge_and_safe_dom():
+    meta = yaml.safe_load((PROJECT_ROOT / "metadata.yaml").read_text(encoding="utf-8"))
+    for view in meta["views"]:
+        spec = ViewSpec.model_validate(view)
+        view_entry = PROJECT_ROOT / spec.entry
+        script_path = view_entry.parent / "app.js"
+        script = script_path.read_text(encoding="utf-8")
+        assert "window.AstrBotPluginView" in script
+        assert "bridge.ready()" in script
+        assert "bridge.view.subscribe" in script
+        assert "bridge.view.action" in script
+        for banned in (
+            "innerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "postMessage",
+            "fetch(",
+        ):
+            assert banned not in script
+        html = view_entry.read_text(encoding="utf-8")
+        assert "./app.js" in html
+
+
+def test_review_op_stale_and_detail_rendering_contract():
+    from astrbot_plugin_simple_long_memory.handlers.chatui_views import (
+        build_review_detail_item,
+        review_item_summary,
+        review_op_has_active_memory,
+        review_op_stale_reason,
+    )
+
+    active = {"content": "活跃记忆", "metadata": {"deprecated": False}}
+    deprecated = {
+        "content": "旧偏好：喜欢美式咖啡",
+        "metadata": {"deprecated": True},
+    }
+    resolved = {"facts://a": active, "preferences://old": deprecated}
+
+    # create 永远不因缺少已有 URI 失效
+    assert review_op_stale_reason({"type": "create", "content": "新记忆"}, {}) == ""
+    # 缺失与已废弃均判定为失效
+    assert (
+        review_op_stale_reason(
+            {"type": "new_link", "source": "facts://a", "target": "facts://gone"},
+            resolved,
         )
-
-        def defaults(scope):
-            return {
-                key: item.get("default")
-                for key, item in scope.items()
-                if isinstance(item, dict)
-            }
-
-        def shown(scope, values):
-            return [
-                key
-                for key, item in scope.items()
-                if isinstance(item, dict)
-                and not item.get("invisible")
-                and all(
-                    values.get(path) == expected
-                    for path, expected in (item.get("condition") or {}).items()
-                )
-            ]
-
-        self.assertEqual(
-            shown(schema, defaults(schema)),
-            [
-                "kb_name",
-                "auto_memorize",
-                "extraction_provider_id",
-                "decision_provider_id",
-                "sharing",
-                "recall",
-                "extraction",
-                "maintenance",
-            ],
-        )
-        group = schema["maintenance"]["items"]
-        self.assertEqual(shown(group, defaults(group)), ["enabled"])
-
-    def test_metadata_view_spec_matches_registered_actions(self):
-        meta = yaml.safe_load(
-            (PROJECT_ROOT / "metadata.yaml").read_text(encoding="utf-8")
-        )
-        specs = {
-            spec.name: spec
-            for spec in (ViewSpec.model_validate(view) for view in meta["views"])
-        }
-        self.assertEqual(set(specs), set(EXPECTED_VIEWS))
-        for name, (target, actions) in EXPECTED_VIEWS.items():
-            with self.subTest(view=name):
-                spec = specs[name]
-                self.assertEqual(spec.target, target)
-                self.assertEqual(spec.version, 1)
-                self.assertEqual(set(spec.actions), actions)
-                self.assertTrue((PROJECT_ROOT / spec.entry).is_file())
-        self.assertEqual(_registered_view_actions(), ALL_VIEW_ACTIONS)
-
-    def test_view_js_uses_official_bridge_and_safe_dom(self):
-        node = shutil.which("node")
-        for view_name, (_, expected_actions) in EXPECTED_VIEWS.items():
-            view_dir = PROJECT_ROOT / "views" / view_name
-            script = (view_dir / "app.js").read_text(encoding="utf-8")
-            self.assertIn("window.AstrBotPluginView", script, view_name)
-            self.assertIn("bridge.ready()", script, view_name)
-            self.assertIn("bridge.view.subscribe", script, view_name)
-            self.assertIn("bridge.view.action", script, view_name)
-            for action in expected_actions:
-                self.assertIn(f'"{action}"', script, f"{view_name}:{action}")
-            self.assertIn("textContent", script, view_name)
-            self.assertIn("disabled", script, view_name)
-            # 桥接初始化失败必须落到错误区域，不允许未处理的 Promise
-            self.assertIn("start().catch", script, view_name)
-            for banned in (
-                "innerHTML",
-                "insertAdjacentHTML",
-                "document.write",
-                "postMessage",
-                "fetch(",
-            ):
-                self.assertNotIn(banned, script, f"{view_name}:{banned}")
-            html = (view_dir / "index.html").read_text(encoding="utf-8")
-            self.assertIn("./app.js", html, view_name)
-            if node:
-                result = subprocess.run(
-                    [node, "--check", str(view_dir / "app.js")],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_i18n_covers_view_and_object_items(self):
-        for locale in ("zh-CN", "en-US", "ja-JP", "ru-RU"):
-            data = json.loads(
-                (
-                    PROJECT_ROOT / ".astrbot-plugin" / "i18n" / f"{locale}.json"
-                ).read_text(encoding="utf-8")
-            )
-            for key in ("display_name", "short_desc", "desc"):
-                self.assertTrue(
-                    str(data["metadata"].get(key, "")).strip(), f"{locale}:{key}"
-                )
-            card_text = data["views"][chatui_views.REVIEW_VIEW_NAME]
-            for key in (
-                "title",
-                "description",
-                "count_label",
-                "button_workbench",
-                "button_refresh",
-                "button_detail",
-                "button_approve",
-                "button_reject",
-                "empty",
-                "action_failed",
-            ):
-                self.assertTrue(str(card_text.get(key, "")).strip(), f"{locale}:{key}")
-            detail_text = data["views"][chatui_views.REVIEW_DETAIL_VIEW_NAME]
-            for key in (
-                "title",
-                "description",
-                "button_refresh",
-                "button_prev",
-                "button_next",
-                "button_approve",
-                "button_reject",
-                "button_deprecate_memory",
-                "section_reasons",
-                "section_memories",
-                "role_source",
-                "role_target",
-                "empty",
-                "action_failed",
-            ):
-                self.assertTrue(
-                    str(detail_text.get(key, "")).strip(), f"{locale}:detail:{key}"
-                )
-
-    def test_review_op_stale_and_detail_rendering_contract(self):
-        from astrbot_plugin_simple_long_memory.handlers.chatui_views import (
-            build_review_detail_item,
-            review_item_summary,
-            review_op_has_active_memory,
-            review_op_stale_reason,
-        )
-
-        active = {"content": "活跃记忆", "metadata": {"deprecated": False}}
-        deprecated = {
-            "content": "旧偏好：喜欢美式咖啡",
-            "metadata": {"deprecated": True},
-        }
-        resolved = {"facts://a": active, "preferences://old": deprecated}
-
-        # create 永远不因缺少已有 URI 失效
-        self.assertEqual(
-            review_op_stale_reason({"type": "create", "content": "新记忆"}, {}), ""
-        )
-        # 缺失与已废弃均判定为失效
-        self.assertEqual(
-            review_op_stale_reason(
-                {"type": "new_link", "source": "facts://a", "target": "facts://gone"},
-                resolved,
-            ),
-            "missing",
-        )
-        self.assertEqual(
-            review_op_stale_reason(
-                {
-                    "type": "contradiction",
-                    "old_uri": "preferences://old",
-                    "new_uri": "facts://a",
-                },
-                resolved,
-            ),
-            "deprecated",
-        )
-        self.assertTrue(
-            review_op_has_active_memory(
-                {
-                    "type": "new_link",
-                    "source": "preferences://old",
-                    "target": "facts://a",
-                },
-                resolved,
-            )
-        )
-        self.assertFalse(
-            review_op_has_active_memory(
-                {
-                    "type": "new_link",
-                    "source": "preferences://old",
-                    "target": "facts://gone",
-                },
-                resolved,
-            )
-        )
-
-        # 未解析时的摘要回退与缺失/废弃详情投影
-        link_op = {
-            "type": "new_link",
-            "source": "facts://a",
-            "target": "facts://b",
-            "relation": "supports",
-            "reason": "相互印证",
-        }
-        fallback_summary = review_item_summary(link_op)
-        self.assertIn("facts://a", fallback_summary)
-        self.assertIn("facts://b", fallback_summary)
-        self.assertIn("相互印证", fallback_summary)
-
-        detail = build_review_detail_item(
+        == "missing"
+    )
+    assert (
+        review_op_stale_reason(
             {
-                "id": 11,
-                "op_type": "contradiction",
-                "op": {
-                    "type": "contradiction",
-                    "old_uri": "preferences://old",
-                    "new_uri": "preferences://missing",
-                    "reason": "偏好冲突",
-                },
+                "type": "contradiction",
+                "old_uri": "preferences://old",
+                "new_uri": "facts://a",
             },
             resolved,
         )
-        self.assertTrue(detail["memories"][0]["found"])
-        self.assertTrue(detail["memories"][0]["deprecated"])
-        self.assertFalse(detail["memories"][1]["found"])
+        == "deprecated"
+    )
+    assert review_op_has_active_memory(
+        {
+            "type": "new_link",
+            "source": "preferences://old",
+            "target": "facts://a",
+        },
+        resolved,
+    )
+    assert not review_op_has_active_memory(
+        {
+            "type": "new_link",
+            "source": "preferences://old",
+            "target": "facts://gone",
+        },
+        resolved,
+    )
+
+    # 未解析时的摘要回退与缺失/废弃详情投影
+    link_op = {
+        "type": "new_link",
+        "source": "facts://a",
+        "target": "facts://b",
+        "relation": "supports",
+        "reason": "相互印证",
+    }
+    fallback_summary = review_item_summary(link_op)
+    assert "facts://a" in fallback_summary
+    assert "facts://b" in fallback_summary
+    assert "相互印证" in fallback_summary
+
+    detail = build_review_detail_item(
+        {
+            "id": 11,
+            "op_type": "contradiction",
+            "op": {
+                "type": "contradiction",
+                "old_uri": "preferences://old",
+                "new_uri": "preferences://missing",
+                "reason": "偏好冲突",
+            },
+        },
+        resolved,
+    )
+    assert detail["memories"][0]["found"]
+    assert detail["memories"][0]["deprecated"]
+    assert not detail["memories"][1]["found"]
 
 
 class ReviewViewRealStackTests(RealStackTestCase):

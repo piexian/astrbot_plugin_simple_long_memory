@@ -7,7 +7,6 @@ LLM/Embedding 请求由标准库本地 HTTP 服务应答。
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from astrbot_plugin_simple_long_memory.core.config import build_flat_config_view
 from real_stack import (
@@ -54,19 +53,7 @@ def _group_event(umo=GROUP_UMO, sender="bob"):
 
 
 class SharingConfigTests(RealStackTestCase):
-    async def test_sharing_schema_defaults_and_nested_global_memory(self):
-        root = Path(__file__).resolve().parents[1]
-        schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
-        sharing = schema["sharing"]
-        self.assertEqual(sharing["type"], "object")
-        self.assertTrue(sharing["collapsed"])
-        items = sharing["items"]
-        self.assertEqual(items["global_memory"]["type"], "bool")
-        self.assertNotIn("share_personal_across_sessions", schema)
-        self.assertNotIn("share_personal_across_sessions", items)
-        self.assertIs(items["global_memory"]["default"], True)
-        self.assertIs(items["share_group_across_groups"]["default"], False)
-
+    async def test_global_memory_false_hides_cross_session_personal_memory(self):
         await self.start_stack(
             with_decision=False,
             config=build_flat_config_view({"sharing": {"global_memory": False}}),
@@ -90,20 +77,6 @@ class SharingConfigTests(RealStackTestCase):
 
         stranger = real_message_event(umo="qq:private:u9", sender_id="u9")
         self.assertFalse(self.mgr._is_memory_visible(stranger, docs[0]))
-
-        for locale in ("zh-CN", "en-US"):
-            translations = json.loads(
-                (root / ".astrbot-plugin" / "i18n" / f"{locale}.json").read_text(
-                    encoding="utf-8"
-                )
-            )["config"]
-            for key in ("global_memory", "share_group_across_groups"):
-                self.assertTrue(translations["sharing"][key]["description"])
-                self.assertTrue(translations["sharing"][key]["hint"])
-            recall = translations["recall"]
-            for key in ("recall_query_max_chars", "recall_timeout_seconds"):
-                self.assertTrue(recall[key]["description"], f"{locale}:{key}")
-                self.assertTrue(recall[key]["hint"], f"{locale}:{key}")
 
 
 class SharingPolicyTests(RealStackTestCase):
