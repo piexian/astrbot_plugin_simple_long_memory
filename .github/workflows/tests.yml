@@ -65,6 +65,13 @@ jobs:
           PYTHONPATH="$(python -c 'import site; print(\":\".join(site.getsitepackages()))')" \
             pyright --threads 4
 
+      - name: Check view JavaScript syntax
+        run: |
+          set -e
+          for script in views/*/app.js; do
+            node --check "$script"
+          done
+
       - name: Run full test suite
         env:
           ASTRBOT_ROOT: ${{ runner.temp }}/astrbot-test-data
