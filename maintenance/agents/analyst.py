@@ -548,7 +548,7 @@ class AnalystAgent:
             norms = np.linalg.norm(vecs, axis=1, keepdims=True)
             norms[norms == 0] = 1.0
             vecs = vecs / norms
-            sims = vecs @ vecs.T
+            sims: np.ndarray = vecs @ vecs.T
 
             # 收集 >= 阈值的对
             n = len(valid_memories)
@@ -559,7 +559,7 @@ class AnalystAgent:
                     mem_b = valid_memories[j]
                     if not self._same_scope_group(mem_a, mem_b):
                         continue
-                    cosine = float(sims.item((i, j)))
+                    cosine = float(sims[i, j])
                     if cosine >= self._link_cosine_threshold:
                         candidates.append((mem_a, mem_b, cosine))
 

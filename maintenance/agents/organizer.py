@@ -512,7 +512,7 @@ class OrganizerAgent:
             norms = np.linalg.norm(vecs, axis=1, keepdims=True)
             norms[norms == 0] = 1.0
             vecs = vecs / norms
-            sims = vecs @ vecs.T
+            sims: np.ndarray = vecs @ vecs.T
 
             # 收集 >= 阈值的对（无向，去重，按 owner 分组）
             n = len(valid_memories)
@@ -552,7 +552,7 @@ class OrganizerAgent:
                         if umo_a != umo_b:
                             continue
                     # global：无 per-user 限制，直接通过
-                    cosine = float(sims.item((i, j)))
+                    cosine = float(sims[i, j])
                     if cosine >= self._merge_cosine_threshold:
                         candidates.append((mem_a, mem_b, cosine))
             # 按余弦降序
