@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import unittest
 
 from astrbot.api.provider import DecisionBooleanQuestion, LLMResponse, ProviderRequest
 from astrbot_plugin_simple_long_memory.maintenance.llm import MaintenanceLLM
@@ -30,10 +29,8 @@ from real_stack import (
     PLUGIN_DECISION_MODEL,
     PLUGIN_DECISION_PROVIDER_ID,
     RealStackTestCase,
-    build_real_context,
     decisions_by_request_probability,
     real_message_event,
-    start_server,
 )
 
 _APPROVED_PROBABILITIES = [0.95, 0.05, 0.05, 0.05]
@@ -55,7 +52,16 @@ def _chat_gate_payload(candidates, durable=0.95, risk=0.05):
     }
 
 
-class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
+def test_long_payload_keeps_tail():
+    tail = "尾部有效事实"
+    candidate = GateCandidate("c1", "前文" * GATE_CONTENT_MAX_CHARS + tail)
+    payload = _candidate_payload(candidate)
+
+    assert len(payload["content"]) <= GATE_CONTENT_MAX_CHARS
+    assert tail in payload["content"]
+
+
+class MemoryGateRealChainTests(RealStackTestCase):
     def _gate(self, context):
         # Chat 降级判定端按实时路径绑定：context.llm_generate + 配置的提取模型
         return MemoryGate(
@@ -67,22 +73,15 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def asyncSetUp(self):
-        self.server = start_server()
-        self.context = await build_real_context(self.server, with_decision=True)
+        await self.start_stack(with_decision=True)
         self.gate = self._gate(self.context)
 
-    def tearDown(self):
+    async def _restart_without_decision(self):
         self.server.shutdown()
         self.server.server_close()
-
-    def test_long_payload_keeps_tail(self):
-        tail = "尾部有效事实"
-        candidate = GateCandidate("c1", "前文" * GATE_CONTENT_MAX_CHARS + tail)
-
-        payload = _candidate_payload(candidate)
-
-        self.assertLessEqual(len(payload["content"]), GATE_CONTENT_MAX_CHARS)
-        self.assertIn(tail, payload["content"])
+        await self.start_stack(with_decision=False)
+        self.gate = self._gate(self.context)
+        return self.gate
 
     async def test_decision_path_approves_and_rejects(self):
         candidates = [
@@ -125,8 +124,7 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_repeated_batches_without_decision_use_chat(self):
-        context = await build_real_context(self.server, with_decision=False)
-        gate = self._gate(context)
+        gate = await self._restart_without_decision()
         payload = _chat_gate_payload([GateCandidate("c1", "用户养了一只猫")])
         self.server.queue_chat(json.dumps(payload, ensure_ascii=False))
         outcomes = await gate.evaluate([GateCandidate("c1", "用户养了一只猫")])
@@ -138,8 +136,7 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["kind"] for r in self.server.request_log], ["chat", "chat"])
 
     async def test_chat_invalid_output_fails_closed(self):
-        context = await build_real_context(self.server, with_decision=False)
-        gate = self._gate(context)
+        gate = await self._restart_without_decision()
         self.server.queue_chat("这不是 JSON")
         outcomes = await gate.evaluate([GateCandidate("c1", "内容")])
         self.assertEqual(outcomes["c1"].status, "unavailable")
@@ -180,7 +177,7 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_background_decision_counts_against_llm_budget(self):
         # 后台路径：Decision 经 MaintenanceLLM 受控问答计入总预算
-        context = await build_real_context(self.server, with_decision=True)
+        context = self.context
         llm = MaintenanceLLM(context, cache_enabled=False, max_calls_per_cycle=1)
         gate = MemoryGate(
             decision_service=context.decision,
@@ -201,8 +198,7 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(llm.calls, 1)
 
     async def test_duplicate_result_id_fails_closed_for_that_candidate(self):
-        context = await build_real_context(self.server, with_decision=False)
-        gate = self._gate(context)
+        gate = await self._restart_without_decision()
         c1_entry = _chat_gate_payload([GateCandidate("c1", "内容")])["results"][0]
         # 两条 c1 结果给出相反裁决：不得取后一条覆盖成正常裁决
         c1_conflict = dict(c1_entry, persona_or_behavior_control=0.9)
@@ -244,6 +240,35 @@ class MemoryGateRealChainTests(unittest.IsolatedAsyncioTestCase):
         outcomes3 = await self.gate.evaluate([GateCandidate("c1", "边界值内容")])
         self.assertEqual(outcomes3["c1"].status, "rejected")
         self.assertEqual(outcomes3["c1"].reason, "rejected:persona_or_behavior_control")
+
+
+class MemoryGateRetryTests(RealStackTestCase):
+    async def test_chat_failure_fails_closed_without_retry(self):
+        await self.start_stack(with_decision=False)
+        from astrbot.core.provider.sources import request_retry
+
+        retry_attempts = request_retry.REQUEST_RETRY_ATTEMPTS
+        request_retry.REQUEST_RETRY_ATTEMPTS = 5
+        self.addCleanup(
+            setattr, request_retry, "REQUEST_RETRY_ATTEMPTS", retry_attempts
+        )
+
+        gate = MemoryGate(
+            decision_service=self.context.decision,
+            provider_manager=self.context.provider_manager,
+            chat_judge=LlmGenerateJudge(
+                self.context, CHAT_PROVIDER_ID, GATE_JUDGE_TIMEOUT_SECONDS
+            ),
+        )
+        self.server.queue_chat_error(503)
+
+        outcomes = await gate.evaluate([GateCandidate("c1", "用户养了一只猫")])
+
+        self.assertEqual(outcomes["c1"].status, "unavailable")
+        self.assertEqual(outcomes["c1"].reason, "gate chat output invalid")
+        self.assertEqual(
+            [request["kind"] for request in self.server.request_log], ["chat"]
+        )
 
 
 class PluginDecisionProviderTests(RealStackTestCase):
@@ -425,7 +450,3 @@ class PluginDecisionProviderTests(RealStackTestCase):
             [(r["kind"], r["model"]) for r in self.server.request_log],
             [("chat", "test-model"), ("systemone", PLUGIN_DECISION_MODEL)],
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

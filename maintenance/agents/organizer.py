@@ -508,11 +508,11 @@ class OrganizerAgent:
         try:
             import numpy as np
 
-            vecs = np.array(vectors, dtype=np.float32)
+            vecs: np.ndarray = np.asarray(vectors, dtype=np.float32)
             norms = np.linalg.norm(vecs, axis=1, keepdims=True)
             norms[norms == 0] = 1.0
             vecs = vecs / norms
-            sims = vecs @ vecs.T
+            sims: np.ndarray = vecs @ vecs.T
 
             # 收集 >= 阈值的对（无向，去重，按 owner 分组）
             n = len(valid_memories)

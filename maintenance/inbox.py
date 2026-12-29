@@ -278,7 +278,7 @@ class MaintenanceInbox:
         if not ids or not self._initialized:
             return False
         placeholders = ", ".join(f":id_{n}" for n in range(len(ids)))
-        params = {f"id_{n}": value for n, value in enumerate(ids)}
+        params: dict[str, int | str] = {f"id_{n}": value for n, value in enumerate(ids)}
         changes = "status = :status"
         if status == STATUS_UPSTREAM_REFUSED:
             changes += ", realtime_snapshot = NULL, realtime_plan = NULL, realtime_batch = NULL"

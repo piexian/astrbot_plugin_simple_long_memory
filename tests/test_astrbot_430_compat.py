@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import unittest
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import yaml
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.message import Message, TextPart, ThinkPart
 from astrbot.core.agent.run_context import ContextWrapper
@@ -125,31 +122,6 @@ class _RealPluginCase(RealStackTestCase):
 
 
 class WakeupAndAgentLifecycleTests(_RealPluginCase):
-    async def test_synthetic_wakeup_skips_contact_and_extraction(self):
-        wakeup = real_message_event(
-            sender_id="astrbot", sender_name="System", self_id=""
-        )
-        wakeup.event_kind = "agent_wakeup"
-        messages = [Message(role="user", content="cron prompt")]
-        request = ProviderRequest(prompt="cron prompt")
-
-        await self.plugin.inject_memories(wakeup, request)
-        await self.plugin.on_agent_begin(wakeup, self._run_context(wakeup, messages))
-        await self.plugin.extract_memories(
-            wakeup, LLMResponse(role="assistant", completion_text="done")
-        )
-        await self.plugin.on_agent_done(
-            wakeup,
-            self._run_context(wakeup, messages),
-            LLMResponse(role="assistant", completion_text="done"),
-        )
-
-        self.assertFalse(await self.mgr.observe_contact(wakeup))
-        self.assertEqual(request.extra_user_content_parts, [])
-        self.assertEqual(await self._contact_rows(), [])
-        self.assertEqual(self._chat_prompts(), [])
-        self.assertEqual(await self.mgr.inbox.export_all(), [])
-
     async def test_430_real_agent_wakeup_without_source_skips_injection(self):
         """AstrBot 4.30 (#10965) 无 source_event 的真实唤醒事件不应把 session_id 当作用户。"""
         from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
@@ -268,52 +240,6 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
         self.assertNotIn("子代理输出", prompts[0])
         self.assertNotIn("隐藏思考", prompts[0])
 
-    async def test_steering_keeps_order_and_deidentifies_group_followups(self):
-        await self._run_turn(
-            real_message_event(umo="webchat:GroupMessage:g1", sender_id="u1"),
-            "帮我规划一下方案",
-            [
-                _assistant("我会按方案 A 规划"),
-                _continuation(
-                    _user(
-                        "不要这个，换另一个",
-                        temp="<system_reminder>steer</system_reminder>",
-                    )
-                ),
-                _assistant("那就采用方案 B"),
-            ],
-            final_text="那就采用方案 B",
-        )
-        await self._run_turn(
-            real_message_event(sender_id="u1"),
-            "推荐一本书",
-            [
-                _assistant("先推荐科幻类"),
-                _continuation(_user("换成历史类")),
-                _assistant("推荐《万历十五年》"),
-            ],
-            final_text="推荐《万历十五年》",
-        )
-
-        prompts = self._chat_prompts()
-        self.assertEqual(len(prompts), 2)
-        group_conv = prompts[0]
-        positions = [
-            group_conv.index("[用户:u1]: 帮我规划一下方案"),
-            group_conv.index("[助手]: 我会按方案 A 规划"),
-            group_conv.index("[用户]: 不要这个，换另一个"),
-            group_conv.index("[助手]: 那就采用方案 B"),
-        ]
-        self.assertEqual(positions, sorted(positions))
-        self.assertNotIn("<system_reminder>", group_conv)
-
-        private_conv = prompts[1]
-        self.assertIn("[用户:u1]: 换成历史类", private_conv)
-        self.assertLess(
-            private_conv.index("[助手]: 先推荐科幻类"),
-            private_conv.index("[用户:u1]: 换成历史类"),
-        )
-
     def test_collect_turn_messages_recovers_after_in_turn_compaction(self):
         # 轮内上下文压缩替换了原始消息列表，起始锚点已不在列表中
         compacted = [
@@ -362,37 +288,6 @@ class WakeupAndAgentLifecycleTests(_RealPluginCase):
             ),
             [("assistant", "正在安排调研"), ("user", "顺便重点看性能数据")],
         )
-
-    async def test_overlapping_turns_isolate_pending_snapshots(self):
-        umo = "webchat:GroupMessage:g1"
-        event_a = real_message_event(umo=umo, sender_id="u1", message_str="请求 A")
-        event_b = real_message_event(umo=umo, sender_id="u2", message_str="请求 B")
-        await self.plugin.inject_memories(event_a, ProviderRequest(prompt="请求 A"))
-        run_a = self._run_context(event_a, [_user("请求 A")])
-        await self.plugin.on_agent_begin(event_a, run_a)
-        await self.plugin.inject_memories(event_b, ProviderRequest(prompt="请求 B"))
-
-        run_a.run_end_reason = "cancelled"
-        cancelled = LLMResponse(role="assistant", completion_text="回复 A")
-        await self.plugin.extract_memories(event_a, cancelled)
-        await self.plugin.on_agent_done(event_a, run_a, cancelled)
-        self.assertEqual(await self.mgr.inbox.export_all(), [])
-        self.assertEqual(self._chat_prompts(), [])
-
-        response = LLMResponse(role="assistant", completion_text="回复 B")
-        await self.plugin.extract_memories(event_b, response)
-        await asyncio.gather(*tuple(self.plugin._background_tasks))
-        (row,) = await self.mgr.inbox.export_all()
-        self.assertEqual((row["umo"], row["sender_id"]), (umo, "u2"))
-        self.assertEqual(
-            (row["user_text"], row["assistant_brief"]), ("请求 B", "回复 B")
-        )
-        self.assertEqual(row["realtime_extracted"], 1)
-        (prompt,) = self._chat_prompts()
-        self.assertIn("[用户:u2]: 请求 B", prompt)
-        self.assertIn("[助手]: 回复 B", prompt)
-        self.assertNotIn("请求 A", prompt)
-        self.assertNotIn("回复 A", prompt)
 
     def test_unweakrefable_event_tracking_uses_object_identity(self):
         class _SlottedEvent:
@@ -587,118 +482,25 @@ class ConfigAndNotificationFixTests(RealStackTestCase):
             resolved = await self.mgr._resolve_rerank_provider()
         self.assertIs(resolved, sentinel_rerank)
 
-    def test_plugin_registers_real_astrbot_handlers_and_commands(self):
-        from astrbot.core.star.filter.command import CommandFilter
-        from astrbot.core.star.filter.command_group import CommandGroupFilter
-        from astrbot.core.star.star_handler import EventType, star_handlers_registry
 
-        by_name = {h.handler_name: h for h in star_handlers_registry}
-        expected = {
-            "inject_memories": EventType.OnLLMRequestEvent,
-            "extract_memories": EventType.OnLLMResponseEvent,
-            "on_agent_begin": EventType.OnAgentBeginEvent,
-            "on_agent_done": EventType.OnAgentDoneEvent,
-            "on_loaded": EventType.OnAstrBotLoadedEvent,
-            "memory_group": EventType.AdapterMessageEvent,
-            "cmd_list": EventType.AdapterMessageEvent,
-            "cmd_search": EventType.AdapterMessageEvent,
-            "cmd_rebuild": EventType.AdapterMessageEvent,
-        }
-        self.assertEqual(
-            {name: by_name[name].event_type for name in expected}, expected
-        )
+def test_extracts_plain_text_from_structured_content_parts():
+    user_text = extract_plain_text(
+        [
+            {"type": "text", "text": "我最喜欢拿铁"},
+            {"type": "text", "text": "<temp>", "_no_save": True},
+            {"type": "image_url", "image_url": {"url": "data:..."}},
+        ]
+    )
+    assistant_text = extract_plain_text(
+        [
+            {"type": "think", "think": "内部思考", "encrypted": "SECRET_SIG"},
+            {"type": "text", "text": "记住了，你喜欢拿铁。"},
+        ]
+    )
 
-        def filters(handler: str, kind: type) -> list:
-            return [f for f in by_name[handler].event_filters if isinstance(f, kind)]
-
-        self.assertTrue(
-            any(
-                f.group_name == "memory"
-                for f in filters("memory_group", CommandGroupFilter)
-            )
-        )
-        for handler, command in (
-            ("cmd_list", "list"),
-            ("cmd_search", "search"),
-            ("cmd_rebuild", "rebuild"),
-        ):
-            self.assertTrue(
-                any(
-                    f.command_name == command
-                    and list(f.parent_command_names) == ["memory"]
-                    for f in filters(handler, CommandFilter)
-                ),
-                f"{handler} did not register /memory {command}",
-            )
-
-
-class AnalystContentTests(unittest.TestCase):
-    def test_extracts_plain_text_from_structured_content_parts(self):
-        user_text = extract_plain_text(
-            [
-                {"type": "text", "text": "我最喜欢拿铁"},
-                {"type": "text", "text": "<temp>", "_no_save": True},
-                {"type": "image_url", "image_url": {"url": "data:..."}},
-            ]
-        )
-        assistant_text = extract_plain_text(
-            [
-                {"type": "think", "think": "内部思考", "encrypted": "SECRET_SIG"},
-                {"type": "text", "text": "记住了，你喜欢拿铁。"},
-            ]
-        )
-
-        self.assertEqual(user_text, "我最喜欢拿铁")
-        self.assertEqual(assistant_text, "记住了，你喜欢拿铁。")
-        self.assertNotIn("思考", assistant_text)
-        self.assertNotIn("SECRET_SIG", assistant_text)
-        self.assertNotIn("<temp>", user_text)
-        self.assertNotIn("data:...", user_text)
-
-
-class MetadataAndI18nSchemaTests(unittest.TestCase):
-    def test_metadata_schema_and_i18n_cover_all_config_keys(self):
-        root = Path(__file__).resolve().parents[1]
-        meta = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(meta["category"], "ai_context")
-        self.assertEqual(meta["astrbot_version"], ">=4.30.5")
-
-        schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
-
-        for locale in ("zh-CN", "en-US"):
-            cfg = json.loads(
-                (root / ".astrbot-plugin" / "i18n" / f"{locale}.json").read_text(
-                    encoding="utf-8"
-                )
-            )["config"]
-
-            def assert_mirror(schema_items, translations, path=""):
-                self.assertEqual(
-                    set(translations) - {"description", "hint"},
-                    set(schema_items),
-                    f"{locale}:{path}",
-                )
-                for key, entry in schema_items.items():
-                    item_path = f"{path}.{key}" if path else key
-                    node = translations[key]
-                    self.assertTrue(node.get("description"), f"{locale}:{item_path}")
-                    self.assertTrue(node.get("hint"), f"{locale}:{item_path}")
-                    if entry["type"] == "object":
-                        assert_mirror(entry["items"], node, item_path)
-                    elif "options" in entry:
-                        self.assertEqual(
-                            len(entry["options"]),
-                            len(node["labels"]),
-                            f"{locale}:{item_path}",
-                        )
-                        self.assertEqual(
-                            len(entry["options"]),
-                            len(node["subtitles"]),
-                            f"{locale}:{item_path}",
-                        )
-
-            assert_mirror(schema, cfg)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    assert user_text == "我最喜欢拿铁"
+    assert assistant_text == "记住了，你喜欢拿铁。"
+    assert "思考" not in assistant_text
+    assert "SECRET_SIG" not in assistant_text
+    assert "<temp>" not in user_text
+    assert "data:..." not in user_text

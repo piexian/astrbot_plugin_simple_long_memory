@@ -1319,7 +1319,7 @@ class MaintenanceRunner:
                 queue = []
             if not isinstance(raw_overflow, list):
                 raw_overflow = []
-            overflow = [
+            overflow: list[dict[str, Any]] = [
                 entry
                 for entry in raw_overflow
                 if isinstance(entry, dict) and isinstance(entry.get("op"), dict)
@@ -1432,11 +1432,10 @@ class MaintenanceRunner:
                 if op.get("_extract_id") or len(queue) >= queue_max:
                     overflow_kept.append(entry)
                     continue
+                verdict = entry.get("verdict")
                 append_queue(
                     op,
-                    entry.get("verdict")
-                    if isinstance(entry.get("verdict"), dict)
-                    else {},
+                    verdict if isinstance(verdict, dict) else {},
                     str(entry.get("session_id") or session_id),
                 )
                 existing_sigs.add(sig)
@@ -1580,12 +1579,11 @@ class MaintenanceRunner:
                 and not isinstance(item_id, bool)
                 and item_id > 0
             ):
+                if first_item is None:
+                    return
                 prefix = self._cmd_prefix(umo)
-                op = (
-                    first_item.get("op")
-                    if isinstance(first_item.get("op"), dict)
-                    else {}
-                )
+                raw_op = first_item.get("op")
+                op = raw_op if isinstance(raw_op, dict) else {}
                 op_type = str(first_item.get("op_type") or op.get("type") or "?")
                 lines.append(f"当前待审 #{item_id} [{op_type}]")
                 lines.append(f"{prefix}memory review 查看详情并处理")

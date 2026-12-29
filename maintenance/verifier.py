@@ -502,5 +502,5 @@ def build_internal_event(umo: str) -> AstrMessageEvent:
         ),
         session_id=parsed.session_id,
     )
-    event._is_maintenance_internal = True
+    setattr(event, "_is_maintenance_internal", True)
     return event

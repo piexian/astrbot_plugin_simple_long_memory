@@ -99,6 +99,8 @@ class KBReadiness:
                     await helper.initialize()
                     vec_db = getattr(helper, "vec_db", None)
                 if not _vec_db_is_usable(vec_db):
+                    if vec_db is None:
+                        raise KBNotReadyError(f"知识库连接不可用: {self._kb_name}")
                     await vec_db.initialize()
             except Exception as e:
                 logger.warning(

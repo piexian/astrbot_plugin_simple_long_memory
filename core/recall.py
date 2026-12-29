@@ -17,6 +17,7 @@ from astrbot.core.db.vec_db.base import Result
 
 from .kb_readiness import KBNotReadyError
 from .protocol import (
+    MemoryMetadata,
     MemoryScope,
     MemoryVisibility,
     UMOInfo,
@@ -30,6 +31,11 @@ from .protocol import (
 
 if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
+    from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
+    from astrbot.core.knowledge_base.kb_helper import KBHelper
+
+    from ..maintenance.links import MemoryLinkManager
+    from .contact_index import ContactIndex
 
 
 DEFAULT_QUERY_MAX_CHARS = 1200
@@ -123,6 +129,37 @@ def _read_ratio(value: Any, default: float) -> float:
 
 class RecallMixin:
     """召回检索、权限过滤与多路排序。"""
+
+    if TYPE_CHECKING:
+        config: dict[str, Any]
+        _kb_helper: KBHelper | None
+        _link_manager: MemoryLinkManager | None
+        _contact_index: ContactIndex | None
+        vec_db: FaissVecDB
+
+        async def ensure_kb_ready(self) -> FaissVecDB: ...
+
+        def _build_user_filter(self, event: AstrMessageEvent) -> dict[str, Any]: ...
+
+        def _event_scope_ids(
+            self, event: AstrMessageEvent, owner_sender_id: str | None = None
+        ) -> tuple[UMOInfo, str, str]: ...
+
+        def _current_owner_user_id(self, event: AstrMessageEvent) -> str: ...
+
+        async def _bump_recall_stats(
+            self, uris: list[str], trace_id: str = ""
+        ) -> int: ...
+
+        def _memory_content_from_text(
+            self,
+            text: str,
+            metadata: MemoryMetadata | dict[str, Any] | None = None,
+        ) -> str: ...
+
+        def _can_user_mutate_personal(
+            self, event: AstrMessageEvent, metadata: dict[str, Any]
+        ) -> bool: ...
 
     def _rerank_by_signal(
         self,
@@ -250,7 +287,7 @@ class RecallMixin:
             return []
         if vec_db is None:
             vec_db = await self.ensure_kb_ready()
-        filters = {
+        filters: dict[str, Any] = {
             "memory_scope": MemoryScope.PERSONAL,
             "visibility": MemoryVisibility.GROUP,
             "platform_id": parsed.platform_id,
@@ -346,7 +383,7 @@ class RecallMixin:
         scope = normalize_memory_scope(memory_scope)
 
         if scope == MemoryScope.GLOBAL:
-            filters = {
+            filters: dict[str, Any] = {
                 "memory_scope": MemoryScope.GLOBAL,
             }
         elif scope == MemoryScope.GROUP:
@@ -454,7 +491,7 @@ class RecallMixin:
             "deprecated": False,
             "memory_scope": memory_scope,
         }
-        owner_filters: list[str | None] = [None]
+        owner_filters: Sequence[str | None] = [None]
         if memory_scope == MemoryScope.PERSONAL:
             if not required_owners:
                 return None
@@ -666,12 +703,13 @@ class RecallMixin:
             return []
 
         if top_k is None:
-            top_k = self.config.get("max_memories_per_inject", 5)
+            configured_top_k = self.config.get("max_memories_per_inject", 5)
+            top_k = configured_top_k if isinstance(configured_top_k, int) else 5
         fetch_k = max(top_k, min(top_k * 3, 20))
         tokens = self._tokenize_query(query, vec_db=vec_db)
 
         if all_users:
-            filters = {"is_memory_record": True, "deprecated": False}
+            filters: dict[str, Any] = {"is_memory_record": True, "deprecated": False}
             if domain:
                 filters["domain"] = domain
             if memory_scope:
@@ -1147,10 +1185,9 @@ class RecallMixin:
     async def _resolve_rerank_provider(self) -> Any:
         """每次检索实时解析 Rerank Provider，避免重载后继续调用已关闭的旧实例。"""
         kb_helper = self._kb_helper
-        get_rp = getattr(kb_helper, "get_rp", None)
-        if callable(get_rp):
+        if kb_helper is not None:
             try:
-                return await get_rp()
+                return await kb_helper.get_rp()
             except Exception as e:
                 logger.debug(
                     "[简单长期记忆] 解析 rerank provider 失败，跳过重排序: error_type=%s",
@@ -1247,7 +1284,7 @@ class RecallMixin:
                     tokenize_text,
                 )
 
-                stopwords = None
+                stopwords: set[str] | None = None
                 if vec_db is None:
                     try:
                         vec_db = self.vec_db
@@ -1260,7 +1297,7 @@ class RecallMixin:
                     except Exception:
                         cached_stopwords = None
                     if isinstance(cached_stopwords, (set, frozenset)):
-                        stopwords = cached_stopwords
+                        stopwords = {str(word) for word in cached_stopwords}
                 if stopwords is None:
                     import os
 
@@ -1282,7 +1319,12 @@ class RecallMixin:
                 return []
         if cache is False:
             return []
+        if cache is None:
+            return []
         tokenize_text, stopwords = cache
+        if stopwords is None:
+            return []
+        stopwords = {str(word) for word in stopwords}
         return tokenize_text(query, stopwords)
 
     @staticmethod

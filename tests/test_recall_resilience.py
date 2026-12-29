@@ -10,9 +10,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-import unittest
 from unittest.mock import patch
 
+import pytest
 from astrbot.api.provider import ProviderRequest
 from astrbot_plugin_simple_long_memory.core.recall import (
     is_query_length_error,
@@ -83,52 +83,45 @@ def _group_meta(uri: str, umo: str = GROUP_UMO, **extra) -> dict:
     )
 
 
-class QueryBudgetTests(unittest.TestCase):
-    def test_current_question_has_priority_over_history_and_tools(self):
-        contexts = [
-            {"role": "tool", "content": "TOOL" * 5000},
-            {"role": "user", "content": "OLD" * 5000},
-            {"role": "assistant", "content": "RECENT" * 5000},
-        ]
-        query = plugin_main._build_recall_query("CURRENT QUESTION", contexts, 128)
-        self.assertTrue(query.startswith("CURRENT QUESTION"))
-        self.assertLessEqual(len(query), 128)
-        self.assertNotIn("TOOL", query)
-        self.assertIn("RECENT", query)
-        self.assertEqual(
-            plugin_main._build_recall_query("a" * 1000, contexts, 128), "a" * 128
-        )
+def test_current_question_has_priority_over_history_and_tools():
+    contexts = [
+        {"role": "tool", "content": "TOOL" * 5000},
+        {"role": "user", "content": "OLD" * 5000},
+        {"role": "assistant", "content": "RECENT" * 5000},
+    ]
+    query = plugin_main._build_recall_query("CURRENT QUESTION", contexts, 128)
+    assert query.startswith("CURRENT QUESTION")
+    assert len(query) <= 128
+    assert "TOOL" not in query
+    assert "RECENT" in query
+    assert plugin_main._build_recall_query("a" * 1000, contexts, 128) == "a" * 128
 
-    def test_invalid_settings_are_bounded(self):
-        for value in (None, "invalid", -100, 0, 10**9):
-            self.assertGreaterEqual(
-                query_max_chars({"recall_query_max_chars": value}), 128
-            )
-            self.assertLessEqual(
-                query_max_chars({"recall_query_max_chars": value}), 2048
-            )
-            self.assertGreaterEqual(
-                recall_timeout({"recall_timeout_seconds": value}), 2
-            )
-            self.assertLessEqual(recall_timeout({"recall_timeout_seconds": value}), 30)
 
-    def test_only_explicit_length_errors_are_retryable(self):
-        self.assertTrue(
-            is_query_length_error(
-                RuntimeError("Input id 0 has 13170 tokens, exceeding max 8192 tokens")
-            )
-        )
-        for message in (
-            "Connection error",
-            "Request timed out",
-            "401 Unauthorized",
-            "invalid Gemini function call history name does not match",
-            "429 rate limited",
-        ):
-            self.assertFalse(is_query_length_error(RuntimeError(message)))
-        error = RuntimeError("context_length_exceeded")
-        error.status_code = 401
-        self.assertFalse(is_query_length_error(error))
+@pytest.mark.parametrize("value", [None, "invalid", -100, 0, 10**9])
+def test_invalid_settings_are_bounded(value):
+    assert 128 <= query_max_chars({"recall_query_max_chars": value}) <= 2048
+    assert 2 <= recall_timeout({"recall_timeout_seconds": value}) <= 30
+
+
+@pytest.mark.parametrize(
+    ("message", "retryable"),
+    [
+        ("Input id 0 has 13170 tokens, exceeding max 8192 tokens", True),
+        ("Connection error", False),
+        ("Request timed out", False),
+        ("401 Unauthorized", False),
+        ("invalid Gemini function call history name does not match", False),
+        ("429 rate limited", False),
+    ],
+)
+def test_only_explicit_length_errors_are_retryable(message, retryable):
+    assert is_query_length_error(RuntimeError(message)) is retryable
+
+
+def test_unauthorized_status_overrides_length_error():
+    error = RuntimeError("context_length_exceeded")
+    error.status_code = 401
+    assert not is_query_length_error(error)
 
 
 class EmptyPoolShortCircuitTests(RealStackTestCase):
@@ -174,9 +167,16 @@ class NonEmptyPoolTests(RealStackTestCase):
         await self.mgr.vec_db.insert(
             "用户喜欢喝手冲咖啡", _own_meta("facts://coffee"), "doc-coffee"
         )
-        self.server.queue_chat(json.dumps(["咖啡"], ensure_ascii=False))
+        self.server.queue_chat_error(503)
 
-    async def test_non_empty_pool_optimizes_query_and_injects_memories(self):
+    async def test_query_optimization_failure_falls_back_to_raw_query(self):
+        from astrbot.core.provider.sources import request_retry
+
+        retry_attempts = request_retry.REQUEST_RETRY_ATTEMPTS
+        request_retry.REQUEST_RETRY_ATTEMPTS = 5
+        self.addCleanup(
+            setattr, request_retry, "REQUEST_RETRY_ATTEMPTS", retry_attempts
+        )
         event = _private_event()
         request = ProviderRequest(prompt="我平时喝什么", contexts=[])
 
@@ -189,8 +189,8 @@ class NonEmptyPoolTests(RealStackTestCase):
             entry for entry in self.server.request_log if entry["kind"] == "embeddings"
         ]
         self.assertTrue(embeddings)
-        # 检索词来自优化结果而非原始提问
-        self.assertTrue(all("咖啡" in str(entry["input"]) for entry in embeddings))
+        # 失败后继续使用原始查询完成真实召回
+        self.assertIn("我平时喝什么", str(embeddings[-1]["input"]))
         injected = "".join(
             str(getattr(part, "text", "")) for part in request.extra_user_content_parts
         )
@@ -739,7 +739,3 @@ class ScopeFanOutTests(RealStackTestCase):
         ]
         self.assertEqual(lengths, [400, 200])
         self.assertIn("facts://personal", {m["metadata"]["uri"] for m in memories})
-
-
-if __name__ == "__main__":
-    unittest.main()

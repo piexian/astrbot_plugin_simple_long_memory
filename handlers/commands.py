@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -10,12 +11,12 @@ import shlex
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.util import SessionController, SessionWaiter
+from astrbot.api.util import SessionController, SessionFilter, SessionWaiter
 
 from ..core.kb_readiness import KBNotReadyError
 from ..core.prompts import ALLOWED_MEMORY_TYPES, VALID_TOOL_DOMAINS
@@ -51,6 +52,17 @@ from .chatui_views import (
     review_item_summary,
     review_op_stale_reason,
 )
+
+if TYPE_CHECKING:
+    from astrbot.api.star import Context
+
+    from ..core.manager import MemoryManager
+
+
+class _ConfigStore(Protocol):
+    def __setitem__(self, key: str, value: Any) -> None: ...
+
+    async def save_config_async(self, replace_config: Any = None) -> bool: ...
 
 
 def _confirmation_code(action: str, target: str = "") -> str:
@@ -125,7 +137,9 @@ def _confirmation_session(
         yield None, busy_wait
         return
 
-    waiter = SessionWaiter(session_filter, session_filter.session_id, False)
+    waiter = SessionWaiter(
+        cast(SessionFilter, session_filter), session_filter.session_id, False
+    )
     result: ConfirmationResult | None = None
 
     async def handle(controller: SessionController, incoming: AstrMessageEvent) -> None:
@@ -222,7 +236,9 @@ async def _wait_for_choice(
     if any(waiter.session_id == session_filter.session_id for waiter in waiters):
         return ChoiceResult("busy")
 
-    waiter = SessionWaiter(session_filter, session_filter.session_id, False)
+    waiter = SessionWaiter(
+        cast(SessionFilter, session_filter), session_filter.session_id, False
+    )
     waiters.add(waiter)
     result: ChoiceResult | None = None
 
@@ -623,6 +639,38 @@ class _ChatUIBareMemoryCommandFilter(filter.CustomFilter):
 
 class CommandMixin:
     """记忆管理指令与会话确认。"""
+
+    if TYPE_CHECKING:
+        config: dict[str, Any]
+        memory_mgr: MemoryManager
+        context: Context
+        _config_store: dict[str, Any] | _ConfigStore
+        _kb_create_lock: asyncio.Lock
+        _review_lock: asyncio.Lock
+        _scheduler: MaintenanceScheduler | None
+
+        _build_clear_preview: Callable[..., Any]
+        _build_console_payload: Callable[..., Any]
+        _build_list_page_row: Callable[..., Any]
+        _build_memory_browser_data: Callable[..., Any]
+        _build_memory_editor_payload: Callable[..., Any]
+        _build_memory_toggle_row: Callable[..., Any]
+        _build_rebuild_preview: Callable[..., Any]
+        _build_review_card_payload: Callable[..., Any]
+        _build_review_view_outcome: Callable[..., Any]
+        _build_review_workbench_payload: Callable[..., Any]
+        _fetch_memory_page: Callable[..., Any]
+        _format_memory_stats_text: Callable[..., Any]
+        _format_pruned_notice: Callable[..., Any]
+        _gate_tool_content: Callable[..., Any]
+        _get_cmd_prefix: Callable[..., Any]
+        _memory_editor_detail_payload: Callable[..., Any]
+        _memory_stats_text: Callable[..., Any]
+        _query_memory_browser_page: Callable[..., Any]
+        _render_memory_list_page: Callable[..., Any]
+        _start_scheduler: Callable[..., Any]
+        get_kv_data: Callable[..., Any]
+        put_kv_data: Callable[..., Any]
 
     async def cmd_memory_browser(self, event: AstrMessageEvent):
         if err := _ensure_initialized(self.memory_mgr):
@@ -1745,7 +1793,7 @@ class CommandMixin:
         try:
             self._config_store["kb_name"] = [target_kb_name]
             self.config["kb_name"] = [target_kb_name]
-            await self._config_store.save_config_async()
+            await cast(_ConfigStore, self._config_store).save_config_async()
             return True
         except Exception as e:
             logger.warning(f"[简单长期记忆] 写入知识库配置失败: {e}")
@@ -2281,7 +2329,8 @@ class CommandMixin:
             if prune_notice:
                 lines.append(prune_notice)
             for item in pending:
-                op = item.get("op") if isinstance(item.get("op"), dict) else {}
+                raw_op = item.get("op")
+                op = raw_op if isinstance(raw_op, dict) else {}
                 summary = review_item_summary(op, resolved)
                 reason = str(item.get("verdict_reason") or "").strip()
                 detail_hint = (

@@ -227,11 +227,14 @@ class MemoryManager(RecallMixin, MutationMixin, RebuildMixin):
             ValueError: 知识库未配置
         """
         kb_name_raw = self.config.get("kb_name", [])
-        kb_name = (
-            kb_name_raw[0]
-            if isinstance(kb_name_raw, list) and kb_name_raw
-            else kb_name_raw
-        )
+        if isinstance(kb_name_raw, list):
+            kb_name = (
+                kb_name_raw[0]
+                if kb_name_raw and isinstance(kb_name_raw[0], str)
+                else ""
+            )
+        else:
+            kb_name = kb_name_raw if isinstance(kb_name_raw, str) else ""
         if not kb_name:
             raise ValueError("记忆知识库未配置，请在插件设置中选择一个知识库")
 

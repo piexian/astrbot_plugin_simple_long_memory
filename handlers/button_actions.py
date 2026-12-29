@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import AsyncGenerator
-from typing import Any
+from collections.abc import AsyncGenerator, Callable
+from typing import TYPE_CHECKING, Any
 
 import astrbot.api.message_components as Comp
 from astrbot.api.event import AstrMessageEvent
@@ -29,6 +29,9 @@ from .commands import (
     _get_confirmation_waiters,
     _render_cmd_prefix,
 )
+
+if TYPE_CHECKING:
+    from ..core.manager import MemoryManager
 
 
 def build_review_action_row(
@@ -111,6 +114,16 @@ def _build_confirmation_row(
 
 class ButtonActionMixin:
     """外部 IM 按钮构造与回调。"""
+
+    if TYPE_CHECKING:
+        memory_mgr: MemoryManager
+
+        _decide_review_item: Callable[..., Any]
+        _fetch_memory_page: Callable[..., Any]
+        _format_pruned_notice: Callable[..., Any]
+        _get_cmd_prefix: Callable[..., Any]
+        _load_pending_review: Callable[..., Any]
+        _render_memory_list_page: Callable[..., Any]
 
     def _build_list_page_row(
         self,
@@ -423,7 +436,8 @@ class ButtonActionMixin:
         item: dict[str, Any], resolved: dict[str, dict[str, Any]]
     ) -> str:
         """生成待审项的一句话摘要，供按钮裁决后提示下一条。"""
-        op = item.get("op") if isinstance(item.get("op"), dict) else {}
+        raw_op = item.get("op")
+        op = raw_op if isinstance(raw_op, dict) else {}
         op_type = item.get("op_type") or op.get("type") or "?"
         summary = review_item_summary(op, resolved)
         return f"#{item.get('id')} [{op_type}] {summary}".rstrip()

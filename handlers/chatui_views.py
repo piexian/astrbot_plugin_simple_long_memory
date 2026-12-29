@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
@@ -19,6 +20,9 @@ from ..core.protocol import (
     memory_owner_label,
 )
 from . import ADMIN_MANAGED_SCOPES, _ensure_initialized, _normalize_query_user_id
+
+if TYPE_CHECKING:
+    from ..core.manager import MemoryManager
 
 REVIEW_VIEW_NAME = "memory_review"
 """ChatUI 审核列表卡片视图名，入口为 views/memory_review/index.html。"""
@@ -88,11 +92,12 @@ def review_op_stale_reason(
     has_deprecated = False
     for uri in uris:
         record = resolved.get(uri)
-        if not record:
+        if record is None:
             return "missing"
-        meta = (
-            record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-        )
+        assert record is not None
+        record_data: dict[str, Any] = record or {}
+        raw_meta = record_data.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
         if bool(meta.get("deprecated", False)):
             has_deprecated = True
     return "deprecated" if has_deprecated else ""
@@ -105,11 +110,12 @@ def review_op_has_active_memory(
     """判断待审操作是否仍包含至少一条存在且未废弃的记忆。"""
     for uri in collect_op_uris(op):
         record = resolved.get(uri)
-        if not record:
+        if record is None:
             continue
-        meta = (
-            record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-        )
+        assert record is not None
+        record_data: dict[str, Any] = record or {}
+        raw_meta = record_data.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
         if not bool(meta.get("deprecated", False)):
             return True
     return False
@@ -126,9 +132,11 @@ def _resolved_snippet(uri: str, resolved: dict[str, dict[str, Any]] | None) -> s
     if not uri:
         return ""
     record = (resolved or {}).get(uri)
-    if not record:
+    if record is None:
         return ""
-    content = str(record.get("content") or "").strip()
+    assert record is not None
+    record_data: dict[str, Any] = record or {}
+    content = str(record_data.get("content") or "").strip()
     if not content:
         return ""
     return _compact_text(content, REVIEW_PREVIEW_SNIPPET_CHARS)
@@ -212,7 +220,7 @@ def _format_memory_snapshot(
     record: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """把知识库查到的单条记忆格式化为工作台可展示的完整快照。"""
-    if not record:
+    if record is None:
         return {
             "role": role,
             "uri": uri,
@@ -231,8 +239,11 @@ def _format_memory_snapshot(
             "updated_at": "",
             "recall_count": None,
         }
+    assert record is not None
+    record_data: dict[str, Any] = record or {}
 
-    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    raw_meta = record_data.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
     importance = meta.get("importance")
     recall_count = meta.get("recall_count")
     return {
@@ -241,7 +252,7 @@ def _format_memory_snapshot(
         "found": True,
         "deprecated": bool(meta.get("deprecated", False)),
         "content": str(
-            record.get("content") or meta.get("memory_content") or ""
+            record_data.get("content") or meta.get("memory_content") or ""
         ).strip(),
         "domain": str(meta.get("domain") or "").strip(),
         "scope": str(meta.get("memory_scope") or "").strip(),
@@ -272,7 +283,8 @@ def build_review_card_data(
     """构造消息内精简审核卡片数据。"""
     items: list[dict[str, Any]] = []
     for item in pending:
-        op = item.get("op") if isinstance(item.get("op"), dict) else {}
+        raw_op = item.get("op")
+        op = raw_op if isinstance(raw_op, dict) else {}
         entry: dict[str, Any] = {
             "id": item.get("id", 0),
             "op_type": str(item.get("op_type") or op.get("type") or ""),
@@ -308,7 +320,8 @@ def build_review_detail_item(
     resolved: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """构造单条待审项的完整详情，供右侧工作台与纯文本回退共用。"""
-    op = item.get("op") if isinstance(item.get("op"), dict) else {}
+    raw_op = item.get("op")
+    op = raw_op if isinstance(raw_op, dict) else {}
     op_type = str(item.get("op_type") or op.get("type") or "").strip()
     resolved_map = resolved or {}
 
@@ -414,6 +427,11 @@ def build_review_detail_item(
     }
 
 
+def _review_item_op(item: dict[str, Any]) -> dict[str, Any]:
+    raw_op = item.get("op")
+    return raw_op if isinstance(raw_op, dict) else {}
+
+
 def build_review_workbench_data(
     pending: list[dict[str, Any]],
     selected_id: int | None,
@@ -439,10 +457,7 @@ def build_review_workbench_data(
             "id": q.get("id", 0),
             "op_type": str(q.get("op_type") or (q.get("op") or {}).get("type", "")),
             "preview": _compact_text(
-                review_item_summary(
-                    q.get("op") if isinstance(q.get("op"), dict) else {},
-                    resolved_map,
-                ),
+                review_item_summary(_review_item_op(q), resolved_map),
                 REVIEW_WORKBENCH_SWITCHER_LABEL_CHARS,
             ),
             "created_at": str(q.get("created_at") or ""),
@@ -450,16 +465,16 @@ def build_review_workbench_data(
         for q in pending
     ]
 
+    selected_detail: dict[str, Any] | None = None
+    if selected_item is not None:
+        selected_detail = build_review_detail_item(selected_item, resolved_map)
+
     data: dict[str, Any] = {
         "total": len(pending),
         "overflow_count": max(0, int(overflow_count or 0)),
         "selected_id": selected_item.get("id") if selected_item is not None else None,
         "items": switcher_items,
-        "selected": (
-            build_review_detail_item(selected_item, resolved_map)
-            if selected_item is not None
-            else None
-        ),
+        "selected": selected_detail,
     }
     if notice:
         data["notice"] = notice
@@ -750,6 +765,15 @@ def _next_review_selection(
 class ChatUIViewMixin:
     """WebChat 视图数据和文字回退。"""
 
+    if TYPE_CHECKING:
+        memory_mgr: MemoryManager
+
+        _build_review_snapshot_summary: Callable[..., Any]
+        _collect_memory_stats: Callable[..., Any]
+        _get_cmd_prefix: Callable[..., Any]
+        _preview_clear_memories: Callable[..., Any]
+        _resolve_review_memories: Callable[..., Any]
+
     def _render_memory_list_page(
         self,
         event: AstrMessageEvent,
@@ -921,16 +945,24 @@ class ChatUIViewMixin:
     ) -> dict[str, Any]:
         """按浏览卡片持久快照重新查询当前页。"""
         snap = snapshot if isinstance(snapshot, dict) else {}
+        raw_query = snap.get("query")
+        query = raw_query if isinstance(raw_query, str) else ""
+        raw_page = snap.get("page")
+        page = raw_page if type(raw_page) is int and raw_page >= 1 else 1
+        raw_scope = snap.get("scope")
+        scope = raw_scope if isinstance(raw_scope, str) else ""
+        raw_domain = snap.get("domain")
+        domain = raw_domain if isinstance(raw_domain, str) else ""
+        raw_user_id = snap.get("user_id")
+        user_id = raw_user_id if isinstance(raw_user_id, str) else ""
         return await self._query_memory_browser_page(
             event,
-            query=snap.get("query") if isinstance(snap.get("query"), str) else "",
-            page=snap["page"]
-            if type(snap.get("page")) is int and snap["page"] >= 1
-            else 1,
+            query=query,
+            page=page,
             all_users=bool(snap.get("all_users")),
-            scope=snap.get("scope") if isinstance(snap.get("scope"), str) else "",
-            domain=snap.get("domain") if isinstance(snap.get("domain"), str) else "",
-            user_id=snap.get("user_id") if isinstance(snap.get("user_id"), str) else "",
+            scope=scope,
+            domain=domain,
+            user_id=user_id,
             deprecated=bool(snap.get("deprecated")),
         )
 
@@ -1065,6 +1097,8 @@ class ChatUIViewMixin:
         """将校验或权限错误写回来源视图；仍有权限时刷新并保留草稿，失权或删除时清空正文。"""
         view = interaction.view if interaction is not None else None
         snapshot = view.data if view is not None and isinstance(view.data, dict) else {}
+        raw_query = snapshot.get("query")
+        snapshot_query = raw_query if isinstance(raw_query, str) else ""
         is_admin = event.is_admin()
         if getattr(view, "name", "") == MEMORY_EDITOR_VIEW_NAME:
             uri = snapshot.get("uri") if isinstance(snapshot.get("uri"), str) else ""
@@ -1091,11 +1125,7 @@ class ChatUIViewMixin:
             else:
                 data = await self._query_memory_browser_page(
                     event,
-                    query=(
-                        snapshot.get("query")
-                        if isinstance(snapshot.get("query"), str)
-                        else ""
-                    ),
+                    query=snapshot_query,
                     page=(
                         snapshot["page"]
                         if type(snapshot.get("page")) is int and snapshot["page"] >= 1

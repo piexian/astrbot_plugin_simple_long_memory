@@ -10,6 +10,8 @@ on:
       - ".astrbot-plugin/**"
       - "views/**"
       - ".github/workflows/tests.yml"
+      - "pyrightconfig.json"
+      - "pytest.ini"
   pull_request:
     branches: [main, master]
     paths:
@@ -19,6 +21,8 @@ on:
       - ".astrbot-plugin/**"
       - "views/**"
       - ".github/workflows/tests.yml"
+      - "pyrightconfig.json"
+      - "pytest.ini"
   workflow_call:
   workflow_dispatch:
 
@@ -43,12 +47,32 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-py312-${{ hashFiles('.github/workflows/tests.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-py312-
+
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "astrbot==4.30.5" pytest
+          python -m pip install "astrbot==4.30.5" "pytest==9.0.3" "pytest-asyncio==1.5.0" "pytest-xdist==3.8.0" "pytest-timeout==2.4.0" "pyright==1.1.411"
+
+      - name: Run Pyright
+        run: |
+          PYTHONPATH="$(python -c 'import site; print(":".join(site.getsitepackages()))')" \
+            pyright --threads 4
+
+      - name: Check view JavaScript syntax
+        run: |
+          set -e
+          for script in views/*/app.js; do
+            node --check "$script"
+          done
 
       - name: Run full test suite
         env:
           ASTRBOT_ROOT: ${{ runner.temp }}/astrbot-test-data
-        run: pytest -q
+        run: python -m pytest -q --durations=20

@@ -13,7 +13,7 @@ from astrbot.api import logger
 from ..maintenance.inbox import MaintenanceInbox
 from ..maintenance.links import MemoryLinkManager
 from .contact_index import ContactIndex
-from .kb_readiness import KBReadiness
+from .kb_readiness import KBNotReadyError, KBReadiness
 from .mutations import SIMILARITY_THRESHOLD, normalize_visibility
 from .protocol import (
     MemoryMetadata,
@@ -26,7 +26,12 @@ from .protocol import (
 )
 
 if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Awaitable, Callable
+
+    from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
     from astrbot.core.knowledge_base.kb_helper import KBHelper
+    from astrbot.core.knowledge_base.kb_mgr import KnowledgeBaseManager
 
 
 PENDING_FLUSH_MAX_ROUNDS = 10  # drain 模式最多追加处理的缓冲轮次
@@ -38,6 +43,47 @@ MIGRATION_SOURCE_KEY = "migration_source"
 
 class RebuildMixin:
     """知识库重建、迁移、写入缓冲和中断恢复。"""
+
+    if TYPE_CHECKING:
+        kb_mgr: KnowledgeBaseManager
+        _kb_helper: KBHelper | None
+        _kb_name: str
+        _rebuild_lock: asyncio.Lock
+        _rebuild_finished: asyncio.Event
+        _pending_writes_lock: asyncio.Lock
+        _direct_writes_idle: asyncio.Event
+        _flush_lock: asyncio.Lock
+        _kv_put: Callable[[str, Any], Awaitable[Any] | Any] | None
+        _kv_get: Callable[[str, Any], Awaitable[Any] | Any] | None
+        _kv_delete: Callable[[str], Awaitable[Any] | Any] | None
+        is_kb_connected: bool
+        vec_db: FaissVecDB
+
+        async def ensure_kb_ready(self) -> FaissVecDB: ...
+
+        async def _ensure_kb_document(self, *args: Any, **kwargs: Any) -> bool: ...
+
+        async def _find_memory_doc_by_uri(
+            self, *args: Any, **kwargs: Any
+        ) -> dict[str, Any] | None: ...
+
+        async def _find_uri_doc(
+            self, *args: Any, **kwargs: Any
+        ) -> dict[str, Any] | None: ...
+
+        def _matches_uri_doc(self, *args: Any, **kwargs: Any) -> bool: ...
+
+        async def _repair_kb_document_for_vector_doc(
+            self, *args: Any, **kwargs: Any
+        ) -> bool: ...
+
+        async def _unregister_kb_documents(self, *args: Any, **kwargs: Any) -> None: ...
+
+        async def _sync_kb_stats(self, *args: Any, **kwargs: Any) -> None: ...
+
+        async def _persist_pending_writes_locked(
+            self, *, require_persist: bool = False
+        ) -> None: ...
 
     def load_pending_writes(self, records: list[dict[str, Any]]) -> None:
         """从外部恢复重建期间未落盘的写入缓冲（启动恢复用）"""
@@ -117,7 +163,7 @@ class RebuildMixin:
             }
 
         target_kb = await self._resolve_rebuild_target_kb(rebuild_context)
-        if not target_kb:
+        if target_kb is None:
             target_label = (
                 (rebuild_context or {}).get("target_kb_id")
                 or (rebuild_context or {}).get("target_kb_name")
@@ -394,6 +440,8 @@ class RebuildMixin:
                         logger.warning(f"[简单长期记忆] 清理旧重建缓存失败: {key}, {e}")
 
             source_kb = self._kb_helper
+            if source_kb is None:
+                raise KBNotReadyError("知识库未就绪")
             source_kb_name = self._kb_name
             is_migration = (
                 target_kb_name is not None and target_kb_name != source_kb_name
@@ -409,8 +457,10 @@ class RebuildMixin:
 
             # 解析目标 KB
             if is_migration:
+                if target_kb_name is None:
+                    raise ValueError("迁移目标知识库未指定")
                 target_kb = await self.kb_mgr.get_kb_by_name(target_kb_name)
-                if not target_kb:
+                if target_kb is None:
                     all_kbs = await self._list_all_kb_names()
                     available = ", ".join(all_kbs) if all_kbs else "(无)"
                     logger.debug(
@@ -500,7 +550,9 @@ class RebuildMixin:
                         metadata = _safe_parse_metadata(doc.get("metadata", {}))
                         if not metadata.get("uri"):
                             continue
-                        record_key = metadata.get("kb_doc_id") or metadata.get("uri")
+                        record_key = str(
+                            metadata.get("kb_doc_id") or metadata.get("uri") or ""
+                        )
                         if record_key in seen_records:
                             continue
                         seen_records.add(record_key)
@@ -943,10 +995,13 @@ class RebuildMixin:
             "缓冲行": len(exported_inbox),
         }
         for name, count in imported.items():
-            if count != expected[name]:
+            if count is None or count != expected[name]:
                 raise RuntimeError(
                     f"复制{name}失败: 需要 {expected[name]} 条, 实际 {count}"
                 )
+        imported = {
+            name: count for name, count in imported.items() if count is not None
+        }
 
         # 复制与计数校验全部成功后才切换活动 KB，失败时保持原 helper 与闭包
         self._kb_helper = target_kb
@@ -1026,6 +1081,9 @@ class RebuildMixin:
     async def verify_migration_source(self, source_kb_name: str) -> dict[str, Any]:
         """核对目标库是否完整包含源库记忆，供清理前把关。"""
         await self.ensure_kb_ready()
+        current_kb = self._kb_helper
+        if current_kb is None:
+            return {"ok": False, "reason": "知识库未就绪"}
         record = await self.get_migration_record()
         if not record:
             return {"ok": False, "reason": "没有迁移来源记录，请先完成一次迁移"}
@@ -1047,9 +1105,9 @@ class RebuildMixin:
                 ),
             }
         source_kb = await self.kb_mgr.get_kb_by_name(source_kb_name)
-        if not source_kb:
+        if source_kb is None:
             return {"ok": False, "reason": f"源知识库 {source_kb_name} 不存在"}
-        if source_kb.kb.kb_id == self._kb_helper.kb.kb_id:
+        if source_kb.kb.kb_id == current_kb.kb.kb_id:
             return {"ok": False, "reason": "源知识库与当前知识库相同"}
         # 名称唯一只在创建时成立，删库后用同名重建会换 ID，按记录核对
         if str(record.get("source_kb_id", "")) != source_kb.kb.kb_id:
@@ -1060,7 +1118,7 @@ class RebuildMixin:
                     "可能已删除后用同名重建，请重新迁移"
                 ),
             }
-        if str(record.get("target_kb_id", "")) != self._kb_helper.kb.kb_id:
+        if str(record.get("target_kb_id", "")) != current_kb.kb.kb_id:
             return {
                 "ok": False,
                 "reason": (
@@ -1069,7 +1127,7 @@ class RebuildMixin:
                 ),
             }
         source_uris = await self._collect_memory_uris(source_kb)
-        target_uris = await self._collect_memory_uris(self._kb_helper)
+        target_uris = await self._collect_memory_uris(current_kb)
         missing = source_uris - target_uris
         if missing:
             return {
@@ -1273,7 +1331,7 @@ class RebuildMixin:
             )
 
             write_kb = target_kb or self._kb_helper
-            if not write_kb:
+            if write_kb is None:
                 if drain:
                     async with self._pending_writes_lock:
                         self._rebuilding = False
@@ -1282,6 +1340,8 @@ class RebuildMixin:
             if target_kb is None:
                 await self.ensure_kb_ready()
                 write_kb = self._kb_helper
+                if write_kb is None:
+                    return 0
 
             flushed = 0
             failed: list[dict[str, Any]] = []

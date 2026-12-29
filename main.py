@@ -7,10 +7,10 @@ import json
 import re
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import aclosing
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
 from astrbot.api import logger
 from astrbot.api.agents import TextPart
@@ -76,7 +76,9 @@ GATE_TOOL_TIMEOUT_SECONDS = 20
 DEFAULT_MAX_SNAPSHOT_CHARS = 8000
 
 
-def _current_speaker_subject(event: AstrMessageEvent, scope: str) -> str:
+def _current_speaker_subject(
+    event: AstrMessageEvent | _MaintenanceEvent, scope: str
+) -> str:
     parsed = UMOInfo.parse(event.unified_msg_origin)
     if scope == MemoryScope.GROUP:
         return parsed.session_id
@@ -815,7 +817,9 @@ class MemoryPlugin(
         """保留有序的可见消息；群聊追加输入没有独立的可信发送者。"""
         private = UMOInfo.parse(event.unified_msg_origin).session_type == "private"
         messages = []
-        remaining = dict.fromkeys(("user", "assistant"), self.MAX_SNAPSHOT_CHARS)
+        remaining: dict[str, int] = dict.fromkeys(
+            ("user", "assistant"), self.MAX_SNAPSHOT_CHARS
+        )
         rendered_left = sum(remaining.values())
         suffix = _snapshot_time_suffix(event.created_at)
         for index, (role, value) in enumerate([("user", prompt), *turn_messages]):
@@ -924,6 +928,7 @@ class MemoryPlugin(
                 self.context.llm_generate(
                     chat_provider_id=provider_id,
                     prompt=prompt,
+                    request_max_retries=1,
                 ),
                 timeout=timeout,
             )
@@ -1137,7 +1142,7 @@ class MemoryPlugin(
         if not callable(get_curr):
             return None
         try:
-            cid = await get_curr(umo)
+            cid = await cast(Callable[[str], Awaitable[Any]], get_curr)(umo)
         except Exception as e:
             logger.debug(
                 "[简单长期记忆] 读取当前会话 cid 失败: error_type=%s", type(e).__name__
@@ -1162,9 +1167,14 @@ class MemoryPlugin(
             return
         umo = event.unified_msg_origin
         parsed = UMOInfo.parse(umo)
-        cid = source["cid"]
-        if not parsed.is_valid or source["umo"] != umo or cid is None:
+        if not parsed.is_valid or source["umo"] != umo:
             return
+        cid = source["cid"]
+        if cid is None:
+            # 仅夜间采集可用空 ID 兜底，避免把归属不明的消息混入实时窗口。
+            if interval:
+                return
+            cid = ""
         if _is_inbox_command_event(event) or _is_inbox_command_turn(initial):
             return
         prompt = source["prompt"] or initial
@@ -1371,6 +1381,8 @@ class MemoryPlugin(
                 if not provider:
                     raise RuntimeError("no extraction provider")
             if plan is None:
+                if provider is None:
+                    raise RuntimeError("no extraction provider")
                 memories = await self._extract_realtime_candidates(
                     provider, prompt, parsed.session_type
                 )
@@ -1458,7 +1470,10 @@ class MemoryPlugin(
             except ValueError:
                 logger.warning("[简单长期记忆] 自动提取拒绝个人记忆: untrusted_subject")
                 return
-        await self.memory_mgr.store_memory(
+        memory_mgr = self.memory_mgr
+        if memory_mgr is None:
+            return
+        await memory_mgr.store_memory(
             event=event,
             content=mem["content"],
             domain=normalize_domain(mem["type"]),

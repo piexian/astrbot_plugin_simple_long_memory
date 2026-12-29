@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import unittest
 from datetime import datetime, timedelta, timezone
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
@@ -97,17 +96,6 @@ class _RealChainCase(RealStackTestCase):
         self.inbox = self.mgr.inbox
         self.assertIsNotNone(self.inbox)
         self.assertTrue(self.inbox.ready)
-
-    async def _restart(self):
-        """换一套真实 KB 与缓冲表，隔离同一用例内的多轮断言。"""
-        self.server.shutdown()
-        self.server.server_close()
-        await self.start_stack(
-            with_decision=False,
-            config=self._config(),
-            with_plugin=True,
-        )
-        self.inbox = self.mgr.inbox
 
     def _run_context(
         self, event, messages, *, end_reason="completed", is_subagent=False
@@ -390,7 +378,7 @@ class InboxAggregationTests(_RealChainCase):
         self.assertEqual(result["stats"]["blocks_emitted"], 2)
 
         # 字符上限独立于时间窗：连续轮次超上限同样切块
-        await self._restart()
+        self.assertEqual(await self.inbox.clear_all(), 3)
         for _ in range(3):
             await self._append(minutes_ago=60, text="聊" * 300)
         result2 = await self._collect(max_chars=500)
@@ -408,7 +396,7 @@ class InboxAggregationTests(_RealChainCase):
         self.assertEqual(counts.get("pending"), 2)
 
         # 尾块已达字符上限时不适用静默保留
-        await self._restart()
+        self.assertEqual(await self.inbox.clear_all(), 2)
         await self._append(minutes_ago=5, text="聊" * 600)
         result2 = await self._collect(max_chars=500)
         self.assertEqual(len(result2["blocks"]), 1)
@@ -426,7 +414,7 @@ class InboxAggregationTests(_RealChainCase):
         self.assertEqual(counts.get("pending"), 3)
 
         # 交错插入两个会话时，SQL 排序须保证同组行连续
-        await self._restart()
+        self.assertEqual(await self.inbox.clear_all(), 3)
         await self._append(minutes_ago=60, umo="qq:private:u1", cid="c1")
         await self._append(minutes_ago=60, umo="qq:private:u2", cid="c9")
         await self._append(minutes_ago=60, umo="qq:private:u1", cid="c1")
@@ -447,26 +435,20 @@ class InboxAggregationTests(_RealChainCase):
 
     async def test_short_block_filter_and_size_split_tail(self):
         await self._append(minutes_ago=60, text="嗯嗯")
+        dry = await self._collect(commit=False)
+        self.assertEqual(dry["stats"]["blocks_skipped_short"], 1)
+        self.assertEqual(await self.inbox.status_counts(), {"pending": 1})
+
         result = await self._collect()
         self.assertEqual(result["stats"]["blocks_skipped_short"], 1)
         self.assertEqual(result["blocks"], [])
-        counts = await self.inbox.status_counts()
-        self.assertEqual(counts.get("skipped"), 1)
-
-        await self._restart()
-        await self._append(minutes_ago=60, text="嗯嗯")
-        dry = await self._collect(commit=False)
-        self.assertEqual(dry["stats"]["blocks_skipped_short"], 1)
-        counts2 = await self.inbox.status_counts()
-        self.assertEqual(counts2.get("pending"), 1)  # dry-run 不写行状态
+        self.assertEqual(await self.inbox.status_counts(), {"skipped": 1})
 
         # 超出字符上限切出的尾块不适用短块过滤
-        await self._restart()
-        await self._append(minutes_ago=60, text="聊" * 200)
-        await self._append(minutes_ago=59, text="尾" * 10)
+        head = await self._append(minutes_ago=60, text="聊" * 200)
+        tail = await self._append(minutes_ago=59, text="尾" * 10)
         split = await self._collect(max_chars=300, min_user_chars=50)
-        self.assertEqual(len(split["blocks"]), 2)
-        self.assertEqual(split["blocks"][1].row_ids, [2])
+        self.assertEqual([b.row_ids for b in split["blocks"]], [[head], [tail]])
         self.assertEqual(split["stats"]["blocks_skipped_short"], 0)
 
     async def test_block_text_keeps_sender_labels_and_realtime_flag(self):
@@ -549,7 +531,3 @@ class InboxPurgeTests(_RealChainCase):
         counts = await self.inbox.status_counts()
         self.assertEqual(counts.get("pending"), 2)
         self.assertEqual(counts.get("processed"), 1)
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -553,7 +553,3 @@ class StoreMemoryDedupTests(RealStackTestCase):
             recalls[meta["kb_id"]] = meta.get("recall_count", 0)
         self.assertEqual(updated, 1)
         self.assertEqual(recalls, {kb_id: 1, "other-kb": 0})
-
-
-if __name__ == "__main__":
-    unittest.main()
