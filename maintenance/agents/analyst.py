@@ -274,10 +274,10 @@ class AnalystAgent:
             return
         if classification["confidence"] < self._verify_confidence_threshold:
             manifest["verification_tasks"].append(
-                VerificationTask(
-                    kind=verdict,
-                    uris=(mem_a["uri"], mem_b["uri"]),
-                    umo=str(mem_a.get("metadata", {}).get("umo", "") or ""),
+                VerificationTask.from_memories(
+                    verdict,
+                    mem_a,
+                    mem_b,
                     question=(
                         f"分类提案 kind={verdict}，理由：{classification['reason']}"
                     ),

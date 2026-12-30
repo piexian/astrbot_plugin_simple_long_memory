@@ -15,6 +15,8 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
+from astrbot.core.star.filter.command import CommandFilter
+from astrbot.core.star.star_handler import star_handlers_registry
 from astrbot_plugin_simple_long_memory.maintenance.inbox import (
     INBOX_MAX_RETRIES,
     InboxRecord,
@@ -147,8 +149,16 @@ class _RealChainCase(RealStackTestCase):
 
 class InboxCollectionRealChainTests(_RealChainCase):
     async def test_normal_turn_appends_row_with_trusted_fields(self):
-        event = await self._single_turn(
-            assistant_text="好的，祝你工作顺利，杭州是个好城市"
+        sender_id = f"inbox-{self.kb_name}"
+        event = real_message_event(
+            umo=f"webchat:FriendMessage:{sender_id}",
+            sender_id=sender_id,
+            message_str="我最近搬到杭州工作了，做后端开发",
+        )
+        await self._turn(
+            event,
+            [Message(role="user", content=event.message_str)],
+            assistant_text="好的，祝你工作顺利，杭州是个好城市",
         )
         rows = await self._rows()
         self.assertEqual(len(rows), 1)
@@ -156,8 +166,8 @@ class InboxCollectionRealChainTests(_RealChainCase):
         self.assertEqual(row.umo, event.unified_msg_origin)
         self.assertEqual(row.platform_id, "webchat")
         self.assertEqual(row.session_type, "private")
-        self.assertEqual(row.session_id, "tester")
-        self.assertEqual(row.sender_id, "tester")
+        self.assertEqual(row.session_id, sender_id)
+        self.assertEqual(row.sender_id, sender_id)
         self.assertEqual(row.sender_name, "测试用户")
         self.assertEqual(row.user_text, "我最近搬到杭州工作了，做后端开发")
         self.assertEqual(row.assistant_brief, "好的，祝你工作顺利，杭州是个好城市")
@@ -168,6 +178,54 @@ class InboxCollectionRealChainTests(_RealChainCase):
             event.unified_msg_origin
         )
         self.assertEqual(conversations, [])
+
+    async def test_wake_prefix_only_excludes_matched_commands(self):
+        handlers = star_handlers_registry.get_handlers_by_module_name(
+            type(self.plugin).__module__
+        )
+        handler = next(h for h in handlers if h.handler_name == "cmd_stats")
+        command = CommandFilter("stats", handler_md=handler)
+        for prefix, text in (("!", "正常提问"), ("小助手", "聊聊近况"), ("!", "stats")):
+            event = real_message_event(message_str=text)
+            event.is_at_or_wake_command = True
+            event.set_extra("_consumed_wake_prefix", prefix)
+            matched = command.filter(event, self.context.get_config())
+            self.assertEqual(matched, text == "stats")
+            params = {}
+            if matched:
+                params[handler.handler_full_name] = event.get_extra("parsed_params")
+            event.set_extra("handlers_parsed_params", params)
+            await self._turn(event, [Message(role="user", content=text)])
+
+        self.assertEqual(
+            [row.user_text for row in await self._rows()], ["正常提问", "聊聊近况"]
+        )
+
+    async def test_foreign_request_does_not_fall_back_to_the_selected_branch(self):
+        manager = self.context.conversation_manager
+        umo = "webchat:FriendMessage:local"
+        cid = await manager.new_conversation(umo)
+        other = "webchat:FriendMessage:elsewhere"
+        foreign_id = await manager.new_conversation(other)
+        foreign = await manager.get_conversation(other, foreign_id)
+        self.assertIsNotNone(foreign)
+        for conversation in (foreign, None):
+            event = real_message_event(umo=umo, sender_id="local")
+            request = ProviderRequest(
+                prompt=event.message_str, conversation=conversation
+            )
+            await self.plugin.inject_memories(event, request)
+            await self._turn(event, [Message(role="user", content=event.message_str)])
+
+        (row,) = await self._rows()
+        self.assertEqual((row.umo, row.conversation_id), (umo, cid))
+        recent = self.inbox.fetch_recent_rows_for_umo
+        self.assertEqual(await recent(umo), [])
+        self.assertEqual(await recent(other, conversation_id=cid), [])
+        visible = await recent(umo, conversation_id=cid)
+        self.assertEqual([item.id for item in visible], [row.id])
+        self.assertTrue(await self.inbox.mark_rows([row.id], "upstream_refused"))
+        self.assertEqual(await recent(umo, conversation_id=cid), [])
 
     async def test_non_collectable_turns_are_dropped(self):
         # 命令轮次：斜杠命令与已识别命令名都不入缓冲

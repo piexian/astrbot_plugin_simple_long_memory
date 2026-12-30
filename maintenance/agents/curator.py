@@ -176,6 +176,7 @@ class CuratorAgent:
                     "disclosure": mem["disclosure"],
                     "importance": mem["importance"],
                     "umo": block.umo,
+                    "source_conversation_id": block.conversation_id,
                     "source_excerpt": source_excerpt,
                     "truncated_block": block.truncated,
                     "sender_ids": sender_ids,

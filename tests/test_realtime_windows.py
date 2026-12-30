@@ -146,7 +146,13 @@ class RealtimeWindowTests(RealStackTestCase):
         request_started = asyncio.Event()
         release_chat = threading.Event()
         original_next_chat = self._delay_chat_once(request_started, release_chat)
-        event = real_message_event(message_str="重载后续跑同批咖啡记忆")
+        event = real_message_event(
+            umo="webchat:FriendMessage:resume",
+            sender_id="resume",
+            message_str="重载后续跑同批咖啡记忆",
+        )
+        manager = self.context.conversation_manager
+        cid = await manager.new_conversation(event.unified_msg_origin)
         run = await self.begin(event)
         try:
             await self.plugin.on_agent_done(
@@ -161,8 +167,18 @@ class RealtimeWindowTests(RealStackTestCase):
                 (row["realtime_extracted"], row["realtime_attempts"]), (0, 0)
             )
 
+            current = await manager.new_conversation(event.unified_msg_origin)
+            self.assertNotEqual(current, cid)
             self.server.queue_chat(
-                json.dumps([{"content": "用户喜欢喝手冲咖啡", "subject": "tester"}])
+                json.dumps(
+                    [
+                        {
+                            "content": "用户喜欢喝手冲咖啡",
+                            "subject": event.get_sender_id(),
+                            "source_conversation_id": current,
+                        }
+                    ]
+                )
             )
             await self.reload()
             await self.plugin.on_loaded()
@@ -185,6 +201,7 @@ class RealtimeWindowTests(RealStackTestCase):
         meta = json.loads(doc["metadata"])
         self.assertEqual(meta["memory_content"], "用户喜欢喝手冲咖啡")
         self.assertEqual(meta["extraction_id"], f"realtime:{batch_key}:0")
+        self.assertEqual(meta["source_conversation_id"], cid)
         self.assertEqual(len(self.prompts()), 2)
 
     def prompts(self):
@@ -686,7 +703,13 @@ class RealtimeWindowTests(RealStackTestCase):
             return approve_gate_request(request)
 
         def observe_read(conn, cursor, statement, params, ctx, many):
-            if statement.startswith("SELECT id, realtime_snapshot, realtime_plan"):
+            sql = " ".join(statement.split())
+            if (
+                sql.startswith("SELECT ")
+                and "FROM maintenance_inbox " in sql
+                and "realtime_plan" in sql
+                and "WHERE realtime_batch = ?" in sql
+            ):
                 batch_read.set()
 
         engine = self.mgr.vec_db.document_storage.engine.sync_engine
@@ -804,18 +827,25 @@ class RealtimeWindowTests(RealStackTestCase):
             "WHEN NEW.status = 'upstream_refused' "
             "BEGIN SELECT RAISE(ABORT, 'scripted receipt failure'); END"
         )
+        sender_id = f"receipt-{self.kb_name}"
+        umo = f"webchat:FriendMessage:{sender_id}"
+        identity = {"umo": umo, "sender_id": sender_id}
+        cid = await self.context.conversation_manager.new_conversation(umo)
+        self.assertTrue(cid)
+        recent = self.mgr.inbox.fetch_recent_rows_for_umo
         self.server.queue_chat_error(400)
-        await self.turn("refused-source-one")
-        await self.turn("refused-source-two")
+        await self.turn("refused-source-one", **identity)
+        self.assertEqual(len(await recent(umo, conversation_id=cid)), 1)
+        await self.turn("refused-source-two", **identity)
         rows = await self.mgr.inbox.export_all()
         self.assertEqual(json.loads(rows[0]["realtime_plan"]), {"refused": True})
         self.assertEqual([r["realtime_extracted"] for r in rows], [0, 0])
         self.assertEqual(await self.mgr.inbox.backlog(), (0, None))
-        recent = await self.mgr.inbox.fetch_recent_rows_for_umo(rows[0]["umo"])
-        self.assertEqual(recent, [])
+        self.assertEqual([row["conversation_id"] for row in rows], [cid, cid])
+        self.assertEqual(await recent(umo, conversation_id=cid), [])
         await self.sql("DROP TRIGGER fail_receipt")
         await self.reload()
-        await self.turn("不属于被拒绝窗口的一条新消息")
+        await self.turn("不属于被拒绝窗口的一条新消息", **identity)
         self.assertEqual(len(self.prompts()), 1)
         self.assertEqual(
             await self.mgr.inbox.status_counts(), {"upstream_refused": 2, "pending": 1}

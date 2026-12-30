@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from astrbot.api.provider import LLMResponse
+from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot_plugin_simple_long_memory.maintenance.agents.analyst import AnalystAgent
@@ -45,6 +45,7 @@ from real_stack import (
     decisions_by_request_choices,
     decisions_by_request_probability,
     make_memory_meta,
+    real_message_event,
 )
 
 UMO_U1 = "qq:private:u1"
@@ -646,6 +647,40 @@ class AnalystChineseClassificationTests(_CurationCase):
         self.assertEqual(conflict["old_uri"], "facts://old")
         self.assertEqual(conflict["new_uri"], "facts://new")
 
+    async def test_low_confidence_pairs_require_a_shared_source_branch(self):
+        await self.start_stack(with_decision=False)
+        event = real_message_event(umo="webchat:FriendMessage:pair", sender_id="pair")
+        manager = self.context.conversation_manager
+        first = await manager.new_conversation(event.unified_msg_origin)
+        second = await manager.new_conversation(event.unified_msg_origin)
+        uris = []
+        for index, cid in enumerate((first, first, second, None)):
+            uri = await self.mgr.store_memory(
+                event,
+                f"相近事实 {index}",
+                "facts",
+                extra_metadata={"source_conversation_id": cid} if cid else None,
+            )
+            uris.append(uri)
+        results = [
+            {
+                "id": str(index),
+                "verdict": "link",
+                "relation_type": "related",
+                "reason": "需要核实",
+                "confidence": 0.3,
+            }
+            for index in range(6)
+        ]
+        self.server.queue_chat(_results(*results))
+        manifest = await _agent(AnalystAgent, self, self.make_llm()).run()
+        tasks = manifest["verification_tasks"]
+        self.assertEqual(len(tasks), 6)
+        bound = [task for task in tasks if task.conversation_id]
+        self.assertEqual(len(bound), 1)
+        self.assertCountEqual(bound[0].uris, uris[:2])
+        self.assertEqual(bound[0].conversation_id, first)
+
     async def test_chat_fallback_classifies_and_drops_blank_merge(self):
         memories = [
             self.memory("facts://c1", "用户喜欢喝手冲咖啡", owner="qq_u1"),
@@ -743,6 +778,116 @@ class VerifierToolLoopTests(_CurationCase):
             {"role": "user", "content": "明天几点开会"},
             {"role": "assistant", "content": [{"type": "text", "text": "上午九点"}]},
         )
+
+    async def test_nightly_creation_binds_automatic_verification_to_the_request(self):
+        await self.start_stack(
+            with_plugin=True,
+            config={"auto_memorize": False, "maintenance": {"enabled": True}},
+        )
+        self.plugin.plugin_id = f"test/{self.kb_name}"
+        manager = self.context.conversation_manager
+        umo = "webchat:FriendMessage:night-source"
+        cid = await manager.new_conversation(umo)
+        source = await manager.get_conversation(umo, cid)
+        self.assertIsNotNone(source)
+        current = await manager.new_conversation(umo)
+        self.assertNotEqual(cid, current)
+
+        async def collect(text, conversation=None):
+            event = real_message_event(
+                umo=umo, sender_id="night-source", message_str=text
+            )
+            event.created_at -= 3600
+            request = ProviderRequest(prompt=text, conversation=conversation)
+            await self.plugin.inject_memories(event, request)
+            await self.plugin.extract_memories(
+                event, LLMResponse(role="assistant", completion_text="收到")
+            )
+
+        await collect("source-inbox", source)
+        self.server.set_decision_factory(approve_gate_request)
+        candidate = {
+            "content": "用户每周游泳",
+            "subject": "night-source",
+            "source_conversation_id": current,
+        }
+        self.server.queue_chat(
+            _json({"memories": [candidate]}), _verdict("approve", "长期习惯")
+        )
+        runner = self.runner(kv=True, extraction_min_content_length=1)
+        report = await runner.run_cycle(stage="extract")
+        self.assertEqual(report.executed_ops, 1)
+        (doc,) = await self.active_docs()
+        meta = _doc_metadata(doc)
+        self.assertEqual((meta["umo"], meta["source_conversation_id"]), (umo, cid))
+
+        # 其他分支的行多于查询上限，必须先筛选分支再截取最近几行。
+        for index in range(11):
+            await collect(f"other-inbox-{index}")
+        rows = await self.mgr.inbox.export_all()
+        self.assertEqual(
+            [row["conversation_id"] for row in rows], [cid] + [current] * 11
+        )
+        await manager.add_message_pair(
+            cid,
+            {"role": "user", "content": "source-event"},
+            {"role": "assistant", "content": "source-answer"},
+        )
+        await manager.add_message_pair(
+            current,
+            {"role": "user", "content": "other-event"},
+            {"role": "assistant", "content": "other-answer"},
+        )
+        self.server.set_decision_factory(
+            decisions_by_request_probability([0.1, 0.05, 0.05, 0.05])
+        )
+        self.server.queue_chat(_results(_action(meta["uri"], "archive", "待核实", 0.3)))
+        manifest = await _agent(OrganizerAgent, self, self.make_llm()).run()
+        (task,) = manifest["verification_tasks"]
+        self.assertEqual((task.umo, task.conversation_id), (umo, cid))
+        self.assertEqual(task.uris, (meta["uri"],))
+
+        verifier = _agent(MaintenanceVerifier, self, self.make_llm())
+        unknown = self._task(umo=umo, uris=task.uris)
+        self.assertEqual(await verifier._conversation_context(unknown), "")
+        self._queue_call("context", "get_conversation_context", {})
+        self._queue_proposal("done", "none", reason="保留", confidence=0.9)
+        self.server.queue_chat("结束")
+        self.assertEqual(await verifier.run([task], allowance=1), ([], 1))
+        prompt = _chat_prompts(self.server)[-1]
+        for visible in ("source-event", "source-answer", "source-inbox"):
+            self.assertIn(visible, prompt)
+        self.assertNotIn("other-", prompt)
+
+    async def test_raw_events_exclude_temporary_messages_and_non_dialogue_roles(self):
+        await self._seed_verification_context()
+        store = self.context.conversation_manager.db.conversation_store
+        messages = [
+            {"role": "system", "content": "hidden-system"},
+            {"role": "tool", "content": "hidden-tool", "tool_call_id": "tool-1"},
+            {"role": "user", "content": "hidden-user", "_no_save": True},
+            {"role": "assistant", "content": "hidden-reply", "_no_save": True},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hidden-part", "_no_save": True},
+                    {"type": "text", "text": "visible-part"},
+                ],
+            },
+        ]
+        await store.append(
+            self.cid,
+            [
+                {"type": "message.appended", "payload": {"message": message}}
+                for message in messages
+            ],
+        )
+        verifier = _agent(MaintenanceVerifier, self, self.make_llm())
+        context = await verifier._conversation_context(self._task(cid=self.cid))
+        self.assertIn("visible-part", context)
+        self.assertNotIn("hidden-", context)
+        other = self._task(umo="qq:private:u2", cid=self.cid)
+        self.assertEqual(await verifier._conversation_context(other), "")
 
     async def test_tool_loop_reads_real_data_and_discards_out_of_scope(self):
         await self._seed_verification_context()
@@ -907,8 +1052,7 @@ class VerifierToolLoopTests(_CurationCase):
         await plugin.on_agent_done(
             event, run_context, LLMResponse(role="assistant", completion_text="好的")
         )
-        rows = await self.mgr.inbox.fetch_recent_rows_for_umo(UMO_U1)
-        self.assertEqual(rows, [])
+        self.assertEqual(await self.mgr.inbox.export_all(), [])
         self.assertEqual(len(await self.active_docs()), 1)
         # 模型调用被 max_steps 严格封顶：5 步工具调用 + 1 次强制收口
         self.server.request_log.clear()
@@ -1387,7 +1531,8 @@ class OrganizerMergeAndExecuteTests(_SeededMemoryCase):
         self,
     ):
         await self.start_stack(with_decision=False)
-        await self.seed_memory("facts://m1", "用户住在杭州")
+        cid = await self.context.conversation_manager.new_conversation(UMO_U1)
+        await self.seed_memory("facts://m1", "用户住在杭州", source_conversation_id=cid)
         await self.seed_memory("facts://m2", "用户的居住地是杭州")
         await self.seed_memory("facts://m3", "用户喜欢喝手冲咖啡")
         await self.seed_memory("facts://m4", "用户每天早上都喝手冲咖啡")
@@ -1424,6 +1569,7 @@ class OrganizerMergeAndExecuteTests(_SeededMemoryCase):
         self.assertTrue(merged_meta["uri"].startswith("facts://merged_"))
         self.assertEqual(merged_meta["memory_content"], "合并后内容")
         self.assertEqual(merged_meta["merged_from"], ["facts://m1", "facts://m2"])
+        self.assertFalse(merged_meta.get("source_conversation_id"))
         self.assertEqual(merged_meta["merged_reason"], "同义合并")
         self.assertEqual(merged_meta["created_by"], "organizer")
         self.assertFalse(merged_meta["deprecated"])

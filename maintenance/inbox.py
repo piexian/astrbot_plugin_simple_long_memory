@@ -566,10 +566,12 @@ class MaintenanceInbox:
         return result
 
     async def fetch_recent_rows_for_umo(
-        self, umo: str, limit: int = 10
+        self, umo: str, limit: int = 10, *, conversation_id: str = ""
     ) -> list[_InboxRow]:
-        """按 UMO 读取可用于核验的近期缓冲行，排除上游拒绝的输入。"""
+        """只读取来源分支中可用于核验的近期缓冲行。"""
         if not self._initialized or not umo:
+            return []
+        if not isinstance(conversation_id, str) or not conversation_id.strip():
             return []
         try:
             vec_db = await self._ready_vec_db()
@@ -584,12 +586,14 @@ class MaintenanceInbox:
                             "conversation_id, sender_id, sender_name, user_text, "
                             "assistant_brief, created_at, realtime_extracted, "
                             "retry_count FROM maintenance_inbox "
-                            "WHERE umo = :umo AND status NOT IN ('upstream_refused', 'realtime_only') "
+                            "WHERE umo = :umo AND conversation_id = :cid "
+                            "AND status NOT IN ('upstream_refused', 'realtime_only') "
                             "AND (realtime_batch IS NULL OR realtime_attempts >= :rt_cap) "
                             "ORDER BY id DESC LIMIT :limit"
                         ),
                         {
                             "umo": str(umo),
+                            "cid": conversation_id,
                             "limit": max(1, int(limit)),
                             "rt_cap": INBOX_MAX_RETRIES,
                         },
@@ -620,9 +624,9 @@ class MaintenanceInbox:
             return []
 
     async def status_counts(self) -> dict[str, int]:
-        """按状态统计行数，仅供诊断与测试。"""
+        """按状态统计缓冲行数，查询失败时不返回空统计。"""
         if not self._initialized:
-            return {}
+            raise RuntimeError("提取缓冲表尚未就绪")
         try:
             vec_db = await self._ready_vec_db()
             doc_storage = vec_db.document_storage
@@ -639,7 +643,7 @@ class MaintenanceInbox:
                 ).all()
                 return {str(status): int(count or 0) for status, count in rows}
         except Exception:
-            return {}
+            raise RuntimeError("提取缓冲表状态统计失败") from None
 
     async def _fetch_rows(self, max_retries: int) -> list[_InboxRow]:
         """优先读取最久未送判的会话，每个会话内部仍按原始行序切块。"""

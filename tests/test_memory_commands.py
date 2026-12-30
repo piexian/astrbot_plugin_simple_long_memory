@@ -22,6 +22,7 @@ from astrbot_plugin_simple_long_memory.core.contact_index import (
 )
 from astrbot_plugin_simple_long_memory.handlers import commands
 from astrbot_plugin_simple_long_memory.maintenance.inbox import (
+    INBOX_MAX_RETRIES,
     InboxRecord,
     MaintenanceInbox,
 )
@@ -29,8 +30,10 @@ from astrbot_plugin_simple_long_memory.maintenance.links import MemoryLinkManage
 from real_stack import (
     CHAT_PROVIDER_ID,
     EMBEDDING_PROVIDER_ID,
+    PLUGIN_DECISION_PROVIDER_ID,
     MemoryPlugin,
     RealStackTestCase,
+    approve_gate_request,
     collect_command_text,
     decisions_by_request_probability,
     make_memory_meta,
@@ -499,6 +502,117 @@ class MemoryCommandTests(_PluginCase):
         )[0]
         self.assertIn("  待审: 2（含溢出）\n", stats)
         self.assertIn("  待审溢出: 1\n", stats)
+
+    async def seed_turn(self, cid, *, day=1, nightly=True):
+        row_id = await self.mgr.inbox.append(
+            InboxRecord(
+                umo=PRIVATE_UMO,
+                platform_id="qq",
+                session_type="private",
+                session_id="u1",
+                conversation_id=f"private-cid-{cid}",
+                sender_id="u1",
+                sender_name="private-name",
+                user_text=f"private-body-{cid}" * 15,
+                assistant_brief="private-answer",
+                created_at=f"2020-01-{day:02d}T00:00:00+00:00",
+            ),
+            nightly=nightly,
+        )
+        self.assertIsNotNone(row_id)
+        return row_id
+
+    async def test_admin_stats_distinguish_backlog_from_inbox_statuses(self):
+        inbox = self.mgr.inbox
+        for status in ("processed", "skipped", "upstream_refused"):
+            row_id = await self.seed_turn(status)
+            self.assertTrue(await inbox.mark_rows([row_id], status))
+        await self.seed_turn("realtime", nightly=False)
+        exhausted = await self.seed_turn("exhausted")
+        for _ in range(INBOX_MAX_RETRIES):
+            self.assertTrue(await inbox.mark_failed([exhausted]))
+        retryable = await self.seed_turn("retryable", day=2)
+        self.assertTrue(await inbox.mark_failed([retryable]))
+        await self.seed_turn("pending", day=3)
+
+        command = "memory stats --all"
+        admin = _event(admin=True, message_str=command)
+        (text,) = await self.cmd("cmd_stats", admin)
+        self.assertIn("缓冲待提取: 2", text)
+        self.assertIn("最老缓冲时间: 2020-01-02T00:00:00+00:00", text)
+        self.assertIn("待处理=1，失败=2，已处理=1", text)
+        self.assertIn("已跳过=1，拒答隔离=1，仅实时=1", text)
+        self.assertNotIn("private-", text)
+
+        event = real_message_event(
+            admin=True, message_str=command, support_ui_interaction=True
+        )
+        (view,) = [item async for item in self.plugin.cmd_stats(event)]
+        self.assertEqual(view.text, text)
+        self.assertIn("拒答隔离=1", view.data["notice"])
+        self.assertNotIn("缓冲待提取", view.data["notice"])
+        self.assertEqual(
+            view.data["stats"]["inbox_status_counts"], await inbox.status_counts()
+        )
+        self.assertNotIn("private-", json.dumps(view.data))
+
+        self.assertEqual(
+            await self.cmd("cmd_stats", _event(message_str=command)),
+            ["--all 标志需要管理员权限"],
+        )
+        user = real_message_event(
+            message_str="memory stats", support_ui_interaction=True
+        )
+        (view,) = [item async for item in self.plugin.cmd_stats(user)]
+        self.assertNotIn("inbox", json.dumps(view.data))
+        self.assertNotIn("拒答隔离", view.text + view.data["notice"])
+
+    async def test_extract_reports_limits_and_quarantines_only_on_real_run(self):
+        await self.load_plugin_decision_provider()
+        self.plugin.config.update(
+            decision_provider_id=PLUGIN_DECISION_PROVIDER_ID,
+            maintenance_extract_max_blocks_per_cycle=4,
+            maintenance_max_llm_calls=5,
+        )
+        self.server.set_decision_factory(approve_gate_request)
+        for day in range(1, 6):
+            await self.seed_turn(day, day=day)
+
+        for action, pending, oldest in (("test", 5, 1), ("run", 2, 4)):
+            # 提取额度为三次：闸门整批拒绝两块，下一块放行后由整理师拒答。
+            refusal = {"error": {"code": 100701, "message": "private-reason"}}
+            self.server.queue_decision_error(400, refusal)
+            self.server.queue_chat_error(400, refusal)
+            admin = _event(admin=True, message_str=f"memory {action} extract")
+            (report,) = await self.cmd(f"cmd_{action}", admin)
+            for field in (
+                "因块数上限延期=是",
+                "选中块=4",
+                "放行=1",
+                "上游拒绝=2",
+                "整理师拒答=1",
+                "预算延期=1",
+                f"待处理行={pending}",
+                f"最老时间=2020-01-{oldest:02d}T00:00:00+00:00",
+            ):
+                self.assertEqual(report.count(field), 1, report)
+            self.assertNotIn("private-", report)
+            self.assertEqual((await self.mgr.inbox.backlog())[0], pending)
+
+        self.server.request_log.clear()
+        self.server.set_decision_factory(
+            decisions_by_request_probability(REJECTED_PROBABILITIES * 2)
+        )
+        admin = _event(admin=True, message_str="memory run extract")
+        (report,) = await self.cmd("cmd_run", admin)
+        self.assertIn("因块数上限延期=否", report)
+        self.assertIn("低价值=2", report)
+        self.assertIn("待处理行=0，最老时间=—", report)
+        self.assertEqual(
+            await self.mgr.inbox.status_counts(), {"upstream_refused": 3, "skipped": 2}
+        )
+        for day in range(1, 4):
+            self.assertNotIn(f"private-body-{day}", str(self.server.request_log))
 
     async def test_run_purge_and_review_approve_all(self):
         await self.plugin._start_scheduler()

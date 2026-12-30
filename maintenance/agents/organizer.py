@@ -398,10 +398,9 @@ class OrganizerAgent:
         )
         if needs_verification:
             manifest["verification_tasks"].append(
-                VerificationTask(
-                    kind=action,
-                    uris=(uri,),
-                    umo=str(mem.get("metadata", {}).get("umo", "") or ""),
+                VerificationTask.from_memories(
+                    action,
+                    mem,
                     question=f"巡检提案 kind={action}，理由：{reason or '（未给出）'}",
                 )
             )

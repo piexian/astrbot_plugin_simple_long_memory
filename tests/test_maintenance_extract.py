@@ -723,10 +723,15 @@ class BoundedExtractionTests(_ExtractionCase):
         self.assertEqual(await self.counts(), {"pending": 3, "processed": 1})
 
     async def test_system_one_refusals_quarantine_whole_batches_without_chat(self):
-        for i in range(6):
-            await _seed_turn(
-                self.inbox, cid=f"sensitive-session-{i}", text="sensitive-body" * 20
+        umo = "qq:private:u1"
+        cids = [f"sensitive-session-{i}" for i in range(6)]
+        recent = self.inbox.fetch_recent_rows_for_umo
+        for cid in cids:
+            row_id = await _seed_turn(
+                self.inbox, umo=umo, cid=cid, text="sensitive-body" * 20
             )
+            visible = await recent(umo, conversation_id=cid)
+            self.assertEqual([row.id for row in visible], [row_id])
         op = {"type": "create", "content": "sensitive-proposal", "umo": "qq:private:u1"}
         queue = [{"id": 9, "status": "pending", "op": op}]
         await self.plugin.put_kv_data("maintenance_pending_review", queue)
@@ -742,8 +747,8 @@ class BoundedExtractionTests(_ExtractionCase):
         self.assertEqual(metrics["gate_unavailable"], 0)
         self.assertEqual(report.llm_stats["errors"], 3)
         self.assertEqual(await self.counts(), {"upstream_refused": 6})
-        recent = await self.inbox.fetch_recent_rows_for_umo("qq:private:u1")
-        self.assertEqual(recent, [])
+        for cid in cids:
+            self.assertEqual(await recent(umo, conversation_id=cid), [])
         self.assertFalse(await self.journal())
         self.assertEqual(await self.active_docs(), [])
         saved = await self.plugin.get_kv_data("maintenance_pending_review", None)
