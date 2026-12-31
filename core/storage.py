@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import json
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy import Integer, Text, event, text
 from sqlalchemy.engine import URL
@@ -17,9 +21,11 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-CURRENT_SCHEMA_VERSION: Final = 1
+CURRENT_SCHEMA_VERSION: Final = 2
 SCHEMA_VERSION: Final = CURRENT_SCHEMA_VERSION
 SQLITE_BUSY_TIMEOUT_MS: Final = 30_000
+_STATE_JSON_MARKER: Final = "astrbot_plugin_simple_long_memory_state"
+_STATE_JSON_VERSION: Final = 1
 
 
 class Base(DeclarativeBase):
@@ -43,6 +49,14 @@ class SourceTurn(Base):
     assistant_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(Text, nullable=False, default="received")
+
+
+class PluginState(Base):
+    __tablename__ = "plugin_state"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 _REQUIRED_COLUMNS: Final[dict[str, str]] = {
@@ -194,6 +208,8 @@ class PluginStore:
 
         if version == 0:
             await self._migrate_from_version_zero(connection)
+        elif version == 1:
+            await self._migrate_from_version_one(connection)
         else:
             await self._validate_current_schema(connection)
         await connection.execute(text("PRAGMA user_version=1"))
@@ -221,8 +237,13 @@ class PluginStore:
                         "WHERE status = 'received' AND assistant_text <> ''"
                     )
                 )
+        await self._create_plugin_state_table(connection)
         await self._validate_current_schema(connection)
-        await self._create_indexes(connection)
+
+    async def _migrate_from_version_one(self, connection) -> None:
+        await self._validate_source_schema(connection)
+        await self._create_plugin_state_table(connection)
+        await self._validate_current_schema(connection)
 
     @staticmethod
     def _validate_primary_key(rows) -> None:
@@ -231,8 +252,13 @@ class PluginStore:
             raise RuntimeError(
                 "Plugin database source_turns.id must be the primary key"
             )
-
     async def _validate_current_schema(self, connection) -> None:
+        await self._validate_source_schema(connection)
+        await self._validate_plugin_state_schema(connection)
+        await self._create_indexes(connection)
+
+    @staticmethod
+    async def _validate_source_schema(connection) -> None:
         table_info = await connection.execute(text("PRAGMA table_info(source_turns)"))
         rows = list(table_info.fetchall())
         columns = {str(row[1]) for row in rows}
@@ -241,7 +267,32 @@ class PluginStore:
         if missing:
             raise RuntimeError("Plugin database schema is missing required columns")
         self._validate_primary_key(rows)
-        await self._create_indexes(connection)
+            
+
+    @staticmethod
+    async def _create_plugin_state_table(connection) -> None:
+        await connection.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS plugin_state ("
+                '"key" TEXT PRIMARY KEY, '
+                "value_json TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL"
+                ")"
+            )
+        )
+
+    @staticmethod
+    async def _validate_plugin_state_schema(connection) -> None:
+        table_info = await connection.execute(text("PRAGMA table_info(plugin_state)"))
+        rows = table_info.fetchall()
+        columns = {str(row[1]) for row in rows}
+        missing = {"key", "value_json", "updated_at"} - columns
+        if missing:
+            raise RuntimeError("Plugin database is missing plugin_state columns")
+        primary_keys = {str(row[1]) for row in rows if int(row[5] or 0) == 1}
+        if primary_keys != {"key"}:
+            raise RuntimeError("Plugin state key is not the primary key")
+
 
     @staticmethod
     async def _create_indexes(connection) -> None:
@@ -277,3 +328,153 @@ class PluginStore:
                 "WHERE message_id <> ''"
             )
         )
+
+
+def _encode_state_node(value: Any) -> list[Any]:
+    if value is None:
+        return ["none", None]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", value]
+    if isinstance(value, float):
+        return ["float", value]
+    if isinstance(value, str):
+        return ["str", value]
+    if isinstance(value, bytes):
+        encoded = base64.b64encode(value).decode("ascii")
+        return ["bytes", encoded]
+    if isinstance(value, list):
+        return ["list", [_encode_state_node(item) for item in value]]
+    if isinstance(value, dict):
+        return [
+            "dict",
+            [
+                [_encode_state_node(key), _encode_state_node(item)]
+                for key, item in value.items()
+            ],
+        ]
+    raise TypeError(f"Unsupported plugin state value type: {type(value).__name__}")
+
+
+def _decode_state_node(node: Any) -> Any:
+    if not isinstance(node, list) or len(node) != 2 or not isinstance(node[0], str):
+        raise ValueError("Invalid plugin state value marker")
+
+    kind, payload = node
+    if kind == "none":
+        if payload is not None:
+            raise ValueError("Invalid plugin state None marker")
+        return None
+    if kind == "bool":
+        if not isinstance(payload, bool):
+            raise ValueError("Invalid plugin state bool marker")
+        return payload
+    if kind == "int":
+        if isinstance(payload, bool) or not isinstance(payload, int):
+            raise ValueError("Invalid plugin state int marker")
+        return payload
+    if kind == "float":
+        if isinstance(payload, bool) or not isinstance(payload, float):
+            raise ValueError("Invalid plugin state float marker")
+        return payload
+    if kind == "str":
+        if not isinstance(payload, str):
+            raise ValueError("Invalid plugin state str marker")
+        return payload
+    if kind == "bytes":
+        if not isinstance(payload, str):
+            raise ValueError("Invalid plugin state bytes marker")
+        try:
+            return base64.b64decode(payload.encode("ascii"), validate=True)
+        except (binascii.Error, UnicodeEncodeError) as exc:
+            raise ValueError("Invalid plugin state bytes encoding") from exc
+    if kind == "list":
+        if not isinstance(payload, list):
+            raise ValueError("Invalid plugin state list marker")
+        return [_decode_state_node(item) for item in payload]
+    if kind == "dict":
+        if not isinstance(payload, list):
+            raise ValueError("Invalid plugin state dict marker")
+        result: dict[Any, Any] = {}
+        for pair in payload:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("Invalid plugin state dict entry")
+            key = _decode_state_node(pair[0])
+            try:
+                result[key] = _decode_state_node(pair[1])
+            except TypeError as exc:
+                raise ValueError("Invalid plugin state dict key") from exc
+        return result
+    raise ValueError(f"Unknown plugin state value marker: {kind}")
+
+
+def _encode_state_value(value: Any) -> str:
+    document = {
+        _STATE_JSON_MARKER: _STATE_JSON_VERSION,
+        "value": _encode_state_node(value),
+    }
+    return json.dumps(
+        document, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    )
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {value}")
+
+
+def _decode_state_value(value_json: str) -> Any:
+    try:
+        document = json.loads(value_json, parse_constant=_reject_json_constant)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid plugin state JSON") from exc
+    if not isinstance(document, dict) or set(document) != {
+        _STATE_JSON_MARKER,
+        "value",
+    }:
+        raise ValueError("Invalid plugin state JSON envelope")
+    if document[_STATE_JSON_MARKER] != _STATE_JSON_VERSION:
+        raise ValueError("Unsupported plugin state JSON version")
+    return _decode_state_node(document["value"])
+
+
+class PluginStateStore:
+    """把插件业务状态保存到 PluginStore 的 plugin_state 表。"""
+
+    def __init__(self, store: PluginStore) -> None:
+        self.store = store
+
+    async def get(self, key: str, default: Any) -> Any:
+        async with self.store.get_session() as session:
+            row = await session.get(PluginState, key)
+        if row is None:
+            return default
+        return _decode_state_value(row.value_json)
+
+    async def put(self, key: str, value: Any) -> None:
+        value_json = _encode_state_value(value)
+        updated_at = datetime.now(timezone.utc).isoformat()
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    row = await session.get(PluginState, key)
+                    if row is None:
+                        session.add(
+                            PluginState(
+                                key=key,
+                                value_json=value_json,
+                                updated_at=updated_at,
+                            )
+                        )
+                    else:
+                        row.value_json = value_json
+                        row.updated_at = updated_at
+
+    async def delete(self, key: str) -> None:
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    row = await session.get(PluginState, key)
+                    if row is not None:
+                        await session.delete(row)
+

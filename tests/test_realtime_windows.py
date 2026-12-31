@@ -15,8 +15,9 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
-from astrbot.core.message.components import Plain
 from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
+from astrbot.core.message.components import Plain
+from astrbot_plugin_simple_long_memory.core.storage import PluginStateStore
 from astrbot_plugin_simple_long_memory.maintenance.extraction_journal import (
     JOURNAL_KV_KEY,
     ExtractionJournal,
@@ -901,6 +902,12 @@ class RealtimeWindowTests(RealStackTestCase):
             "(10,'webchat:FriendMessage:tester','2020-01-01','legacy-pending','pending'), "
             "(21,'webchat:FriendMessage:tester','2020-01-01','legacy-refusal','upstream_refused')"
         )
+        await self.plugin._initialize_archive()
+        self.addAsyncCleanup(self.plugin.terminate)
+        if self.plugin._archive_store is not None:
+            state_store = PluginStateStore(self.plugin._archive_store)
+            await state_store.delete(plugin_main.PLUGIN_STATE_MIGRATION_MARKER)
+            await state_store.delete(JOURNAL_KV_KEY)
         journal = ExtractionJournal(self.plugin.get_kv_data, self.plugin.put_kv_data)
         await journal.prepare([{"_extract_block": "old"}], {"old": [10]}, {}, "")
         await self.reload()
