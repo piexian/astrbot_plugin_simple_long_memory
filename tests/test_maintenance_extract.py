@@ -347,6 +347,17 @@ class RunnerExtractionTests(_ExtractionCase):
     async def extract(self, runner, *, dry_run=False):
         return await runner._run_extraction(dry_run=dry_run)
 
+    async def test_missing_source_id_rows_still_extract(self):
+        await _seed_turn(self.inbox, text="旧行没有原文 ID" * 30, minutes_ago=90)
+        self.server.set_decision_factory(_gate_script("approve"))
+        self.server.queue_chat(_reply(memories=[_proposal("旧行仍可提取")]))
+
+        manifest = await self.extract(self.runner())
+
+        self.assertTrue(manifest.parsed)
+        self.assertEqual(len(manifest.operations), 1)
+        self.assertEqual((await self.inbox.export_all())[0]["source_id"], None)
+
     async def test_gate_outcomes_drive_rows_and_split_long_blocks(self):
         # 字符上限把连续两轮切成两个块，闸门分别判定
         await _seed_turn(self.inbox, text="吵架无价值" * 240, minutes_ago=90)

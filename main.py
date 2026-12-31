@@ -1290,6 +1290,13 @@ class MemoryPlugin(
             :INBOX_USER_TEXT_MAX_CHARS
         ]
         brief = assistant_text.strip()[:INBOX_ASSISTANT_BRIEF_MAX_CHARS]
+        source_id = event.get_extra(SOURCE_ID_EXTRA, None)
+        if (
+            isinstance(source_id, bool)
+            or not isinstance(source_id, int)
+            or source_id <= 0
+        ):
+            source_id = None
         if len(user_text) < INBOX_MIN_USER_TEXT_CHARS or (
             len(user_text) < INBOX_LOW_INFO_USER_CHARS
             and len(brief) > INBOX_LOW_INFO_ASSISTANT_CHARS
@@ -1312,6 +1319,7 @@ class MemoryPlugin(
             created_at=datetime.fromtimestamp(
                 event.created_at, timezone.utc
             ).isoformat(),
+            source_id=source_id,
         )
         row_id = await inbox.append(record, snapshot=snapshot, nightly=nightly)
         if row_id is None or not interval:

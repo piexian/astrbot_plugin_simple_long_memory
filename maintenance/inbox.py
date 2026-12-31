@@ -44,6 +44,7 @@ STATUS_UPSTREAM_REFUSED = "upstream_refused"
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS maintenance_inbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER,
     umo TEXT NOT NULL,
     platform_id TEXT NOT NULL DEFAULT '',
     session_type TEXT NOT NULL DEFAULT '',
@@ -94,6 +95,7 @@ class InboxRecord:
     user_text: str
     assistant_brief: str
     created_at: str = ""
+    source_id: int | None = None
 
 
 @dataclass
@@ -116,6 +118,7 @@ class ConversationBlock:
     user_chars: int = 0
     truncated: bool = False
     realtime_extracted: bool = False
+    source_ids: list[int | None] = field(default_factory=list)  # 与 row_ids 按位置对应
 
     @property
     def key(self) -> str:
@@ -128,6 +131,7 @@ class _InboxRow:
     """一行缓冲记录的内存表示。"""
 
     id: int
+    source_id: int | None
     umo: str
     platform_id: str
     session_type: str
@@ -208,6 +212,15 @@ class MaintenanceInbox:
                 from sqlalchemy import text as sa_text
 
                 await session.execute(sa_text(_CREATE_TABLE_SQL))
+                columns = await session.execute(
+                    sa_text("PRAGMA table_info(maintenance_inbox)")
+                )
+                if "source_id" not in {row.name for row in columns}:
+                    await session.execute(
+                        sa_text(
+                            "ALTER TABLE maintenance_inbox ADD COLUMN source_id INTEGER"
+                        )
+                    )
                 await ensure_realtime_columns(session)
                 await session.execute(sa_text(_CREATE_ROTATION_SQL))
                 await session.execute(sa_text(_CREATE_PENDING_INDEX_SQL))
@@ -229,6 +242,7 @@ class MaintenanceInbox:
             return None
         created_at = record.created_at or datetime.now(timezone.utc).isoformat()
         params = {
+            "source_id": record.source_id,
             "umo": record.umo,
             "platform_id": record.platform_id,
             "session_type": record.session_type,
@@ -255,11 +269,11 @@ class MaintenanceInbox:
                 result = await session.execute(
                     sa_text(
                         "INSERT INTO maintenance_inbox ("
-                        "umo, platform_id, session_type, session_id, "
+                        "source_id, umo, platform_id, session_type, session_id, "
                         "conversation_id, sender_id, sender_name, "
                         "user_text, assistant_brief, created_at, status, realtime_snapshot"
                         ") VALUES ("
-                        ":umo, :platform_id, :session_type, :session_id, "
+                        ":source_id, :umo, :platform_id, :session_type, :session_id, "
                         ":conversation_id, :sender_id, :sender_name, "
                         ":user_text, :assistant_brief, :created_at, :status, :snapshot"
                         ")"
@@ -582,7 +596,7 @@ class MaintenanceInbox:
                 rows = (
                     await session.execute(
                         sa_text(
-                            "SELECT id, umo, platform_id, session_type, session_id, "
+                            "SELECT id, source_id, umo, platform_id, session_type, session_id, "
                             "conversation_id, sender_id, sender_name, user_text, "
                             "assistant_brief, created_at, realtime_extracted, "
                             "retry_count FROM maintenance_inbox "
@@ -602,6 +616,9 @@ class MaintenanceInbox:
                 recent = [
                     _InboxRow(
                         id=int(row.id),
+                        source_id=(
+                            int(row.source_id) if row.source_id is not None else None
+                        ),
                         umo=str(row.umo),
                         platform_id=str(row.platform_id),
                         session_type=str(row.session_type),
@@ -656,7 +673,7 @@ class MaintenanceInbox:
                 rows = (
                     await session.execute(
                         sa_text(
-                            "SELECT id, umo, platform_id, session_type, session_id, "
+                            "SELECT id, source_id, umo, platform_id, session_type, session_id, "
                             "conversation_id, sender_id, sender_name, user_text, "
                             "assistant_brief, created_at, realtime_extracted, "
                             "retry_count, COALESCE(r.last_row_id, 0) AS last_served_id "
@@ -675,6 +692,9 @@ class MaintenanceInbox:
                 return [
                     _InboxRow(
                         id=int(row.id),
+                        source_id=(
+                            int(row.source_id) if row.source_id is not None else None
+                        ),
                         umo=str(row.umo),
                         platform_id=str(row.platform_id),
                         session_type=str(row.session_type),
@@ -744,6 +764,7 @@ class MaintenanceInbox:
             first_id=rows[0].id,
             last_id=rows[-1].id,
             row_ids=[row.id for row in rows],
+            source_ids=[row.source_id for row in rows],
             sender_ids=sender_ids,
             user_chars=sum(len(row.user_text) for row in rows),
             truncated=False,
@@ -761,7 +782,7 @@ class MaintenanceInbox:
                 rows = (
                     await session.execute(
                         sa_text(
-                            "SELECT id, umo, platform_id, session_type, session_id, "
+                            "SELECT id, source_id, umo, platform_id, session_type, session_id, "
                             "conversation_id, sender_id, sender_name, user_text, "
                             "assistant_brief, created_at, status, "
                             "realtime_extracted, retry_count, realtime_snapshot, realtime_batch, "
@@ -792,12 +813,12 @@ class MaintenanceInbox:
                     await session.execute(
                         sa_text(
                             "INSERT INTO maintenance_inbox "
-                            "(id, umo, platform_id, session_type, session_id, "
+                            "(id, source_id, umo, platform_id, session_type, session_id, "
                             " conversation_id, sender_id, sender_name, user_text, "
                             " assistant_brief, created_at, status, "
                             " realtime_extracted, retry_count, realtime_snapshot, realtime_batch, "
                             " realtime_attempts, realtime_plan) "
-                            "VALUES (:id, :umo, :platform_id, :session_type, :session_id, "
+                            "VALUES (:id, :source_id, :umo, :platform_id, :session_type, :session_id, "
                             ":conversation_id, :sender_id, :sender_name, :user_text, "
                             ":assistant_brief, :created_at, :status, "
                             ":realtime_extracted, :retry_count, :realtime_snapshot, :realtime_batch, "
@@ -805,6 +826,7 @@ class MaintenanceInbox:
                         ),
                         {
                             "id": None,
+                            "source_id": None,
                             **dict.fromkeys(REALTIME_COLUMNS),
                             "realtime_attempts": 0,
                             **rec,
