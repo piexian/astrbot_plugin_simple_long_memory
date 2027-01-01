@@ -40,6 +40,7 @@ from astrbot_plugin_simple_long_memory.maintenance.memory_gate import (
     GATE_HEADS,
 )
 from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
+from astrbot_plugin_simple_long_memory.maintenance.summary import L3_PERSONA_LAYER
 from real_stack import (
     PLUGIN_DECISION_PROVIDER_ID,
     MemoryPlugin,
@@ -370,6 +371,177 @@ class SummaryGenerationTests(_ExtractionCase):
         self.assertEqual(
             await LayerSummaryStore(self.source_store.store).list(layer="l2_scene"),
             [],
+        )
+
+
+class PersonaSummaryGenerationTests(_ExtractionCase):
+    async def asyncSetUp(self):
+        await self.start_extraction(
+            with_decision=False,
+            maintenance_extract_enabled=False,
+        )
+        self.source_store = await self.enable_source_links()
+
+    async def _store_personal_l1(
+        self, *, owner_sender_id: str, label: str
+    ) -> tuple[str, int, str]:
+        umo = "qq:FriendMessage:u1"
+        async with self.source_store.store.get_session() as session:
+            async with session.begin():
+                row = SourceTurn(
+                    umo=umo,
+                    bot_id="bot",
+                    platform_id="qq",
+                    sender_id=owner_sender_id,
+                    message_id=f"persona-message-{label}",
+                    conversation_id="c1",
+                    user_text=f"画像原文 {label}",
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
+                session.add(row)
+                await session.flush()
+                source_id = row.id
+        event = real_message_event(umo=umo, sender_id="u1")
+        uri = await self.mgr.store_memory(
+            event,
+            f"个人画像内容 {label}",
+            "facts",
+            owner_sender_id=owner_sender_id,
+            allowed_sender_ids=[owner_sender_id],
+            extra_metadata={
+                "extraction_id": f"persona-extract-{label}",
+                "source_conversation_id": "c1",
+            },
+            source_ids=[source_id],
+        )
+        return uri, source_id, f"qq_{owner_sender_id}"
+
+    async def test_persona_owner_isolation_and_successful_update(self):
+        records = [
+            await self._store_personal_l1(owner_sender_id="u1", label="owner-one"),
+            await self._store_personal_l1(owner_sender_id="u2", label="owner-two"),
+        ]
+        self.server.queue_chat(
+            json.dumps({"summary": "画像一"}, ensure_ascii=False),
+            json.dumps({"summary": "画像二"}, ensure_ascii=False),
+        )
+        runner = self.runner(
+            maintenance_persona_summaries_enabled=True,
+            maintenance_max_llm_calls=2,
+        )
+        report = await runner.run_cycle(stage="summary")
+        persona = report.summary_result["persona"]
+        self.assertEqual(report.errors, [])
+        self.assertEqual(persona["generated"], 2)
+
+        summaries = LayerSummaryStore(self.source_store.store)
+        rows = await summaries.list(layer=L3_PERSONA_LAYER)
+        self.assertEqual(
+            {row["subject_key"] for row in rows}, {records[0][2], records[1][2]}
+        )
+        by_owner = {row["subject_key"]: row for row in rows}
+        self.assertEqual(
+            json.loads(by_owner[records[0][2]]["source_ids_json"]), [records[0][1]]
+        )
+        self.assertEqual(by_owner[records[0][2]]["scope"], "personal")
+        self.assertEqual(by_owner[records[0][2]]["owner_id"], records[0][2])
+
+        prompts = [
+            json.dumps(entry["messages"], ensure_ascii=False)
+            for entry in self.server.request_log
+            if entry["kind"] == "chat"
+        ]
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(
+            any(
+                "owner-one" in prompt and "owner-two" not in prompt
+                for prompt in prompts
+            )
+        )
+        self.assertTrue(
+            any(
+                "owner-two" in prompt and "owner-one" not in prompt
+                for prompt in prompts
+            )
+        )
+
+        self.server.queue_chat(
+            json.dumps({"summary": "更新画像一"}, ensure_ascii=False),
+            json.dumps({"summary": "更新画像二"}, ensure_ascii=False),
+        )
+        await runner.run_cycle(stage="summary")
+        updated = {
+            row["subject_key"]: row for row in await summaries.list(L3_PERSONA_LAYER)
+        }
+        self.assertEqual(
+            {owner: row["version"] for owner, row in updated.items()},
+            {records[0][2]: 2, records[1][2]: 2},
+        )
+
+    async def test_disabled_persona_does_not_call_model(self):
+        await self._store_personal_l1(owner_sender_id="u1", label="disabled")
+        self.server.request_log.clear()
+        report = await self.runner(
+            maintenance_persona_summaries_enabled=False,
+        ).run_cycle(stage="summary")
+        self.assertFalse(report.summary_result["persona"]["enabled"])
+        self.assertFalse(report.summary_result["persona"]["called"])
+        self.assertEqual(self.server.request_log, [])
+
+    async def test_persona_dry_run_does_not_write(self):
+        await self._store_personal_l1(owner_sender_id="u1", label="dry-run")
+        self.server.queue_chat(json.dumps({"summary": "dry run 画像"}))
+        report = await self.runner(
+            maintenance_persona_summaries_enabled=True,
+        ).run_cycle(stage="summary", dry_run=True)
+        self.assertEqual(report.summary_result["persona"]["generated"], 1)
+        self.assertEqual(
+            await LayerSummaryStore(self.source_store.store).list(
+                layer=L3_PERSONA_LAYER
+            ),
+            [],
+        )
+
+    async def test_persona_failure_preserves_previous_version(self):
+        await self._store_personal_l1(owner_sender_id="u1", label="failure")
+        runner = self.runner(
+            maintenance_persona_summaries_enabled=True,
+            maintenance_max_llm_calls=1,
+        )
+        self.server.queue_chat(json.dumps({"summary": "初始画像"}))
+        await runner.run_cycle(stage="summary")
+        summaries = LayerSummaryStore(self.source_store.store)
+        before = await summaries.get(L3_PERSONA_LAYER, "qq_u1")
+        self.assertIsNotNone(before)
+
+        self.server.queue_chat("not json")
+        report = await runner.run_cycle(stage="summary")
+        after = await summaries.get(L3_PERSONA_LAYER, "qq_u1")
+        self.assertEqual(report.summary_result["persona"]["failed"], 1)
+        self.assertEqual(after["version"], before["version"])
+        self.assertEqual(after["summary"], before["summary"])
+
+    async def test_persona_source_deletion_removes_old_image_without_regeneration(self):
+        uri, _, _ = await self._store_personal_l1(
+            owner_sender_id="u1", label="deleted-source"
+        )
+        runner = self.runner(
+            maintenance_persona_summaries_enabled=True,
+            maintenance_max_llm_calls=1,
+        )
+        self.server.queue_chat(json.dumps({"summary": "待删除画像"}))
+        await runner.run_cycle(stage="summary")
+        summaries = LayerSummaryStore(self.source_store.store)
+        self.assertIsNotNone(await summaries.get(L3_PERSONA_LAYER, "qq_u1"))
+        chat_count = sum(entry["kind"] == "chat" for entry in self.server.request_log)
+
+        await self.source_store.delete_links(uri)
+        report = await runner.run_cycle(stage="summary")
+        self.assertEqual(report.summary_result["persona"]["deleted"], 1)
+        self.assertIsNone(await summaries.get(L3_PERSONA_LAYER, "qq_u1"))
+        self.assertEqual(
+            sum(entry["kind"] == "chat" for entry in self.server.request_log),
+            chat_count,
         )
 
 

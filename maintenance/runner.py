@@ -53,7 +53,7 @@ from .memory_gate import (
 )
 from .persona import PersonaSummaryProvider
 from .refusals import RefusedCandidates
-from .summary import SummaryGenerator
+from .summary import PersonaSummaryGenerator, SummaryGenerator
 from .verifier import MaintenanceVerifier, VerificationTask
 
 VALID_RUN_STAGES = frozenset(
@@ -251,14 +251,19 @@ class MaintenanceRunner:
             )
         return self._verifier
 
-    def _get_summary_generator(self) -> SummaryGenerator | None:
-        """按当前插件来源存储懒加载 L2 摘要生成器。"""
+    def _get_summary_store(self) -> LayerSummaryStore | None:
+        """按当前插件来源存储懒加载分层摘要存储。"""
         summary_store = self._summary_store
         if summary_store is None:
             source_store = getattr(self._memory_mgr, "_source_store", None)
             plugin_store = getattr(source_store, "store", None)
             if plugin_store is not None:
                 summary_store = LayerSummaryStore(plugin_store)
+        return summary_store
+
+    def _get_summary_generator(self) -> SummaryGenerator | None:
+        """按当前插件来源存储懒加载 L2 场景摘要生成器。"""
+        summary_store = self._get_summary_store()
         if summary_store is None:
             return None
         return SummaryGenerator(
@@ -268,11 +273,23 @@ class MaintenanceRunner:
             summary_store=summary_store,
         )
 
-    async def _run_summary(self, *, dry_run: bool) -> dict[str, Any]:
-        """执行 L2 摘要阶段；未配置独立存储时不调用模型。"""
-        if not self._config.get("maintenance_summaries_enabled", False):
+    def _get_persona_summary_generator(self) -> PersonaSummaryGenerator | None:
+        """按当前插件来源存储懒加载 L3 个人画像生成器。"""
+        summary_store = self._get_summary_store()
+        if summary_store is None:
+            return None
+        return PersonaSummaryGenerator(
+            memory_mgr=self._memory_mgr,
+            llm=self._llm,
+            config=self._config,
+            summary_store=summary_store,
+        )
+
+    async def _run_persona_summary(self, *, dry_run: bool) -> dict[str, Any]:
+        """执行 L3 个人画像阶段；未配置独立存储时不调用模型。"""
+        if not self._config.get("maintenance_persona_summaries_enabled", False):
             return {"enabled": False, "dry_run": dry_run, "called": False}
-        generator = self._get_summary_generator()
+        generator = self._get_persona_summary_generator()
         if generator is None:
             return {
                 "enabled": True,
@@ -281,6 +298,28 @@ class MaintenanceRunner:
                 "error": "summary store unavailable",
             }
         return await generator.generate(dry_run=dry_run)
+
+    async def _run_summary(self, *, dry_run: bool) -> dict[str, Any]:
+        """按顺序执行 L2 场景摘要和 L3 个人画像。"""
+        if not self._config.get("maintenance_summaries_enabled", False):
+            result: dict[str, Any] = {
+                "enabled": False,
+                "dry_run": dry_run,
+                "called": False,
+            }
+        else:
+            generator = self._get_summary_generator()
+            if generator is None:
+                result = {
+                    "enabled": True,
+                    "dry_run": dry_run,
+                    "called": False,
+                    "error": "summary store unavailable",
+                }
+            else:
+                result = await generator.generate(dry_run=dry_run)
+        result["persona"] = await self._run_persona_summary(dry_run=dry_run)
+        return result
 
     async def _run_verifications(
         self, tasks: list[VerificationTask]

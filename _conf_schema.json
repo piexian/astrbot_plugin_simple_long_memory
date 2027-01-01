@@ -485,6 +485,43 @@
         },
         "hint": "成功生成的 L2 场景摘要过期时间"
       },
+      "persona_summaries_enabled": {
+        "description": "启用 L3 个人画像",
+        "type": "bool",
+        "default": false,
+        "condition": {
+          "enabled": true
+        },
+        "hint": "按 owner_user_id 汇总有效 personal L1 记忆；关闭时不调用模型"
+      },
+      "persona_summary_max_items": {
+        "description": "每个个人画像最多取的 L1 条数",
+        "type": "int",
+        "default": 20,
+        "slider": {
+          "min": 1,
+          "max": 200,
+          "step": 1
+        },
+        "condition": {
+          "enabled": true
+        },
+        "hint": "每个 owner_user_id 分组最多送入模型的 L1 记忆条数"
+      },
+      "persona_summary_max_chars": {
+        "description": "个人画像输入最大字符数",
+        "type": "int",
+        "default": 6000,
+        "slider": {
+          "min": 100,
+          "max": 20000,
+          "step": 100
+        },
+        "condition": {
+          "enabled": true
+        },
+        "hint": "每个个人画像拼接的 L1 内容字符上限"
+      },
       "extract": {
         "description": "对话提取",
         "type": "object",
