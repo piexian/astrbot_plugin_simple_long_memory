@@ -24,6 +24,8 @@ UMOInfo = plugin_main.UMOInfo
 
 GROUP_UMO = "qq:GroupMessage:g1"
 OTHER_GROUP_UMO = "qq:GroupMessage:g2"
+SL_GROUP_UMO = "sl:GroupMessage:805828736"
+QQ_V2_GROUP_UMO = "qq_v2:GroupMessage:805828736"
 PRIVATE_UMO = "qq:FriendMessage:bob"
 
 
@@ -78,6 +80,39 @@ class SharingConfigTests(RealStackTestCase):
 
         stranger = real_message_event(umo="qq:private:u9", sender_id="u9")
         self.assertFalse(self.mgr._is_memory_visible(stranger, docs[0]))
+
+    async def test_group_recall_rejects_cross_platform_group_memory(self):
+        qq_v2_memory = _memory(
+            uri="facts://qq-v2-group",
+            scope="group",
+            owner="qq_v2_bob",
+            umo=QQ_V2_GROUP_UMO,
+            domain="facts",
+        )
+        sl_memory = _memory(
+            uri="facts://sl-group",
+            scope="group",
+            owner="sl_bob",
+            umo=SL_GROUP_UMO,
+            domain="facts",
+        )
+        await self.start_stack(
+            with_decision=False,
+            config=build_flat_config_view(
+                {"sharing": {"share_group_across_groups": True}}
+            ),
+            memories=[
+                ("qq-v2-group", "喜欢咖啡 coffee", qq_v2_memory["metadata"]),
+                ("sl-group", "喜欢咖啡 coffee", sl_memory["metadata"]),
+            ],
+        )
+
+        event = _group_event(SL_GROUP_UMO)
+        recalled = await self.mgr.recall_memories(event, "咖啡", top_k=5)
+
+        uris = {memory["metadata"]["uri"] for memory in recalled}
+        self.assertIn("facts://sl-group", uris)
+        self.assertNotIn("facts://qq-v2-group", uris)
 
 
 def _policy_manager(**config):

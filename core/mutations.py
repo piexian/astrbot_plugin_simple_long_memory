@@ -162,6 +162,10 @@ class MemoryClearResult:
 class MutationMixin:
     """记忆写入、更新、删除与统计。"""
 
+    def set_source_store(self, source_store: Any | None) -> None:
+        """注入可选的原文来源存储。"""
+        self._source_store = source_store
+
     if TYPE_CHECKING:
         config: dict[str, Any]
         _kb_helper: KBHelper | None
@@ -173,6 +177,7 @@ class MutationMixin:
         _rebuild_lock: asyncio.Lock
         _rebuild_finished: asyncio.Event
         _direct_writes_idle: asyncio.Event
+        _source_store: Any
         _pending_writes: list[dict[str, Any]]
         _pending_writes_lock: asyncio.Lock
         _rebuilding: bool
@@ -440,6 +445,84 @@ class MutationMixin:
         )
         return docs[0] if docs else None
 
+    async def link_memory_sources(
+        self,
+        memory_uri: str,
+        source_ids: list[int] | tuple[int, ...] | set[int] | None,
+        *,
+        memory_version: int | None = None,
+        relation: str = "source_turn",
+    ) -> bool:
+        """幂等追加记忆版本的原文来源；未注入来源存储时保持旧调用兼容。"""
+        source_store = getattr(self, "_source_store", None)
+        if source_store is None:
+            return True
+        normalized_ids = list(
+            dict.fromkeys(
+                int(source_id)
+                for source_id in (source_ids or [])
+                if not isinstance(source_id, bool)
+                and isinstance(source_id, int)
+                and source_id > 0
+            )
+        )
+        if not normalized_ids:
+            return True
+        if memory_version is None:
+            docs = await self.vec_db.document_storage.get_documents(
+                metadata_filters={"uri": memory_uri, "is_memory_record": True},
+                limit=1,
+            )
+            if not docs:
+                raise RuntimeError("memory source target does not exist")
+            metadata = _safe_parse_metadata(docs[0].get("metadata", {}))
+            memory_version = int(metadata.get("version", 1))
+        for source_id in normalized_ids:
+            linked = await source_store.link(
+                memory_uri,
+                source_id,
+                memory_version=memory_version,
+                relation=relation,
+            )
+            if linked is False:
+                raise RuntimeError("memory source link failed")
+        return True
+
+    async def copy_memory_source_links(
+        self,
+        source_uri: str,
+        target_uri: str,
+        *,
+        source_version: int | None = None,
+        target_version: int = 1,
+        relation: str | None = None,
+    ) -> bool:
+        """复制来源关系到新记忆版本，保留原 URI 的历史版本关系。"""
+        source_store = getattr(self, "_source_store", None)
+        if source_store is None:
+            return True
+        copied = await source_store.copy_links(
+            source_uri,
+            target_uri,
+            source_version=source_version,
+            target_version=target_version,
+            relation=relation,
+        )
+        if copied is False:
+            raise RuntimeError("memory source link copy failed")
+        return True
+
+    async def delete_memory_source_links(
+        self, memory_uri: str | list[str], memory_version: int | None = None
+    ) -> int:
+        """删除物理删除记忆后不再需要的来源关系。"""
+        source_store = getattr(self, "_source_store", None)
+        if source_store is None:
+            return 0
+        return await source_store.delete_links(
+            memory_uri, memory_version=memory_version
+        )
+
     @staticmethod
     def _owner_identity(metadata: dict[str, Any]) -> tuple[str, set[str]]:
         """返回主归属和完整归属者集合"""
@@ -619,6 +702,7 @@ class MutationMixin:
         owner_sender_ids: list[str] | None = None,
         extra_metadata: dict[str, Any] | None = None,
         allowed_sender_ids: list[str] | None = None,
+        source_ids: list[int] | tuple[int, ...] | set[int] | None = None,
         *,
         deduplicate: bool = False,
     ) -> str:
@@ -695,6 +779,7 @@ class MutationMixin:
                 extraction_id, event.unified_msg_origin, memory_scope, owner_user_ids
             )
             if recovered is not None:
+                await self.link_memory_sources(recovered, source_ids)
                 return recovered
         if deduplicate:
             duplicate = await self.find_scoped_duplicate(
@@ -708,6 +793,7 @@ class MutationMixin:
                 else [],
             )
             if duplicate:
+                await self.link_memory_sources(duplicate, source_ids)
                 return duplicate
 
         logger.debug(
@@ -802,6 +888,12 @@ class MutationMixin:
                     existing, metadata, content, kb_helper.kb.kb_id
                 ):
                     logger.debug(f"[简单长期记忆] 内容重复，跳过写入: {uri}")
+                    existing_meta = _safe_parse_metadata(existing.get("metadata", {}))
+                    await self.link_memory_sources(
+                        uri,
+                        source_ids,
+                        memory_version=int(existing_meta.get("version", 1)),
+                    )
                     return uri
                 if existing:
                     uri = str(MemoryURI.generate(domain))
@@ -823,6 +915,9 @@ class MutationMixin:
                     content=formatted_content,
                     metadata=metadata,
                     id=doc_id,
+                )
+                await self.link_memory_sources(
+                    uri, source_ids, memory_version=int(metadata["version"])
                 )
                 logger.debug(
                     "[简单长期记忆] 存储向量完成: uri=%s, doc_id=%s, kb_id=%s, "
@@ -937,6 +1032,7 @@ class MutationMixin:
         *,
         keep_uri: bool = False,
         metadata_updates: dict[str, Any] | None = None,
+        source_ids: list[int] | tuple[int, ...] | set[int] | None = None,
     ) -> str:
         """替换记忆内容，在旧 URI 锁内校验快照后再执行；keep_uri 时保留原 URI 与关联边。"""
         old_uri = str(old_metadata.get("uri") or "")
@@ -954,6 +1050,7 @@ class MutationMixin:
                 updated_by,
                 keep_uri=keep_uri,
                 metadata_updates=updates,
+                source_ids=source_ids,
             )
 
     @asynccontextmanager
@@ -980,6 +1077,7 @@ class MutationMixin:
         *,
         keep_uri: bool = False,
         metadata_updates: dict[str, Any] | None = None,
+        source_ids: list[int] | tuple[int, ...] | set[int] | None = None,
     ) -> str:
         """替换记忆内容，完整保留原始租户/作用域/归属元数据。
 
@@ -1068,6 +1166,15 @@ class MutationMixin:
                     metadata=new_metadata,
                     id=new_doc_id,
                 )
+        await self.copy_memory_source_links(
+            old_uri,
+            new_uri,
+            source_version=int(old_metadata.get("version", 1)),
+            target_version=int(new_metadata["version"]),
+        )
+        await self.link_memory_sources(
+            new_uri, source_ids, memory_version=int(new_metadata["version"])
+        )
         logger.debug(
             "[简单长期记忆] 替换新向量写入完成: new_uri=%s, new_doc_id=%s",
             new_uri,
@@ -1809,6 +1916,12 @@ class MutationMixin:
         from sqlalchemy import text as sa_text
 
         async with self._direct_write_guard(), self._uri_lock(uri):
+            await self.copy_memory_source_links(
+                uri,
+                uri,
+                source_version=expected_version,
+                target_version=expected_version + 1,
+            )
             async with (
                 self.vec_db.document_storage.get_session() as session,
                 session.begin(),
@@ -2099,6 +2212,8 @@ class MutationMixin:
                 uri,
                 len(uris),
             )
+        if uris:
+            await self.delete_memory_source_links(uris)
         logger.info(f"[简单长期记忆] 删除记忆: {uri}, 实际删除 {deleted} 条")
         return deleted
 
@@ -2389,6 +2504,12 @@ class MutationMixin:
                 metadata=old_meta,
                 id=new_doc_id,
             )
+            await self.copy_memory_source_links(
+                uri,
+                uri,
+                source_version=int(old_meta["version"]) - 1,
+                target_version=int(old_meta["version"]),
+            )
 
             # 插入成功后同步 KBDocument（注册新 ID，注销旧 ID）
             old_doc_id = doc.get("doc_id", "")
@@ -2445,8 +2566,10 @@ class MutationMixin:
             return {"merged_uri": "", "deprecated_count": 0, "success": False}
 
         await self.ensure_kb_ready()
+        new_uri = ""
         try:
             # 0. 预验证：所有源必须存在且未 deprecated，否则不做任何修改
+            source_metas: list[dict[str, Any]] = []
             for pre_uri in source_uris:
                 pre_docs = await self.vec_db.document_storage.get_documents(
                     metadata_filters={
@@ -2461,6 +2584,9 @@ class MutationMixin:
                         f"[简单长期记忆] 合并预验证失败: {pre_uri} 不存在或已 deprecated"
                     )
                     return {"merged_uri": "", "deprecated_count": 0, "success": False}
+                source_metas.append(
+                    _safe_parse_metadata(pre_docs[0].get("metadata", {}))
+                )
 
             # 1. 新建合并后的记忆（使用第一条旧记忆的 metadata 作为模板）
             first_doc = await self.vec_db.document_storage.get_documents(
@@ -2485,14 +2611,28 @@ class MutationMixin:
                 "curated_at": datetime.now(timezone.utc).isoformat(),
                 "curated_by": created_by,
                 "created_by": created_by,
+                "version": 1,
                 "deprecated": False,
                 "merged_from": source_uris,
                 "merged_reason": reason,
             }
             # 合并结果不能把首条记忆的分支当成共同来源。
             new_metadata.pop("source_conversation_id", None)
+            source_umos = {
+                str(meta.get("umo") or "")
+                for meta in source_metas
+                if str(meta.get("umo") or "")
+            }
+            if len(source_umos) > 1:
+                new_metadata["umo"] = ""
+                new_metadata["session_id"] = ""
+                new_metadata["owner_session_id"] = ""
 
             # 写入新记忆（通过 vec_db.insert 自动生成 embedding）
+            for source_uri in source_uris:
+                await self.copy_memory_source_links(
+                    source_uri, new_uri, target_version=1
+                )
             new_doc_id = str(uuid.uuid4())
             new_metadata["kb_doc_id"] = new_doc_id
             new_metadata["is_memory_record"] = True
@@ -2601,6 +2741,10 @@ class MutationMixin:
                         await self._link_manager.delete_links_for_uris([new_uri])
                     except Exception:
                         pass
+                try:
+                    await self.delete_memory_source_links(new_uri)
+                except Exception:
+                    pass
                 return {
                     "merged_uri": "",
                     "deprecated_count": 0,
@@ -2618,6 +2762,11 @@ class MutationMixin:
             }
 
         except Exception as e:
+            if new_uri:
+                try:
+                    await self.delete_memory_source_links(new_uri)
+                except Exception:
+                    pass
             logger.error(f"[简单长期记忆] 合并记忆失败: {e}")
             return {"merged_uri": "", "deprecated_count": 0, "success": False}
 

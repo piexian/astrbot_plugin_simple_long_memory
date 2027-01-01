@@ -206,6 +206,7 @@ class LLMToolMixin:
             memories,
             timezone_name=self._get_display_timezone(event.unified_msg_origin),
             viewer_user_id=self._get_viewer_user_id(event),
+            viewer_umo=event.unified_msg_origin,
         )
         return f"<user_history_info>\n{result}\n</user_history_info>"
 
@@ -373,7 +374,10 @@ class LLMToolMixin:
     def _check_admin_tool_access(self, event: AstrMessageEvent) -> str | None:
         """统一校验管理工具开关、管理员权限与插件初始化。"""
         if self.config.get("enable_admin_tools") is not True:
-            return "Error: administrator memory tools are disabled in plugin config"
+            return (
+                "Error: administrator memory management tools are disabled in plugin config; "
+                "no memory was changed; ordinary memory_forget and /memory forget command are separate paths"
+            )
         if not event.is_admin():
             return "Error: only administrators can use memory admin tools"
         if err := _ensure_initialized(self.memory_mgr):
@@ -533,6 +537,7 @@ class LLMToolMixin:
                 memories,
                 timezone_name=self._get_display_timezone(event.unified_msg_origin),
                 viewer_user_id=self._get_viewer_user_id(event),
+                viewer_umo=event.unified_msg_origin,
             )
             return (
                 "<administrator_memory_management_results>\n"

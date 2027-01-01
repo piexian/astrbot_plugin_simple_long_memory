@@ -35,7 +35,7 @@ from .core.protocol import (
     validate_owner_ids,
 )
 from .core.recall import bound_query, query_max_chars, recall_timeout
-from .core.storage import PluginStateStore, PluginStore
+from .core.storage import MemorySourceStore, PluginStateStore, PluginStore
 from .handlers.archive_capture import ArchiveCaptureMixin
 from .handlers.button_actions import ButtonActionMixin
 from .handlers.chatui_actions import ChatUIActionMixin
@@ -591,6 +591,7 @@ class MemoryPlugin(
         self._pending_event_snapshots_fallback: list[tuple[Any, dict[str, str]]] = []
         self._scheduler: MaintenanceScheduler | None = None
         self._archive_store: PluginStore | None = None
+        self._source_store: MemorySourceStore | None = None
         self._state_store: PluginStateStore | None = None
         self._archive: MessageArchive | None = None
         self._archive_agent_events: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -688,6 +689,7 @@ class MemoryPlugin(
                 kv_get=self.get_kv_data,
                 kv_delete=self.delete_kv_data,
             )
+            self.memory_mgr.set_source_store(self._source_store)
             self.memory_mgr.initialize()
         except Exception as e:
             logger.error(f"[简单长期记忆] 配置校验失败: {e}")
@@ -828,6 +830,9 @@ class MemoryPlugin(
             )
             await store.initialize()
             self._archive_store = store
+            self._source_store = MemorySourceStore(store)
+            if self.memory_mgr is not None:
+                self.memory_mgr.set_source_store(self._source_store)
             await self._initialize_state_store(store)
             self._archive = MessageArchive(store)
             retention_days = _read_retention_days(
@@ -877,6 +882,9 @@ class MemoryPlugin(
         self._archive_agent_events.clear()
         self._archive_agent_event_counts.clear()
         self._state_store = None
+        if self.memory_mgr is not None:
+            self.memory_mgr.set_source_store(None)
+        self._source_store = None
         archive_store = self._archive_store
         self._archive_store = None
         self._archive = None
@@ -1255,6 +1263,7 @@ class MemoryPlugin(
                     memories,
                     timezone_name=self._get_display_timezone(event.unified_msg_origin),
                     viewer_user_id=self._get_viewer_user_id(event),
+                    viewer_umo=event.unified_msg_origin,
                 )
             injection_content = "\n".join(
                 part for part in (safe_memory_context, contact_summary) if part
@@ -1609,7 +1618,11 @@ class MemoryPlugin(
                 )
                 plan = {
                     "gate": [
-                        {**mem, "extraction_id": f"realtime:{batch.key}:{i}"}
+                        {
+                            **mem,
+                            "extraction_id": f"realtime:{batch.key}:{i}",
+                            "_source_ids": list(batch.source_ids),
+                        }
                         for i, mem in enumerate(memories)
                     ],
                     "store": [],
@@ -1636,7 +1649,11 @@ class MemoryPlugin(
             source = _MaintenanceEvent(batch.umo, batch.snapshots[-1]["sender_id"])
             while plan["store"]:
                 await self._store_realtime_candidate(
-                    source, senders, plan["store"][0], batch.conversation_id
+                    source,
+                    senders,
+                    plan["store"][0],
+                    batch.conversation_id,
+                    batch.source_ids,
                 )
                 plan["store"].pop(0)
                 await windows.save_plan(batch.key, plan)
@@ -1686,6 +1703,7 @@ class MemoryPlugin(
         senders: list[str],
         mem: dict,
         conversation_id: str,
+        batch_source_ids: list[int | None] | None = None,
     ) -> None:
         scope = mem["scope"]
         owners = []
@@ -1714,6 +1732,7 @@ class MemoryPlugin(
                 "extraction_id": mem["extraction_id"],
                 "source_conversation_id": conversation_id,
             },
+            source_ids=mem.get("_source_ids", batch_source_ids),
             deduplicate=True,
         )
 

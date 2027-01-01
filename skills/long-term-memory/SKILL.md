@@ -16,6 +16,18 @@ version: 1.0
 | `memory_store` | Save important info | `content`: text, `memory_type`: type, `disclosure`: recall trigger |
 | `memory_forget` | Delete a memory | `uri`: memory URI |
 
+## Tool Decision Table
+
+| Intent | Path | Access and behavior |
+|--------|------|---------------------|
+| Delete one ordinary memory by URI | `memory_forget` | Deletes only the exact URI and still applies the normal scope/owner validation. It does not provide cross-scope or ownership-bypass deletion. |
+| Query memories across scopes | `memory_admin_query` | Allowed only when `enable_admin_tools=true` in plugin config and the caller is an administrator. |
+| Update, delete, or restore through administrator management | `memory_admin_mutate` | `update`, `delete`, and `restore` all require `enable_admin_tools=true` and administrator identity. `delete` must follow the preview/confirmation-code flow before any deletion occurs. |
+| Delete through `/memory forget <uri>` | Plugin command path | This is a separate plugin command path and is not controlled by `enable_admin_tools`; it follows the command's own scope/owner and administrator checks. |
+| Administrator tools are disabled | Administrator tool paths | No deletion or other memory change occurs through the disabled administrator tools. The Agent must say `管理员记忆管理工具已关闭`; it must not say `当前会话删除权限关闭`. |
+
+When administrator tools are disabled, keep the ordinary `memory_forget` tool and `/memory forget` command paths distinct from administrator management paths.
+
 ## Proactive Recall Rules
 
 **MUST use `memory_recall` when:**

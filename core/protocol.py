@@ -382,14 +382,50 @@ def _memory_identity_label(
     return "owner: associated user (identity unavailable)"
 
 
+def _memory_scope_labels(
+    meta: MemoryMetadata,
+    viewer_user_id: str | None,
+    viewer_umo: str | None,
+) -> list[str]:
+    """生成注入项的作用域、归属和当前会话匹配标签。"""
+    scope = meta.memory_scope
+    if scope == MemoryScope.GLOBAL:
+        owner_id = "global"
+        current_session_match = True
+    elif scope == MemoryScope.GROUP:
+        owner_id = meta.owner_session_id
+        viewer = UMOInfo.parse(viewer_umo or "")
+        current_session_id = (
+            build_session_id(viewer.platform_id, viewer.session_id)
+            if viewer.is_valid
+            else ""
+        )
+        current_session_match = (
+            viewer.is_group and bool(owner_id) and owner_id == current_session_id
+        )
+    elif scope == MemoryScope.CONVERSATION:
+        owner_id = meta.umo
+        current_session_match = bool(viewer_umo) and owner_id == viewer_umo
+    else:
+        owner_id = meta.owner_user_id
+        current_session_match = bool(viewer_user_id) and owner_id == viewer_user_id
+
+    return [
+        f"scope={scope}",
+        f"owner_id={owner_id}",
+        f"current_session_match={str(current_session_match).lower()}",
+    ]
+
+
 def _memory_status_label(
     raw_metadata: dict[str, Any],
     meta: MemoryMetadata,
     timezone_name: str | None,
     viewer_user_id: str | None,
+    viewer_umo: str | None,
 ) -> str:
     """生成注入项的时间、整理状态和归属标签。"""
-    labels = [meta.domain]
+    labels = [meta.domain, *_memory_scope_labels(meta, viewer_user_id, viewer_umo)]
     identity = _memory_identity_label(raw_metadata, viewer_user_id)
     if identity:
         labels.append(identity)
@@ -426,12 +462,14 @@ def format_memory_for_injection(
     max_length: int = 2000,
     timezone_name: str | None = None,
     viewer_user_id: str | None = None,
+    viewer_umo: str | None = None,
 ) -> str:
     """格式化记忆用于 LLM 注入，返回带安全标注的完整上下文字符串。
 
     Args:
         memories: 记忆列表，每项包含 'content' 和 'metadata'
         max_length: 内部记忆体最大长度限制（不含包装标签）
+        viewer_umo: 当前查看事件的 unified_msg_origin，用于判断会话归属
 
     Returns:
         格式化后的记忆上下文（含 <user_context_reference> 包装），无记忆时返回空串
@@ -471,7 +509,7 @@ def format_memory_for_injection(
                 raw_metadata = {}
             content = _memory_display_text(mem, meta)
             status = _memory_status_label(
-                raw_metadata, meta, timezone_name, viewer_user_id
+                raw_metadata, meta, timezone_name, viewer_user_id, viewer_umo
             )
             memory_entry = f"\n- [{status}] {content}"
 
