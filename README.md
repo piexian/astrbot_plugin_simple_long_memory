@@ -94,6 +94,10 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | `maintenance.enabled` / `maintenance.model_id` | 后台整理总开关与整理模型 | `false` / 留空 |
 | `maintenance.window` / `maintenance.cron` | 执行时间窗口与周期 cron | `02:00-06:00` / `0 3 * * *` |
 | `maintenance.max_llm_calls` / `maintenance.llm_timeout` / `maintenance.max_ops_per_cycle` | 每周期 LLM 调用上限、单次超时（秒，后台整理与实时提取共用）与操作数上限 | `50` / `120` / `100` |
+| `maintenance.summaries_enabled` | 启用按 UMO + conversation_id 生成 L2 场景摘要；关闭时不调用模型 | `false` |
+| `maintenance.summary_max_items` / `maintenance.summary_max_chars` / `maintenance.summary_retention_days` | 每组最多送入的 L1 条数、输入字符上限与摘要保留天数 | `20` / `6000` / `30` |
+| `maintenance.persona_summaries_enabled` | 启用按 `owner_user_id` 生成 L3 个人画像；关闭时不调用模型 | `false` |
+| `maintenance.persona_summary_max_items` / `maintenance.persona_summary_max_chars` | 每个 owner 最多送入的 personal L1 条数与输入字符上限 | `20` / `6000` |
 | `maintenance.extract.*` | 对话提取：开关、提取模型、时间间隙 `30` 分钟、切块配置 `8000` 字符（实际阈值最高 `2000`）、每周期最多 `20` 块、预算占比 `0.6` | 启用 |
 | `maintenance.organizer.*` | 整理师：开关、模型、巡检批量 `30`、合并采样上限 `200` | 启用 |
 | `maintenance.analyst.*` | 分析师：开关、新建关联 `20`、合并 `5`、矛盾 `20`、采样上限 `200` | 启用 |
@@ -121,8 +125,8 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 /memory restore <URI>                                       - 恢复尚未物理清理的废弃记忆
 /memory deprecate <URI>                                     - 废弃本人 personal 记忆（管理员可废弃任意记录）
 /memory stats [--all]                                       - 查看记忆统计
-/memory run <purge|extract|organizer|analyst|reviewer|cycle> - 真实执行后台阶段（管理员）
-/memory test [purge|extract|organizer|analyst|reviewer|cycle] - 无阶段测试存储读写；指定阶段固定 dry-run
+/memory run <purge|extract|organizer|analyst|reviewer|summary|cycle> - 真实执行后台阶段（管理员）
+/memory test [purge|extract|organizer|analyst|reviewer|summary|cycle] - 无阶段测试存储读写；指定阶段固定 dry-run
 /memory forget <URI> [--user <用户ID>]                    - 删除指定记忆
 /memory clear [--all|--user <用户ID>]                     - 清空记忆（默认本人；管理员可指定用户或全部）
 /memory rebuild [--to <知识库名>]                          - 重建或迁移记忆（管理员）
@@ -284,8 +288,10 @@ AI 可以通过以下工具主动操作记忆。
 2. **实时提取**：按 `extraction.extraction_interval` 轮次将缓冲对话发送给提取模型，自动存储值得记忆的信息。
 3. **用户隔离**：通过 metadata 中的 scope、owner 和 UMO 过滤读写范围，确保用户间记忆隔离。
 4. **记忆存储**：记忆以向量形式存储在知识库中，支持语义检索。
-5. **原文证据**：`archive_enabled` 默认关闭，显式开启后，且 `auto_memorize` 或 `maintenance.enabled` 开启时，插件把通过安全检查的真实入站消息独立写入插件数据目录的 `memory.db`。命令、后台唤醒、维护内部事件、按钮/UI、系统、工具和临时内容不采集；未唤醒群消息还需要显式开启 `archive_unprompted_groups`。主 Agent 使用本次 LLM 请求的会话 `cid`，发送状态由 `after_message_sent` 实际确认；保留期清理独立于采集开关。
-6. **后台整理**（可选）：开启 `maintenance.enabled` 后，按 cron 定时执行对话提取、去重合并、关联发现、矛盾检测、审核和清理。
+5. **L2 场景摘要**：只读取带可信 `source_conversation_id` 的活动 L1 记忆，按 `UMO + conversation_id` 隔离，每组最多 20 条、输入最多 6000 字符，输出最多 1000 字符，并保存 URI、版本和原文来源 ID。摘要过期或来源失效后，在下一次摘要阶段清除；摘要暂不自动进入 `memory_recall`。
+6. **L3 个人画像**：只读取活动 `personal` L1 记忆，按非空 `owner_user_id` 隔离，不按 UMO 合并不同用户；每个用户最多 20 条、输入最多 6000 字符、输出最多 1000 字符，并保存 URI、版本和原文来源 ID。来源失效后，在下一次摘要阶段删除该用户画像；画像暂不自动进入 `memory_recall`。
+7. **原文证据**：`archive_enabled` 默认关闭，显式开启后，且 `auto_memorize` 或 `maintenance.enabled` 开启时，插件把通过安全检查的真实入站消息独立写入插件数据目录的 `memory.db`。命令、后台唤醒、维护内部事件、按钮/UI、系统、工具和临时内容不采集；未唤醒群消息还需要显式开启 `archive_unprompted_groups`。主 Agent 使用本次 LLM 请求的会话 `cid`，发送状态由 `after_message_sent` 实际确认；保留期清理独立于采集开关。
+8. **后台整理**（可选）：开启 `maintenance.enabled` 后，按 cron 定时执行对话提取、去重合并、关联发现、矛盾检测、审核和清理。开启 `maintenance.summaries_enabled` 后，周期结束阶段会生成 L2 场景摘要；开启 `maintenance.persona_summaries_enabled` 后，随后按 owner_user_id 生成 L3 个人画像。两类摘要都只落在插件存储中，不自动进入 `memory_recall`。
 
 ### 后台记忆整理
 

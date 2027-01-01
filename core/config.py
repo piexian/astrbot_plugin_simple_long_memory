@@ -58,6 +58,13 @@ FIELD_PATHS: dict[tuple[str, ...], tuple[str, ...]] = {
         "max_llm_calls",
         "llm_timeout",
         "max_ops_per_cycle",
+        "summaries_enabled",
+        "summary_max_items",
+        "summary_max_chars",
+        "summary_retention_days",
+        "persona_summaries_enabled",
+        "persona_summary_max_items",
+        "persona_summary_max_chars",
     ),
     ("maintenance", "extract"): (
         "extract_enabled",

@@ -24,6 +24,7 @@ from ..core.protocol import (
     normalize_memory_scope,
     validate_owner_ids,
 )
+from ..core.storage import LayerSummaryStore
 from ..handlers.chatui_views import (
     collect_review_uris,
     review_op_stale_reason,
@@ -52,10 +53,11 @@ from .memory_gate import (
 )
 from .persona import PersonaSummaryProvider
 from .refusals import RefusedCandidates
+from .summary import PersonaSummaryGenerator, SummaryGenerator
 from .verifier import MaintenanceVerifier, VerificationTask
 
 VALID_RUN_STAGES = frozenset(
-    {"purge", "extract", "organizer", "analyst", "reviewer", "cycle"}
+    {"purge", "extract", "organizer", "analyst", "reviewer", "summary", "cycle"}
 )
 
 
@@ -102,6 +104,7 @@ class MaintenanceReport:
     organizer_manifest: AgentManifest | None = None
     analyst_manifest: AgentManifest | None = None
     reviewer_verdicts: list[dict[str, Any]] = field(default_factory=list)
+    summary_result: dict[str, Any] = field(default_factory=dict)
 
     # LLM 统计
     llm_stats: dict[str, Any] = field(default_factory=dict)
@@ -165,6 +168,7 @@ class MaintenanceReport:
                 else {},
             },
             "reviewer_verdicts_count": len(self.reviewer_verdicts),
+            "summary": self.summary_result,
             "llm_stats": self.llm_stats,
             "executed_ops": self.executed_ops,
             "skipped_ops": self.skipped_ops,
@@ -199,6 +203,7 @@ class MaintenanceRunner:
         kv_put: Any = None,
         kv_get: Any = None,
         review_lock: asyncio.Lock | None = None,
+        summary_store: LayerSummaryStore | None = None,
     ) -> None:
         self._context = context
         self._memory_mgr = memory_mgr
@@ -206,6 +211,7 @@ class MaintenanceRunner:
         self._config = config
         self._kv_put = kv_put
         self._kv_get = kv_get
+        self._summary_store = summary_store
         self._running = False
         # 执行阶段与人工审批共用 _review_lock -> _op_lock 顺序，避免并发写竞态与丢写
         self._review_lock = review_lock or asyncio.Lock()
@@ -244,6 +250,76 @@ class MaintenanceRunner:
                 config=self._config,
             )
         return self._verifier
+
+    def _get_summary_store(self) -> LayerSummaryStore | None:
+        """按当前插件来源存储懒加载分层摘要存储。"""
+        summary_store = self._summary_store
+        if summary_store is None:
+            source_store = getattr(self._memory_mgr, "_source_store", None)
+            plugin_store = getattr(source_store, "store", None)
+            if plugin_store is not None:
+                summary_store = LayerSummaryStore(plugin_store)
+        return summary_store
+
+    def _get_summary_generator(self) -> SummaryGenerator | None:
+        """按当前插件来源存储懒加载 L2 场景摘要生成器。"""
+        summary_store = self._get_summary_store()
+        if summary_store is None:
+            return None
+        return SummaryGenerator(
+            memory_mgr=self._memory_mgr,
+            llm=self._llm,
+            config=self._config,
+            summary_store=summary_store,
+        )
+
+    def _get_persona_summary_generator(self) -> PersonaSummaryGenerator | None:
+        """按当前插件来源存储懒加载 L3 个人画像生成器。"""
+        summary_store = self._get_summary_store()
+        if summary_store is None:
+            return None
+        return PersonaSummaryGenerator(
+            memory_mgr=self._memory_mgr,
+            llm=self._llm,
+            config=self._config,
+            summary_store=summary_store,
+        )
+
+    async def _run_persona_summary(self, *, dry_run: bool) -> dict[str, Any]:
+        """执行 L3 个人画像阶段；未配置独立存储时不调用模型。"""
+        if not self._config.get("maintenance_persona_summaries_enabled", False):
+            return {"enabled": False, "dry_run": dry_run, "called": False}
+        generator = self._get_persona_summary_generator()
+        if generator is None:
+            return {
+                "enabled": True,
+                "dry_run": dry_run,
+                "called": False,
+                "error": "summary store unavailable",
+            }
+        return await generator.generate(dry_run=dry_run)
+
+    async def _run_summary(self, *, dry_run: bool) -> dict[str, Any]:
+        """按顺序执行 L2 场景摘要和 L3 个人画像。"""
+        if not self._config.get("maintenance_summaries_enabled", False):
+            result: dict[str, Any] = {
+                "enabled": False,
+                "dry_run": dry_run,
+                "called": False,
+            }
+        else:
+            generator = self._get_summary_generator()
+            if generator is None:
+                result = {
+                    "enabled": True,
+                    "dry_run": dry_run,
+                    "called": False,
+                    "error": "summary store unavailable",
+                }
+            else:
+                result = await generator.generate(dry_run=dry_run)
+        result["persona"] = await self._run_persona_summary(dry_run=dry_run)
+        return result
 
     async def _run_verifications(
         self, tasks: list[VerificationTask]
@@ -313,6 +389,7 @@ class MaintenanceRunner:
                 self._config.get("maintenance_max_ops_per_cycle", 100),
             )
             reviewer_cfg = self._config.get("maintenance_reviewer_enabled", True)
+            run_summary = normalized in ("summary", "cycle")
             if normalized == "cycle":
                 run_purge = self._config.get("auto_purge_enabled", True)
                 run_extract = self._config.get("maintenance_extract_enabled", True)
@@ -408,11 +485,17 @@ class MaintenanceRunner:
             # ── 阶段 4: Host 执行（根据审核结果执行操作）──
             if dry_run:
                 logger.info("[简单长期记忆] 整理 dry-run 完成，跳过阶段 4 写入")
-            elif normalized != "purge":
+            elif normalized not in ("purge", "summary"):
                 async with self._review_lock:
                     await self._execute_operations(
                         report, reviewer_enabled=run_reviewer
                     )
+
+            if run_summary:
+                try:
+                    report.summary_result = await self._run_summary(dry_run=dry_run)
+                except Exception as e:
+                    report.errors.append(f"summary: {type(e).__name__}")
         except Exception as e:
             report.errors.append(f"cycle: {type(e).__name__}")
         finally:
@@ -493,9 +576,16 @@ class MaintenanceRunner:
         normalized = stage.strip().lower()
         if normalized == "cycle":
             return (await self.run_cycle(dry_run=True)).to_dict()
-        if normalized not in {"purge", "extract", "organizer", "analyst", "reviewer"}:
+        if normalized not in {
+            "purge",
+            "extract",
+            "organizer",
+            "analyst",
+            "reviewer",
+            "summary",
+        }:
             raise ValueError(
-                "未知后台测试项，合法值: purge, extract, organizer, analyst, reviewer, cycle"
+                "未知后台测试项，合法值: purge, extract, organizer, analyst, reviewer, summary, cycle"
             )
         if self._running:
             raise RuntimeError("maintenance cycle already running")
@@ -530,6 +620,8 @@ class MaintenanceRunner:
                 result["analyst"] = self._test_manifest_summary(
                     await self._run_analyst(refusals=refusals)
                 )
+            elif normalized == "summary":
+                result["summary"] = await self._run_summary(dry_run=True)
             else:
                 organizer = await self._run_organizer(refusals=refusals)
                 analyst = await self._run_analyst(

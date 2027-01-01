@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from apscheduler.triggers.cron import CronTrigger
 from astrbot.api import logger
 
+from ..core.storage import LayerSummaryStore
 from .llm import MaintenanceLLM
 from .runner import MaintenanceRunner
 
@@ -142,6 +143,7 @@ class MaintenanceScheduler:
         kv_put: Any = None,
         kv_get: Any = None,
         review_lock: asyncio.Lock | None = None,
+        summary_store: LayerSummaryStore | None = None,
     ) -> None:
         self._context = context
         self._memory_mgr = memory_mgr
@@ -180,6 +182,7 @@ class MaintenanceScheduler:
             kv_put=kv_put,
             kv_get=kv_get,
             review_lock=review_lock,
+            summary_store=summary_store,
         )
 
     @property
