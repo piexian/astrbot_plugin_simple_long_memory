@@ -79,7 +79,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 |---|---|---|
 | `extraction.archive_enabled` | 显式开启独立原文证据采集；默认关闭，明文保留在插件数据库 | `false` |
 | `extraction.archive_unprompted_groups` | 是否采集没有唤醒机器人的群消息 | `false` |
-| `extraction.archive_retention_days` | 插件初始化时清理早于此天数的原文证据；`0` 表示不自动清理 | `30` |
+| `extraction.archive_retention_days` | 插件初始化时清理早于此天数的原文证据；时间未知的迁移行保留；`0` 表示不自动清理 | `30` |
 | `extraction.extraction_interval` | 同一会话累计 N 个有效轮次后触发实时提取 | `20` |
 | `extraction.extraction_min_content_length` | 对话总长度低于此字符数时跳过提取 | `150` |
 | `extraction.memory_ttl_days` | 记忆生命周期（天），超期未召回的低频记忆标记过期；`0` 表示永不过期 | `30` |

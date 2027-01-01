@@ -4,7 +4,6 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
@@ -209,23 +208,11 @@ class PluginStore:
             raise RuntimeError("Cannot upgrade an invalid source_turns table")
         else:
             self._validate_primary_key(rows)
-            added_created_at = False
             added_status = False
             for name in _REQUIRED_COLUMNS:
                 if name not in columns:
                     await connection.execute(_MIGRATION_STATEMENTS[name])
-                    added_created_at |= name == "created_at"
                     added_status |= name == "status"
-            if added_created_at:
-                migrated_at = datetime.now(timezone.utc).isoformat()
-                await connection.execute(
-                    text(
-                        "UPDATE source_turns "
-                        "SET created_at = :migrated_at "
-                        "WHERE created_at = ''"
-                    ),
-                    {"migrated_at": migrated_at},
-                )
             if added_status:
                 await connection.execute(
                     text(
@@ -272,6 +259,21 @@ class PluginStore:
                 "ON source_turns (message_id)"
             )
         )
+        duplicate_result = await connection.execute(
+            text(
+                "SELECT 1 FROM source_turns "
+                "WHERE message_id <> '' "
+                "GROUP BY platform_id, bot_id, message_id, umo, sender_id "
+                "HAVING COUNT(*) > 1 "
+                "UNION ALL "
+                "SELECT 1 FROM source_turns "
+                "WHERE message_id = '' "
+                "GROUP BY platform_id, bot_id, umo, sender_id, created_at, user_text "
+                "HAVING COUNT(*) > 1 LIMIT 1"
+            )
+        )
+        if duplicate_result.scalar_one_or_none() is not None:
+            return
         await connection.execute(
             text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS "

@@ -68,6 +68,10 @@ async def test_store_migrates_legacy_schema_and_rejects_newer_schema(tmp_path):
             "INSERT INTO source_turns (id, umo, assistant_text) VALUES (?, ?, ?)",
             (1, "legacy-umo", "旧回复"),
         )
+        connection.execute(
+            "INSERT INTO source_turns (id, umo, assistant_text) VALUES (?, ?, ?)",
+            (2, "legacy-umo", "旧回复"),
+        )
 
     store = PluginStore(path)
     await store.initialize()
@@ -84,7 +88,7 @@ async def test_store_migrates_legacy_schema_and_rejects_newer_schema(tmp_path):
             migrated = await session.get(SourceTurn, 1)
             assert migrated is not None
             assert migrated.status == "generated"
-            assert migrated.created_at
+            assert migrated.created_at == ""
         assert version == CURRENT_SCHEMA_VERSION
         assert column_names >= {
             "umo",

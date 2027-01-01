@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any
 
 from astrbot.api.event import AstrMessageEvent
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 
 from .storage import PluginStore, SourceTurn
@@ -75,6 +77,7 @@ class MessageArchive:
                 async with self.store.write_lock:
                     async with self.store.get_session() as session:
                         async with session.begin():
+                            await session.execute(text("BEGIN IMMEDIATE"))
                             existing_id = await _find_existing_source(
                                 session, source, user_text
                             )
@@ -165,7 +168,7 @@ class MessageArchive:
                         row.assistant_text = str(assistant_text)
 
     async def purge_before(self, cutoff: datetime | str) -> int:
-        """删除创建时间早于 cutoff 的所有归档行。"""
+        """删除创建时间早于 cutoff 的归档行，时间未知的迁移行保留。"""
         cutoff_text = _iso_cutoff(cutoff)
         async with self.store.write_lock:
             async with self.store.get_session() as session:
@@ -220,9 +223,12 @@ def _trusted_source(event: AstrMessageEvent) -> dict[str, str] | None:
         sender_name = _text_value(event.get_sender_name()).strip()
         group_id = _text_value(event.get_group_id()).strip()
         message_obj = event.message_obj
+        raw_message = getattr(message_obj, "raw_message", None)
         raw_message_id = getattr(message_obj, "message_id", "")
         message_id = _text_value(raw_message_id).strip()
         created_at = _event_created_at(event)
+        if not message_id:
+            message_id = _raw_message_id(raw_message)
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
@@ -243,6 +249,22 @@ def _trusted_source(event: AstrMessageEvent) -> dict[str, str] | None:
         "conversation_id": "",
         "created_at": created_at,
     }
+
+
+def _raw_message_id(value: Any) -> str:
+    """从可序列化的平台原始消息生成稳定的非可逆标识。"""
+    if not isinstance(value, (dict, list)) or not value:
+        return ""
+    try:
+        payload = json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    except (TypeError, ValueError):
+        return ""
+    return f"raw:{hashlib.sha256(payload.encode()).hexdigest()}"
 
 
 def _event_created_at(event: AstrMessageEvent) -> str | None:
