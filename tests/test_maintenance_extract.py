@@ -18,8 +18,10 @@ import pytest
 from astrbot_plugin_simple_long_memory.core.prompts import sanitize_memory_content
 from astrbot_plugin_simple_long_memory.core.protocol import UMOInfo
 from astrbot_plugin_simple_long_memory.core.storage import (
+    LayerSummaryStore,
     MemorySourceStore,
     PluginStore,
+    SourceTurn,
 )
 from astrbot_plugin_simple_long_memory.maintenance.agents.curator import (
     SOURCE_EXCERPT_MAX_CHARS,
@@ -230,6 +232,145 @@ class _ExtractionCase(RealStackTestCase):
             meta = doc.get("metadata", {})
             metas.append(json.loads(meta) if isinstance(meta, str) else meta)
         return metas
+
+
+class SummaryGenerationTests(_ExtractionCase):
+    async def asyncSetUp(self):
+        await self.start_extraction(
+            with_decision=False,
+            maintenance_extract_enabled=False,
+            maintenance_summaries_enabled=True,
+        )
+        self.source_store = await self.enable_source_links()
+
+    async def _store_l1(self, *, umo: str, cid: str, label: str) -> tuple[str, int]:
+        async with self.source_store.store.get_session() as session:
+            async with session.begin():
+                row = SourceTurn(
+                    umo=umo,
+                    bot_id="bot",
+                    platform_id="qq",
+                    sender_id=umo.rsplit(":", 1)[-1],
+                    message_id=f"message-{label}",
+                    conversation_id=cid,
+                    user_text=f"原文 {label}",
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
+                session.add(row)
+                await session.flush()
+                source_id = row.id
+        event = real_message_event(
+            umo=umo,
+            sender_id=umo.rsplit(":", 1)[-1],
+            message_str=f"记忆 {label}",
+        )
+        uri = await self.mgr.store_memory(
+            event,
+            f"场景内容 {label}",
+            "facts",
+            extra_metadata={
+                "extraction_id": f"extract-{label}",
+                "source_conversation_id": cid,
+            },
+            source_ids=[source_id],
+        )
+        return uri, source_id
+
+    async def test_disabled_summary_does_not_call_model(self):
+        self.server.request_log.clear()
+        report = await self.runner(
+            maintenance_summaries_enabled=False,
+        ).run_cycle(stage="summary")
+        self.assertEqual(report.summary_result["called"], False)
+        self.assertEqual(self.server.request_log, [])
+
+    async def test_summary_success_failure_isolation_and_invalid_source_cleanup(self):
+        records = [
+            await self._store_l1(umo="qq:FriendMessage:u1", cid="c1", label="u1-c1"),
+            await self._store_l1(umo="qq:FriendMessage:u1", cid="c2", label="u1-c2"),
+            await self._store_l1(umo="qq:FriendMessage:u2", cid="c1", label="u2-c1"),
+        ]
+        self.server.queue_chat(
+            *[
+                json.dumps({"summary": "x" * 1200}, ensure_ascii=False),
+                json.dumps({"summary": "会话二摘要"}, ensure_ascii=False),
+                json.dumps({"summary": "用户二摘要"}, ensure_ascii=False),
+            ]
+        )
+        runner = self.runner(
+            maintenance_summaries_enabled=True,
+            maintenance_max_llm_calls=3,
+        )
+        report = await runner.run_cycle(stage="summary")
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.summary_result["generated"], 3)
+
+        summaries = LayerSummaryStore(self.source_store.store)
+        rows = await summaries.list(layer="l2_scene")
+        self.assertEqual(len(rows), 3)
+        by_key = {row["subject_key"]: row for row in rows}
+        self.assertEqual(len(by_key["qq:FriendMessage:u1:c1"]["summary"]), 1000)
+        self.assertEqual(
+            json.loads(by_key["qq:FriendMessage:u1:c1"]["source_ids_json"]),
+            [records[0][1]],
+        )
+        self.assertEqual(
+            json.loads(by_key["qq:FriendMessage:u1:c1"]["source_versions_json"]),
+            [1],
+        )
+        prompts = [
+            json.dumps(entry["messages"], ensure_ascii=False)
+            for entry in self.server.request_log
+            if entry["kind"] == "chat"
+        ]
+        self.assertEqual(len(prompts), 3)
+        self.assertTrue(any("u1-c1" in prompt for prompt in prompts))
+        self.assertTrue(any("u1-c2" in prompt for prompt in prompts))
+        self.assertTrue(any("u2-c1" in prompt for prompt in prompts))
+
+        self.server.queue_chat("not json", "not json", "not json")
+        await runner.run_cycle(stage="summary")
+        failed_rows = {
+            row["subject_key"]: row for row in await summaries.list("l2_scene")
+        }
+        self.assertEqual(
+            {key: row["version"] for key, row in failed_rows.items()},
+            dict.fromkeys(failed_rows, 1),
+        )
+
+        self.server.queue_chat(
+            json.dumps({"summary": "新摘要一"}),
+            json.dumps({"summary": "新摘要二"}),
+            json.dumps({"summary": "新摘要三"}),
+        )
+        await runner.run_cycle(stage="summary")
+        updated_rows = {
+            row["subject_key"]: row for row in await summaries.list("l2_scene")
+        }
+        self.assertEqual(
+            {key: row["version"] for key, row in updated_rows.items()},
+            dict.fromkeys(updated_rows, 2),
+        )
+
+        await self.source_store.delete_links(records[0][0])
+        self.server.queue_chat(
+            json.dumps({"summary": "保留会话二"}),
+            json.dumps({"summary": "保留用户二"}),
+        )
+        await runner.run_cycle(stage="summary")
+        self.assertIsNone(await summaries.get("l2_scene", "qq:FriendMessage:u1:c1"))
+
+    async def test_summary_dry_run_does_not_write(self):
+        await self._store_l1(umo="qq:FriendMessage:u1", cid="c1", label="dry")
+        self.server.queue_chat(json.dumps({"summary": "dry run"}))
+        report = await self.runner(
+            maintenance_summaries_enabled=True,
+        ).run_cycle(stage="summary", dry_run=True)
+        self.assertEqual(report.summary_result["generated"], 1)
+        self.assertEqual(
+            await LayerSummaryStore(self.source_store.store).list(layer="l2_scene"),
+            [],
+        )
 
 
 class CuratorAgentTests(_ExtractionCase):

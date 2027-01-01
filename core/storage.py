@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-CURRENT_SCHEMA_VERSION: Final = 4
+CURRENT_SCHEMA_VERSION: Final = 5
 SCHEMA_VERSION: Final = CURRENT_SCHEMA_VERSION
 SOURCE_TURN_RELATION: Final = "source_turn"
 SQLITE_BUSY_TIMEOUT_MS: Final = 30_000
@@ -84,6 +84,25 @@ class SourceMemoryLink(Base):
     memory_version: Mapped[int] = mapped_column(Integer, primary_key=True)
     relation: Mapped[str] = mapped_column(Text, primary_key=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class LayerSummary(Base):
+    __tablename__ = "layer_summaries"
+
+    layer: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    scope: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    owner_id: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_uris_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    source_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    source_versions_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="[]"
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    expires_at: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
 
 
 _REQUIRED_COLUMNS: Final[dict[str, str]] = {
@@ -241,6 +260,8 @@ class PluginStore:
             await self._migrate_from_version_two(connection)
         elif version == 3:
             await self._migrate_from_version_three(connection)
+        elif version == 4:
+            await self._migrate_from_version_four(connection)
         else:
             await self._validate_current_schema(connection)
         await connection.execute(text("PRAGMA user_version=4"))
@@ -299,11 +320,21 @@ class PluginStore:
         await self._create_deleted_source_turns_table(connection)
         await self._validate_current_schema(connection)
 
+    async def _migrate_from_version_four(self, connection) -> None:
+        await self._validate_source_schema(connection)
+        await self._validate_plugin_state_schema(connection)
+        await self._validate_source_memory_links_schema(connection)
+        await self._create_deleted_source_turns_table(connection)
+        await self._create_layer_summaries_table(connection)
+        await self._validate_current_schema(connection)
+
     async def _validate_current_schema(self, connection) -> None:
         await self._validate_source_schema(connection)
         await self._validate_plugin_state_schema(connection)
         await self._validate_source_memory_links_schema(connection)
         await self._create_deleted_source_turns_table(connection)
+        await self._create_layer_summaries_table(connection)
+        await self._validate_layer_summaries_schema(connection)
         await self._create_indexes(connection)
 
     @staticmethod
@@ -366,6 +397,55 @@ class PluginStore:
                 ")"
             )
         )
+
+    @staticmethod
+    async def _create_layer_summaries_table(connection) -> None:
+        await connection.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS layer_summaries ("
+                "layer TEXT NOT NULL, "
+                "subject_key TEXT NOT NULL, "
+                "scope TEXT NOT NULL DEFAULT '', "
+                "owner_id TEXT NOT NULL DEFAULT '', "
+                "summary TEXT NOT NULL DEFAULT '', "
+                "source_uris_json TEXT NOT NULL DEFAULT '[]', "
+                "source_ids_json TEXT NOT NULL DEFAULT '[]', "
+                "source_versions_json TEXT NOT NULL DEFAULT '[]', "
+                "version INTEGER NOT NULL DEFAULT 1, "
+                "updated_at TEXT NOT NULL DEFAULT '', "
+                "expires_at TEXT NOT NULL DEFAULT '', "
+                "status TEXT NOT NULL DEFAULT 'active', "
+                "PRIMARY KEY (layer, subject_key)"
+                ")"
+            )
+        )
+
+    @staticmethod
+    async def _validate_layer_summaries_schema(connection) -> None:
+        table_info = await connection.execute(
+            text("PRAGMA table_info(layer_summaries)")
+        )
+        rows = table_info.fetchall()
+        columns = {str(row[1]) for row in rows}
+        required = {
+            "layer",
+            "subject_key",
+            "scope",
+            "owner_id",
+            "summary",
+            "source_uris_json",
+            "source_ids_json",
+            "source_versions_json",
+            "version",
+            "updated_at",
+            "expires_at",
+            "status",
+        }
+        if required - columns:
+            raise RuntimeError("Plugin database is missing layer_summaries columns")
+        primary_keys = {str(row[1]) for row in rows if int(row[5] or 0) in (1, 2)}
+        if primary_keys != {"layer", "subject_key"}:
+            raise RuntimeError("Layer summary identity is not the primary key")
 
     @staticmethod
     async def _validate_source_memory_links_schema(connection) -> None:
@@ -449,6 +529,250 @@ class PluginStore:
                 "ON source_memory_links (source_id)"
             )
         )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_layer_summaries_expiry "
+                "ON layer_summaries (expires_at)"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_layer_summaries_status "
+                "ON layer_summaries (layer, status)"
+            )
+        )
+
+
+class LayerSummaryStore:
+    """保存分层摘要及其来源快照。"""
+
+    def __init__(self, store: PluginStore) -> None:
+        self.store = store
+
+    async def upsert(
+        self,
+        record: dict[str, Any] | None = None,
+        *,
+        layer: str | None = None,
+        subject_key: str | None = None,
+        scope: str | None = None,
+        owner_id: str | None = None,
+        summary: str | None = None,
+        source_uris: Any = None,
+        source_ids: Any = None,
+        source_versions: Any = None,
+        source_uris_json: Any = None,
+        source_ids_json: Any = None,
+        source_versions_json: Any = None,
+        version: int | None = None,
+        updated_at: str | None = None,
+        expires_at: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        """按层和主体幂等写入摘要，返回数据库行。"""
+        values = dict(record or {})
+        for name, value in {
+            "layer": layer,
+            "subject_key": subject_key,
+            "scope": scope,
+            "owner_id": owner_id,
+            "summary": summary,
+            "source_uris": source_uris,
+            "source_ids": source_ids,
+            "source_versions": source_versions,
+            "source_uris_json": source_uris_json,
+            "source_ids_json": source_ids_json,
+            "source_versions_json": source_versions_json,
+            "version": version,
+            "updated_at": updated_at,
+            "expires_at": expires_at,
+            "status": status,
+        }.items():
+            if value is not None:
+                values[name] = value
+
+        normalized_layer = _require_summary_text(values.get("layer"), "layer")
+        normalized_subject = _require_summary_text(
+            values.get("subject_key"), "subject_key"
+        )
+        normalized_version = values.get("version", 1)
+        if (
+            isinstance(normalized_version, bool)
+            or not isinstance(normalized_version, int)
+            or normalized_version < 1
+        ):
+            raise ValueError("version must be a positive integer")
+        payload = {
+            "layer": normalized_layer,
+            "subject_key": normalized_subject,
+            "scope": str(values.get("scope") or ""),
+            "owner_id": str(values.get("owner_id") or ""),
+            "summary": str(values.get("summary") or ""),
+            "source_uris_json": _encode_summary_json(
+                values.get("source_uris")
+                if values.get("source_uris") is not None
+                else values.get("source_uris_json", [])
+            ),
+            "source_ids_json": _encode_summary_json(
+                values.get("source_ids")
+                if values.get("source_ids") is not None
+                else values.get("source_ids_json", [])
+            ),
+            "source_versions_json": _encode_summary_json(
+                values.get("source_versions")
+                if values.get("source_versions") is not None
+                else values.get("source_versions_json", [])
+            ),
+            "version": normalized_version,
+            "updated_at": str(
+                values.get("updated_at") or datetime.now(timezone.utc).isoformat()
+            ),
+            "expires_at": str(values.get("expires_at") or ""),
+            "status": str(values.get("status") or "active"),
+        }
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    await session.execute(
+                        text(
+                            "INSERT INTO layer_summaries ("
+                            "layer, subject_key, scope, owner_id, summary, "
+                            "source_uris_json, source_ids_json, source_versions_json, "
+                            "version, updated_at, expires_at, status"
+                            ") VALUES ("
+                            ":layer, :subject_key, :scope, :owner_id, :summary, "
+                            ":source_uris_json, :source_ids_json, :source_versions_json, "
+                            ":version, :updated_at, :expires_at, :status"
+                            ") ON CONFLICT(layer, subject_key) DO UPDATE SET "
+                            "scope = excluded.scope, owner_id = excluded.owner_id, "
+                            "summary = excluded.summary, "
+                            "source_uris_json = excluded.source_uris_json, "
+                            "source_ids_json = excluded.source_ids_json, "
+                            "source_versions_json = excluded.source_versions_json, "
+                            "version = excluded.version, updated_at = excluded.updated_at, "
+                            "expires_at = excluded.expires_at, status = excluded.status"
+                        ),
+                        payload,
+                    )
+        return await self.get(normalized_layer, normalized_subject)  # type: ignore[return-value]
+
+    async def get(self, layer: str, subject_key: str) -> dict[str, Any] | None:
+        """读取一个层摘要。"""
+        layer = _require_summary_text(layer, "layer")
+        subject_key = _require_summary_text(subject_key, "subject_key")
+        async with self.store.get_session() as session:
+            row = await session.execute(
+                text(
+                    "SELECT layer, subject_key, scope, owner_id, summary, "
+                    "source_uris_json, source_ids_json, source_versions_json, "
+                    "version, updated_at, expires_at, status "
+                    "FROM layer_summaries WHERE layer = :layer "
+                    "AND subject_key = :subject_key"
+                ),
+                {"layer": layer, "subject_key": subject_key},
+            )
+            result = row.mappings().first()
+            return dict(result) if result is not None else None
+
+    async def list(
+        self,
+        layer: str | None = None,
+        *,
+        scope: str | None = None,
+        owner_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """按可选范围列出层摘要。"""
+        conditions = ["1 = 1"]
+        params: dict[str, Any] = {}
+        for name, value in (
+            ("layer", layer),
+            ("scope", scope),
+            ("owner_id", owner_id),
+            ("status", status),
+        ):
+            if value is not None:
+                conditions.append(f"{name} = :{name}")
+                params[name] = _require_summary_text(value, name)
+        async with self.store.get_session() as session:
+            rows = await session.execute(
+                text(
+                    "SELECT layer, subject_key, scope, owner_id, summary, "
+                    "source_uris_json, source_ids_json, source_versions_json, "
+                    "version, updated_at, expires_at, status "
+                    "FROM layer_summaries WHERE "
+                    + " AND ".join(conditions)
+                    + " ORDER BY layer, subject_key"
+                ),
+                params,
+            )
+            return [dict(row) for row in rows.mappings()]
+
+    async def list_summaries(
+        self,
+        layer: str | None = None,
+        *,
+        scope: str | None = None,
+        owner_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """列出层摘要的显式别名。"""
+        return await self.list(
+            layer=layer,
+            scope=scope,
+            owner_id=owner_id,
+            status=status,
+        )
+
+    async def delete(self, layer: str, subject_key: str) -> bool:
+        """幂等删除一个层摘要。"""
+        layer = _require_summary_text(layer, "layer")
+        subject_key = _require_summary_text(subject_key, "subject_key")
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    result = await session.execute(
+                        text(
+                            "DELETE FROM layer_summaries WHERE layer = :layer "
+                            "AND subject_key = :subject_key"
+                        ),
+                        {"layer": layer, "subject_key": subject_key},
+                    )
+                    return bool(int(getattr(result, "rowcount", 0) or 0))
+
+    async def clear_expired(self, now: str | None = None) -> int:
+        """删除 expires_at 不晚于指定时间的摘要。"""
+        now = now or datetime.now(timezone.utc).isoformat()
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    result = await session.execute(
+                        text(
+                            "DELETE FROM layer_summaries WHERE expires_at != '' "
+                            "AND expires_at <= :now"
+                        ),
+                        {"now": now},
+                    )
+                    return max(0, int(getattr(result, "rowcount", 0) or 0))
+
+
+def _require_summary_text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def _encode_summary_json(value: Any) -> str:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("summary source JSON is invalid") from exc
+    else:
+        parsed = value
+    return json.dumps(
+        parsed if parsed is not None else [], ensure_ascii=False, separators=(",", ":")
+    )
 
 
 class SourceLinkStore:

@@ -35,7 +35,12 @@ from .core.protocol import (
     validate_owner_ids,
 )
 from .core.recall import bound_query, query_max_chars, recall_timeout
-from .core.storage import MemorySourceStore, PluginStateStore, PluginStore
+from .core.storage import (
+    LayerSummaryStore,
+    MemorySourceStore,
+    PluginStateStore,
+    PluginStore,
+)
 from .handlers.archive_capture import ArchiveCaptureMixin
 from .handlers.button_actions import ButtonActionMixin
 from .handlers.chatui_actions import ChatUIActionMixin
@@ -924,6 +929,11 @@ class MemoryPlugin(
             kv_put=self.put_kv_data,
             kv_get=self.get_kv_data,
             review_lock=self._review_lock,
+            summary_store=(
+                LayerSummaryStore(self._archive_store)
+                if self._archive_store is not None
+                else None
+            ),
         )
         await self._scheduler.start()
 
@@ -1933,7 +1943,7 @@ class MemoryPlugin(
 
     @memory_group.command("run")
     async def cmd_run(self, event: AstrMessageEvent):
-        """真实执行后台阶段（管理员） /memory run [purge|extract|organizer|analyst|reviewer|cycle]"""
+        """真实执行后台阶段（管理员） /memory run [purge|extract|organizer|analyst|reviewer|summary|cycle]"""
         async for result in super().cmd_run(event):
             yield result
 
@@ -2287,7 +2297,7 @@ class MemoryPlugin(
         Args:
             action(string): ops action: review_approve, review_reject, run_stage
             review_id(int): pending review item ID for review_approve or review_reject
-            stage(string): maintenance stage for run_stage (purge/extract/organizer/analyst/reviewer/cycle)
+            stage(string): maintenance stage for run_stage (purge/extract/organizer/analyst/reviewer/summary/cycle)
         """
         return await super().tool_admin_ops(event, action, review_id, stage)
 

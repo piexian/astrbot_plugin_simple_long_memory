@@ -434,6 +434,57 @@
         },
         "hint": "整理师+分析师单周期产出的操作总数硬上限，超出部分本周期跳过（下周期重新评估），防止异常放大"
       },
+      "summaries_enabled": {
+        "description": "启用 L2 场景摘要",
+        "type": "bool",
+        "default": false,
+        "condition": {
+          "enabled": true
+        },
+        "hint": "按 UMO 和 conversation_id 汇总有效 L1 记忆；关闭时不调用模型"
+      },
+      "summary_max_items": {
+        "description": "每个场景摘要最多取的 L1 条数",
+        "type": "int",
+        "default": 20,
+        "slider": {
+          "min": 1,
+          "max": 200,
+          "step": 1
+        },
+        "condition": {
+          "enabled": true
+        },
+        "hint": "每个 UMO + conversation_id 分组最多送入模型的 L1 记忆条数"
+      },
+      "summary_max_chars": {
+        "description": "场景摘要输入最大字符数",
+        "type": "int",
+        "default": 6000,
+        "slider": {
+          "min": 100,
+          "max": 20000,
+          "step": 100
+        },
+        "condition": {
+          "enabled": true
+        },
+        "hint": "每个场景摘要拼接的 L1 内容字符上限"
+      },
+      "summary_retention_days": {
+        "description": "场景摘要保留天数",
+        "type": "int",
+        "default": 30,
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 1
+        },
+        "condition": {
+          "enabled": true
+        },
+        "hint": "成功生成的 L2 场景摘要过期时间"
+      },
       "extract": {
         "description": "对话提取",
         "type": "object",

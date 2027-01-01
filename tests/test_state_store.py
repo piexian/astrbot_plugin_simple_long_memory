@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ from astrbot.api.star import Star
 from astrbot_plugin_simple_long_memory import main as plugin_main
 from astrbot_plugin_simple_long_memory.core.storage import (
     CURRENT_SCHEMA_VERSION,
+    LayerSummaryStore,
     PluginState,
     PluginStateStore,
     PluginStore,
@@ -23,7 +26,7 @@ from sqlalchemy import text
 
 
 @pytest.mark.asyncio
-async def test_schema_v2_migrates_to_v4_without_losing_source_turns(tmp_path):
+async def test_schema_v2_migrates_to_v5_without_losing_source_turns(tmp_path):
     path = tmp_path / "memory.db"
     store = PluginStore(path)
     await store.initialize()
@@ -60,7 +63,7 @@ async def test_schema_v2_migrates_to_v4_without_losing_source_turns(tmp_path):
             state_columns = await session.execute(
                 text("PRAGMA table_info(plugin_state)")
             )
-        assert version == CURRENT_SCHEMA_VERSION == 4
+        assert version == CURRENT_SCHEMA_VERSION == 5
         assert source is not None
         assert source.id == source_id
         assert source.user_text == "原文"
@@ -69,6 +72,74 @@ async def test_schema_v2_migrates_to_v4_without_losing_source_turns(tmp_path):
             "value_json",
             "updated_at",
         }
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_schema_v4_migrates_to_v5_and_layer_summary_store_is_idempotent(tmp_path):
+    path = tmp_path / "memory.db"
+    store = PluginStore(path)
+    await store.initialize()
+    await store.close()
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP TABLE layer_summaries")
+        connection.execute("PRAGMA user_version=4")
+
+    reopened = PluginStore(path)
+    await reopened.initialize()
+    try:
+        async with reopened.get_session() as session:
+            version = await session.scalar(text("PRAGMA user_version"))
+            columns = await session.execute(text("PRAGMA table_info(layer_summaries)"))
+        assert version == CURRENT_SCHEMA_VERSION == 5
+        assert {row[1] for row in columns} == {
+            "layer",
+            "subject_key",
+            "scope",
+            "owner_id",
+            "summary",
+            "source_uris_json",
+            "source_ids_json",
+            "source_versions_json",
+            "version",
+            "updated_at",
+            "expires_at",
+            "status",
+        }
+
+        summaries = LayerSummaryStore(reopened)
+        payload = {
+            "layer": "l2_scene",
+            "subject_key": "qq:private:u1:c1",
+            "scope": "conversation",
+            "owner_id": "qq:private:u1",
+            "summary": "第一次摘要",
+            "source_uris": ["facts://memory-1"],
+            "source_ids": [11, 12],
+            "source_versions": [1],
+            "version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "status": "active",
+        }
+        first = await summaries.upsert(payload)
+        second = await summaries.upsert({**payload, "summary": "第二次摘要"})
+        assert first["version"] == second["version"] == 1
+        assert second["summary"] == "第二次摘要"
+        assert json.loads(second["source_ids_json"]) == [11, 12]
+        assert len(await summaries.list(layer="l2_scene")) == 1
+        assert await summaries.get("l2_scene", "missing") is None
+
+        expired = {
+            **payload,
+            "subject_key": "qq:private:u1:c2",
+            "expires_at": "2000-01-01T00:00:00+00:00",
+        }
+        await summaries.upsert(expired)
+        assert await summaries.clear_expired("2026-01-01T00:00:00+00:00") == 1
+        assert await summaries.delete("l2_scene", "qq:private:u1:c1") is True
+        assert await summaries.delete("l2_scene", "qq:private:u1:c1") is False
     finally:
         await reopened.close()
 
