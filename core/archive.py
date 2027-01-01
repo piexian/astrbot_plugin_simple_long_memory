@@ -11,7 +11,6 @@ from astrbot.api.event import AstrMessageEvent
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 
-
 from .protocol import UMOInfo
 from .storage import DeletedSourceTurn, PluginStore, SourceMemoryLink, SourceTurn
 
@@ -345,7 +344,7 @@ class MessageArchive:
                             await session.execute(
                                 select(SourceTurn.id).where(
                                     SourceTurn.created_at != "",
-                                    SourceTurn.created_at < cutoff_text
+                                    SourceTurn.created_at < cutoff_text,
                                 )
                             )
                         ).all()
@@ -364,7 +363,6 @@ class MessageArchive:
                     return max(rowcount, 0)
 
 
-
 async def _find_existing_source(session: Any, source: dict[str, str]) -> int | None:
     """按平台消息身份查找已归档的同一入站消息。"""
     identity = [
@@ -378,6 +376,7 @@ async def _find_existing_source(session: Any, source: dict[str, str]) -> int | N
     identity.append(SourceTurn.message_id == source["message_id"])
     result = await session.execute(select(SourceTurn.id).where(*identity).limit(1))
     return result.scalar_one_or_none()
+
 
 def _source_turn_summary(row: SourceTurn) -> dict[str, Any]:
     """把已授权来源行转换为工具和命令可用的摘要。"""
@@ -541,7 +540,6 @@ def _require_limit(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 50:
         raise ValueError("limit must be an integer between 1 and 50")
     return value
-
 
 
 def _event_source_id(event: AstrMessageEvent) -> int | None:

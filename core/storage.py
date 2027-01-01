@@ -243,7 +243,7 @@ class PluginStore:
             await self._migrate_from_version_three(connection)
         else:
             await self._validate_current_schema(connection)
-        await connection.execute(text("PRAGMA user_version=3"))
+        await connection.execute(text("PRAGMA user_version=4"))
 
     async def _migrate_from_version_zero(self, connection) -> None:
         table_info = await connection.execute(text("PRAGMA table_info(source_turns)"))
@@ -715,7 +715,6 @@ def _require_positive_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
     return value
-
 
 
 def _encode_state_node(value: Any) -> list[Any]:
