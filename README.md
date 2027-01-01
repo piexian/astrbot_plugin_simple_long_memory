@@ -8,6 +8,7 @@
 - **记忆注入**：在每次 LLM 请求前，自动召回相关记忆并注入到对话上下文
 - **用户隔离**：通过 `user_id` 实现用户级记忆隔离，互不干扰
 - **跨会话接触记录**：从消息事件记录 Bot 在哪些会话见过用户，辅助跨群聊和私聊巩固印象，不保存消息正文
+- **原文证据归档**：在 AstrBot 访问与安全检查后的真实消息事件中独立保存可见消息链，记录会话、生成、发送、取消和错误状态，不依赖知识库或模型成功
 - **群聊记忆作用域**：支持群聊场景下的记忆归属区分（个人记忆 vs 群共享记忆）
 - **LLM 工具**：5 个普通工具（`memory_recall`、`memory_store`、`memory_update`、`memory_forget`、`memory_contacts`）与 3 个管理员 action 工具（`memory_admin_query`、`memory_admin_mutate`、`memory_admin_ops`）
 - **用户命令**：通过 `/memory` 指令组管理记忆
@@ -76,6 +77,9 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 | 配置路径 | 说明 | 默认值 |
 |---|---|---|
+| `extraction.archive_enabled` | 显式开启独立原文证据采集；默认关闭，明文保留在插件数据库 | `false` |
+| `extraction.archive_unprompted_groups` | 是否采集没有唤醒机器人的群消息 | `false` |
+| `extraction.archive_retention_days` | 插件初始化时清理早于此天数的原文证据；时间未知的迁移行保留；`0` 表示不自动清理 | `30` |
 | `extraction.extraction_interval` | 同一会话累计 N 个有效轮次后触发实时提取 | `20` |
 | `extraction.extraction_min_content_length` | 对话总长度低于此字符数时跳过提取 | `150` |
 | `extraction.memory_ttl_days` | 记忆生命周期（天），超期未召回的低频记忆标记过期；`0` 表示永不过期 | `30` |
@@ -272,7 +276,8 @@ AI 可以通过以下工具主动操作记忆。
 2. **实时提取**：按 `extraction.extraction_interval` 轮次将缓冲对话发送给提取模型，自动存储值得记忆的信息。
 3. **用户隔离**：通过 metadata 中的 scope、owner 和 UMO 过滤读写范围，确保用户间记忆隔离。
 4. **记忆存储**：记忆以向量形式存储在知识库中，支持语义检索。
-5. **后台整理**（可选）：开启 `maintenance.enabled` 后，按 cron 定时执行对话提取、去重合并、关联发现、矛盾检测、审核和清理。
+5. **原文证据**：`archive_enabled` 默认关闭，显式开启后，且 `auto_memorize` 或 `maintenance.enabled` 开启时，插件把通过安全检查的真实入站消息独立写入插件数据目录的 `memory.db`。命令、后台唤醒、维护内部事件、按钮/UI、系统、工具和临时内容不采集；未唤醒群消息还需要显式开启 `archive_unprompted_groups`。主 Agent 使用本次 LLM 请求的会话 `cid`，发送状态由 `after_message_sent` 实际确认；保留期清理独立于采集开关。
+6. **后台整理**（可选）：开启 `maintenance.enabled` 后，按 cron 定时执行对话提取、去重合并、关联发现、矛盾检测、审核和清理。
 
 ### 后台记忆整理
 

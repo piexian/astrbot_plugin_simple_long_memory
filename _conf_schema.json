@@ -266,8 +266,34 @@
     "description": "提取与存储",
     "type": "object",
     "collapsed": true,
-    "hint": "自动提取间隔、最小内容长度、记忆生命周期与扫描分页",
+    "hint": "原文证据采集、自动提取间隔、最小内容长度、生命周期与扫描分页",
     "items": {
+      "archive_enabled": {
+        "description": "启用原文证据采集",
+        "type": "bool",
+        "default": false,
+        "hint": "在通过 AstrBot 访问与安全检查的消息事件中保存可见消息原文；需要同时开启自动记忆或后台整理采集"
+      },
+      "archive_unprompted_groups": {
+        "description": "采集未唤醒群消息",
+        "type": "bool",
+        "default": false,
+        "condition": {
+          "archive_enabled": true
+        },
+        "hint": "开启后保存没有唤醒机器人或 @ 机器人的群消息；默认关闭"
+      },
+      "archive_retention_days": {
+        "description": "原文保留天数",
+        "type": "int",
+        "default": 30,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 1
+        },
+        "hint": "插件初始化时删除早于此天数的原文证据；0 表示不自动清理"
+      },
       "extraction_interval": {
         "description": "记忆提取间隔（轮）",
         "type": "int",

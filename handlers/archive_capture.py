@@ -1,0 +1,208 @@
+"""原文证据采集与 Agent 生命周期状态接入。"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event.filter import EventMessageType
+from astrbot.api.provider import LLMResponse
+
+from ..core.archive import (
+    CONVERSATION_ID_EXTRA,
+    SOURCE_ID_EXTRA,
+    MessageArchive,
+)
+from ..core.protocol import UMOInfo
+
+
+def _is_subagent_run(run_context: Any) -> bool:
+    """判断当前 Agent 运行上下文是否属于原生子代理。"""
+    return bool(getattr(getattr(run_context, "context", None), "is_subagent", False))
+
+
+def _is_group_event(event: AstrMessageEvent) -> bool:
+    """只按平台结构化群组字段或有效 UMO 识别群消息。"""
+    group_id = getattr(event, "get_group_id", lambda: "")()
+    return (
+        bool(str(group_id or "").strip())
+        or UMOInfo.parse(event.unified_msg_origin).is_group
+    )
+
+
+def _config_bool(config: dict[str, Any], key: str, default: bool) -> bool:
+    """只接受配置中的真实布尔值。"""
+    value = config.get(key, default)
+    return value if isinstance(value, bool) else default
+
+
+def _capture_enabled(plugin: Any) -> bool:
+    config = getattr(plugin, "config", {})
+    if not isinstance(config, dict):
+        return False
+    return _config_bool(config, "archive_enabled", False) and (
+        _config_bool(config, "auto_memorize", True)
+        or _config_bool(config, "maintenance_enabled", False)
+    )
+
+
+def _archive(plugin: Any) -> MessageArchive | None:
+    value = getattr(plugin, "_archive", None)
+    return value if isinstance(value, MessageArchive) else None
+
+
+class ArchiveCaptureMixin:
+    """在安全检查后的真实消息事件中保存原文，并记录发送生命周期。"""
+
+    @filter.event_message_type(EventMessageType.ALL)
+    async def capture_archive_message(self, event: AstrMessageEvent) -> None:
+        archive = _archive(self)
+        if archive is None or not _capture_enabled(self):
+            return
+        if getattr(event, "event_kind", "message") == "agent_wakeup":
+            return
+        if getattr(event, "_is_maintenance_internal", False):
+            return
+        if event.is_button_interaction() or event.get_ui_interaction() is not None:
+            return
+        if _is_group_event(event) and not event.is_at_or_wake_command:
+            config = getattr(self, "config", {})
+            if not isinstance(config, dict) or not _config_bool(
+                config, "archive_unprompted_groups", False
+            ):
+                return
+        try:
+            await archive.receive(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[简单长期记忆] 原文消息采集失败: error_type=%s",
+                type(exc).__name__,
+            )
+
+    async def archive_on_agent_begin(
+        self, event: AstrMessageEvent, run_context: Any
+    ) -> None:
+        archive = _archive(self)
+        if archive is None or not _capture_enabled(self):
+            return
+        if _is_subagent_run(run_context):
+            return
+        if getattr(event, "event_kind", "message") == "agent_wakeup":
+            return
+        if getattr(event, "_is_maintenance_internal", False):
+            return
+
+        counts = getattr(self, "_archive_agent_event_counts", None)
+        if isinstance(counts, dict):
+            event_id = id(event)
+            counts[event_id] = counts.get(event_id, 0) + 1
+
+        if event.get_extra(SOURCE_ID_EXTRA, None) is None:
+            return
+        try:
+            cid = event.get_extra(CONVERSATION_ID_EXTRA, None)
+            if not isinstance(cid, str) or not cid.strip():
+                return
+            await archive.bind(event, cid)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[简单长期记忆] 原文会话绑定失败: error_type=%s",
+                type(exc).__name__,
+            )
+
+    async def archive_on_agent_done(
+        self,
+        event: AstrMessageEvent,
+        run_context: Any,
+        response: LLMResponse | None = None,
+    ) -> None:
+        if _is_subagent_run(run_context):
+            return
+        archive = _archive(self)
+        if archive is None or not _capture_enabled(self):
+            return
+
+        reason = str(getattr(run_context, "run_end_reason", "completed") or "completed")
+        reason = reason.rsplit(".", 1)[-1].lower()
+        status = {
+            "cancelled": "cancelled",
+            "error": "error",
+            "failed": "failed",
+            "max_steps": "max_steps",
+        }.get(
+            reason, "error" if getattr(run_context, "run_error", None) else "generated"
+        )
+        assistant_text = ""
+        if status == "generated" and response is not None:
+            if getattr(response, "role", "assistant") == "assistant":
+                assistant_text = str(getattr(response, "completion_text", "") or "")
+        try:
+            await archive.finish(event, status, assistant_text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[简单长期记忆] 原文 Agent 状态更新失败: error_type=%s",
+                type(exc).__name__,
+            )
+        finally:
+            counts = getattr(self, "_archive_agent_event_counts", None)
+            if isinstance(counts, dict):
+                event_id = id(event)
+                active = counts.get(event_id, 0)
+                if active <= 1:
+                    counts.pop(event_id, None)
+                else:
+                    counts[event_id] = active - 1
+
+    async def on_llm_response(
+        self, event: AstrMessageEvent, response: LLMResponse
+    ) -> None:
+        archive = _archive(self)
+        if archive is None or not _capture_enabled(self):
+            return
+        counts = getattr(self, "_archive_agent_event_counts", None)
+        if isinstance(counts, dict) and counts.get(id(event), 0) > 0:
+            return
+        if (
+            response.is_chunk
+            or response.tools_call_name
+            or response.role != "assistant"
+        ):
+            return
+        try:
+            await archive.finish(
+                event,
+                "generated",
+                str(response.completion_text or ""),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[简单长期记忆] 原文生成状态更新失败: error_type=%s",
+                type(exc).__name__,
+            )
+
+    @filter.after_message_sent()
+    async def after_message_sent(self, event: AstrMessageEvent) -> None:
+        archive = _archive(self)
+        if archive is None or not _capture_enabled(self):
+            return
+        result = event.get_result()
+        assistant_text = result.get_plain_text() if result is not None else ""
+        try:
+            await archive.finish(event, "sent", assistant_text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[简单长期记忆] 原文发送状态更新失败: error_type=%s",
+                type(exc).__name__,
+            )

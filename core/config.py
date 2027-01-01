@@ -41,6 +41,9 @@ FIELD_PATHS: dict[tuple[str, ...], tuple[str, ...]] = {
         "linked_min_confidence",
     ),
     ("extraction",): (
+        "archive_enabled",
+        "archive_unprompted_groups",
+        "archive_retention_days",
         "extraction_interval",
         "extraction_min_content_length",
         "memory_ttl_days",

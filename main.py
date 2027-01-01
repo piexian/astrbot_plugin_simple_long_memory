@@ -9,16 +9,17 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import aclosing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 from astrbot.api import logger
 from astrbot.api.agents import TextPart
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
-from astrbot.api.star import Context, Star
+from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.util import SessionWaiter
 
+from .core.archive import CONVERSATION_ID_EXTRA, SOURCE_ID_EXTRA, MessageArchive
 from .core.config import build_flat_config_view
 from .core.extraction import parse_realtime_memories
 from .core.extraction import strip_json_fence as _strip_json_fence_text
@@ -34,6 +35,8 @@ from .core.protocol import (
     validate_owner_ids,
 )
 from .core.recall import bound_query, query_max_chars, recall_timeout
+from .core.storage import PluginStore
+from .handlers.archive_capture import ArchiveCaptureMixin
 from .handlers.button_actions import ButtonActionMixin
 from .handlers.chatui_actions import ChatUIActionMixin
 from .handlers.chatui_views import ChatUIViewMixin
@@ -59,6 +62,8 @@ from .maintenance.memory_gate import (
 from .maintenance.realtime_inbox import RealtimeBatch, RealtimeWindows
 from .maintenance.runner import _MaintenanceEvent
 from .maintenance.scheduler import MaintenanceScheduler
+
+FOREIGN_CONVERSATION_EXTRA = "slm_foreign_conversation"
 
 DEFAULT_RECALL_QUERY_OPTIMIZATION_TIMEOUT = 10
 REALTIME_PROMPT_MAX_CHARS = 20000
@@ -251,6 +256,15 @@ def _read_positive_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         parsed = default
     return max(0, parsed)
+
+
+def _read_retention_days(value: Any, default: int = 30) -> int:
+    """将负数保留期限恢复为默认值，零保留为显式关闭清理。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
 
 
 _SUBAGENT_RESULTS_REMINDER_RE = re.compile(
@@ -508,6 +522,7 @@ def _build_inbox_user_text(
 
 # AstrBot 按入口模块名绑定处理器和工具。
 class MemoryPlugin(
+    ArchiveCaptureMixin,
     CommandMixin,
     LLMToolMixin,
     ButtonActionMixin,
@@ -552,12 +567,17 @@ class MemoryPlugin(
         ] = weakref.WeakKeyDictionary()
         self._pending_event_snapshots_fallback: list[tuple[Any, dict[str, str]]] = []
         self._scheduler: MaintenanceScheduler | None = None
+        self._archive_store: PluginStore | None = None
+        self._archive: MessageArchive | None = None
+        self._archive_agent_events: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._archive_agent_event_counts: dict[int, int] = {}
         self._startup_recovery_lock = asyncio.Lock()
         self._startup_recovered = False
         self._memory_gate: MemoryGate | None = None
 
     async def initialize(self):
-        """插件初始化：校验配置，并尝试立即连接 KB（重载场景）"""
+        """插件初始化：独立初始化原文存储，再校验并连接 KB。"""
+        await self._initialize_archive()
         try:
             self.memory_mgr = MemoryManager(
                 kb_mgr=self.context.kb_manager,
@@ -695,8 +715,43 @@ class MemoryPlugin(
         except Exception as e:
             logger.warning(f"[简单长期记忆] 恢复缓冲写入失败: {e}")
 
+    async def _initialize_archive(self) -> None:
+        """初始化独立原文存储；失败时保留现有 KB 初始化路径。"""
+        if self._archive is not None:
+            return
+        try:
+            store = PluginStore(
+                StarTools.get_data_dir("astrbot_plugin_simple_long_memory")
+                / "memory.db"
+            )
+            await store.initialize()
+            self._archive_store = store
+            self._archive = MessageArchive(store)
+            retention_days = _read_retention_days(
+                self.config.get("archive_retention_days", 30), 30
+            )
+            if retention_days > 0:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+                try:
+                    await self._archive.purge_before(cutoff)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "[简单长期记忆] 原文清理失败: error_type=%s",
+                        type(exc).__name__,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[简单长期记忆] 原文存储初始化失败: error_type=%s",
+                type(exc).__name__,
+            )
+            self._archive = None
+
     async def terminate(self):
-        """插件销毁"""
+        """插件销毁：先停止后台任务，再关闭原文存储。"""
         for waiter in tuple(self._confirmation_waiters):
             waiter.session_controller.stop()
         self._confirmation_waiters.clear()
@@ -716,6 +771,20 @@ class MemoryPlugin(
         await asyncio.gather(*tasks, return_exceptions=True)
         self._background_tasks.clear()
         self._contact_write_times.clear()
+        self._archive_agent_events.clear()
+        self._archive_agent_event_counts.clear()
+        archive_store = self._archive_store
+        self._archive = None
+        if archive_store is not None:
+            try:
+                await archive_store.close()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(
+                    "[简单长期记忆] 原文存储关闭失败: error_type=%s",
+                    type(exc).__name__,
+                )
         logger.info("[简单长期记忆] 插件已卸载")
 
     async def _start_scheduler(self) -> None:
@@ -792,11 +861,12 @@ class MemoryPlugin(
         """在请求开始时绑定对话，避免收口时已经切换到其他 cid。"""
         umo = event.unified_msg_origin
         conversation = request.conversation if request else None
+        foreign_conversation = False
         if conversation is None:
             cid = await self._get_current_conversation_id(umo)
         else:
-            umo = conversation.user_id
-            cid = conversation.cid
+            foreign_conversation = conversation.user_id != umo
+            cid = conversation.cid if not foreign_conversation else None
             if not isinstance(cid, str) or not cid.strip():
                 cid = None
         prompt = (request.prompt if request else event.message_str) or ""
@@ -805,6 +875,7 @@ class MemoryPlugin(
             "sender_id": event.get_sender_id() or "",
             "cid": cid,
             "umo": umo,
+            "foreign_conversation": foreign_conversation,
         }
 
     def _turn_snapshot(
@@ -976,16 +1047,43 @@ class MemoryPlugin(
 
     @filter.on_llm_request()
     async def inject_memories(self, event: AstrMessageEvent, request: ProviderRequest):
-        if not self.memory_mgr or getattr(event, "_is_maintenance_internal", False):
+        if getattr(event, "_is_maintenance_internal", False):
             return
         is_wakeup = _is_wakeup_event(event)
-        if (
-            not is_wakeup
-            and (self._realtime_interval() or self._inbox_collection_active())
-            and not _is_agent_managed_event(self, event)
-        ):
+        if not is_wakeup:
             source = await self._turn_source(event, request)
-            _set_pending_event_snapshot(self, event, source)
+            cid = source.get("cid")
+            event.set_extra(
+                CONVERSATION_ID_EXTRA,
+                cid if isinstance(cid, str) and cid.strip() else None,
+            )
+            event.set_extra(
+                FOREIGN_CONVERSATION_EXTRA,
+                bool(source.get("foreign_conversation", False)),
+            )
+            if (
+                self._archive is not None
+                and event.get_extra(SOURCE_ID_EXTRA, None) is not None
+                and isinstance(cid, str)
+                and cid.strip()
+            ):
+                try:
+                    await self._archive.bind(event, cid)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "[简单长期记忆] 原文会话绑定失败: error_type=%s",
+                        type(exc).__name__,
+                    )
+            if (
+                self.memory_mgr
+                and (self._realtime_interval() or self._inbox_collection_active())
+                and not _is_agent_managed_event(self, event)
+            ):
+                _set_pending_event_snapshot(self, event, source)
+        if not self.memory_mgr:
+            return
         if not self.config.get("auto_memorize", True):
             return
         if is_wakeup:
@@ -1073,6 +1171,7 @@ class MemoryPlugin(
     @filter.on_agent_begin()
     async def on_agent_begin(self, event: AstrMessageEvent, run_context: Any):
         """标记由 Agent 生命周期收口的事件，避免子代理与 Steering 重复触发提取。"""
+        await self.archive_on_agent_begin(event, run_context)
         if not self.memory_mgr:
             return
         if not (self._realtime_interval() or self._inbox_collection_active()):
@@ -1083,6 +1182,9 @@ class MemoryPlugin(
         if _is_subagent_run(run_context):
             return
 
+        if event.get_extra(FOREIGN_CONVERSATION_EXTRA, False):
+            _pop_pending_event_snapshot(self, event)
+            return
         raw_messages = getattr(run_context, "messages", None)
         messages = raw_messages if isinstance(raw_messages, list) else []
         source = _pop_pending_event_snapshot(self, event) or await self._turn_source(
@@ -1109,6 +1211,7 @@ class MemoryPlugin(
         """只让主 Agent 的正常终态提交一次轮次。"""
         if _is_subagent_run(run_context):
             return
+        await self.archive_on_agent_done(event, run_context, response)
         run_state = _pop_agent_run_state(self, event)
         if run_state is None:
             return
@@ -1307,6 +1410,7 @@ class MemoryPlugin(
 
     @filter.on_llm_response()
     async def extract_memories(self, event: AstrMessageEvent, response: LLMResponse):
+        await self.on_llm_response(event, response)
         if (
             not self.memory_mgr
             or _is_wakeup_event(event)
