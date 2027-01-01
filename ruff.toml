@@ -9,8 +9,9 @@ per-file-ignores = { "__init__.py" = ["F401"] }
 
 [lint.flake8-tidy-imports.banned-api]
 "logging".msg = "Use `from astrbot.api import logger` for plugin logging"
-"astrbot.core.logger".msg = "Use `from astrbot.api import logger` for plugin logging"
-"logging.getLogger".msg = "Use `from astrbot.api import logger` for plugin logging"
-"logging.Logger".msg = "Use `from astrbot.api import logger` for plugin logging"
-"astrbot.core.log.logger".msg = "Use `from astrbot.api import logger` for plugin logging"
 "loguru".msg = "Use `from astrbot.api import logger` for plugin logging"
+"structlog".msg = "Use `from astrbot.api import logger` for plugin logging"
+"astrbot.logger".msg = "Use `from astrbot.api import logger` for plugin logging"
+"astrbot.core.logger".msg = "Use `from astrbot.api import logger` for plugin logging"
+"astrbot.core.log".msg = "Use `from astrbot.api import logger` for plugin logging"
+"astrbot.core.LogManager".msg = "Use `from astrbot.api import logger` for plugin logging"
