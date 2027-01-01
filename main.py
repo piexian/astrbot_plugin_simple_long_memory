@@ -19,7 +19,7 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.util import SessionWaiter
 
-from .core.archive import CONVERSATION_ID_EXTRA, MessageArchive
+from .core.archive import CONVERSATION_ID_EXTRA, SOURCE_ID_EXTRA, MessageArchive
 from .core.config import build_flat_config_view
 from .core.extraction import parse_realtime_memories
 from .core.extraction import strip_json_fence as _strip_json_fence_text
@@ -62,6 +62,8 @@ from .maintenance.memory_gate import (
 from .maintenance.realtime_inbox import RealtimeBatch, RealtimeWindows
 from .maintenance.runner import _MaintenanceEvent
 from .maintenance.scheduler import MaintenanceScheduler
+
+FOREIGN_CONVERSATION_EXTRA = "slm_foreign_conversation"
 
 DEFAULT_RECALL_QUERY_OPTIMIZATION_TIMEOUT = 10
 REALTIME_PROMPT_MAX_CHARS = 20000
@@ -254,6 +256,15 @@ def _read_positive_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         parsed = default
     return max(0, parsed)
+
+
+def _read_retention_days(value: Any, default: int = 30) -> int:
+    """将负数保留期限恢复为默认值，零保留为显式关闭清理。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
 
 
 _SUBAGENT_RESULTS_REMINDER_RE = re.compile(
@@ -559,6 +570,7 @@ class MemoryPlugin(
         self._archive_store: PluginStore | None = None
         self._archive: MessageArchive | None = None
         self._archive_agent_events: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._archive_agent_event_counts: dict[int, int] = {}
         self._startup_recovery_lock = asyncio.Lock()
         self._startup_recovered = False
         self._memory_gate: MemoryGate | None = None
@@ -715,7 +727,7 @@ class MemoryPlugin(
             await store.initialize()
             self._archive_store = store
             self._archive = MessageArchive(store)
-            retention_days = _read_positive_int(
+            retention_days = _read_retention_days(
                 self.config.get("archive_retention_days", 30), 30
             )
             if retention_days > 0:
@@ -760,6 +772,7 @@ class MemoryPlugin(
         self._background_tasks.clear()
         self._contact_write_times.clear()
         self._archive_agent_events.clear()
+        self._archive_agent_event_counts.clear()
         archive_store = self._archive_store
         self._archive = None
         if archive_store is not None:
@@ -848,11 +861,12 @@ class MemoryPlugin(
         """在请求开始时绑定对话，避免收口时已经切换到其他 cid。"""
         umo = event.unified_msg_origin
         conversation = request.conversation if request else None
+        foreign_conversation = False
         if conversation is None:
             cid = await self._get_current_conversation_id(umo)
         else:
-            umo = conversation.user_id
-            cid = conversation.cid
+            foreign_conversation = conversation.user_id != umo
+            cid = conversation.cid if not foreign_conversation else None
             if not isinstance(cid, str) or not cid.strip():
                 cid = None
         prompt = (request.prompt if request else event.message_str) or ""
@@ -861,6 +875,7 @@ class MemoryPlugin(
             "sender_id": event.get_sender_id() or "",
             "cid": cid,
             "umo": umo,
+            "foreign_conversation": foreign_conversation,
         }
 
     def _turn_snapshot(
@@ -1042,6 +1057,25 @@ class MemoryPlugin(
                 CONVERSATION_ID_EXTRA,
                 cid if isinstance(cid, str) and cid.strip() else None,
             )
+            event.set_extra(
+                FOREIGN_CONVERSATION_EXTRA,
+                bool(source.get("foreign_conversation", False)),
+            )
+            if (
+                self._archive is not None
+                and event.get_extra(SOURCE_ID_EXTRA, None) is not None
+                and isinstance(cid, str)
+                and cid.strip()
+            ):
+                try:
+                    await self._archive.bind(event, cid)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "[简单长期记忆] 原文会话绑定失败: error_type=%s",
+                        type(exc).__name__,
+                    )
             if (
                 self.memory_mgr
                 and (self._realtime_interval() or self._inbox_collection_active())
@@ -1148,6 +1182,9 @@ class MemoryPlugin(
         if _is_subagent_run(run_context):
             return
 
+        if event.get_extra(FOREIGN_CONVERSATION_EXTRA, False):
+            _pop_pending_event_snapshot(self, event)
+            return
         raw_messages = getattr(run_context, "messages", None)
         messages = raw_messages if isinstance(raw_messages, list) else []
         source = _pop_pending_event_snapshot(self, event) or await self._turn_source(

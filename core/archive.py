@@ -78,9 +78,7 @@ class MessageArchive:
                     async with self.store.get_session() as session:
                         async with session.begin():
                             await session.execute(text("BEGIN IMMEDIATE"))
-                            existing_id = await _find_existing_source(
-                                session, source, user_text
-                            )
+                            existing_id = await _find_existing_source(session, source)
                             if existing_id is not None:
                                 row = await session.get(SourceTurn, existing_id)
                                 if row is None:
@@ -101,7 +99,7 @@ class MessageArchive:
             except IntegrityError:
                 async with self.store.write_lock:
                     async with self.store.get_session() as session:
-                        row_id = await _find_existing_source(session, source, user_text)
+                        row_id = await _find_existing_source(session, source)
                         if row_id is None:
                             raise
             event.set_extra(SOURCE_ID_EXTRA, row_id)
@@ -183,9 +181,7 @@ class MessageArchive:
                     return max(rowcount, 0)
 
 
-async def _find_existing_source(
-    session: Any, source: dict[str, str], user_text: str
-) -> int | None:
+async def _find_existing_source(session: Any, source: dict[str, str]) -> int | None:
     """按平台消息身份查找已归档的同一入站消息。"""
     identity = [
         SourceTurn.platform_id == source["platform_id"],
@@ -193,16 +189,9 @@ async def _find_existing_source(
         SourceTurn.umo == source["umo"],
         SourceTurn.sender_id == source["sender_id"],
     ]
-    if source["message_id"]:
-        identity.append(SourceTurn.message_id == source["message_id"])
-    else:
-        identity.extend(
-            (
-                SourceTurn.message_id == "",
-                SourceTurn.created_at == source["created_at"],
-                SourceTurn.user_text == user_text,
-            )
-        )
+    if not source["message_id"]:
+        return None
+    identity.append(SourceTurn.message_id == source["message_id"])
     result = await session.execute(select(SourceTurn.id).where(*identity).limit(1))
     return result.scalar_one_or_none()
 
@@ -367,7 +356,14 @@ def _require_nonempty_string(value: Any, name: str) -> str:
 
 
 def _assert_same_source(row: SourceTurn, source: dict[str, str]) -> None:
-    if row.umo != source["umo"] or row.sender_id != source["sender_id"]:
+    if (
+        row.umo != source["umo"]
+        or row.bot_id != source["bot_id"]
+        or row.platform_id != source["platform_id"]
+        or row.sender_id != source["sender_id"]
+        or row.message_id != source["message_id"]
+        or (not row.message_id and row.created_at != source["created_at"])
+    ):
         raise ValueError("Event source does not match the archived row")
 
 

@@ -173,7 +173,7 @@ class PluginStore:
             cursor = connection.cursor()
             try:
                 cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+                cursor.execute("PRAGMA busy_timeout=30000")
             finally:
                 cursor.close()
 
@@ -264,11 +264,6 @@ class PluginStore:
                 "SELECT 1 FROM source_turns "
                 "WHERE message_id <> '' "
                 "GROUP BY platform_id, bot_id, message_id, umo, sender_id "
-                "HAVING COUNT(*) > 1 "
-                "UNION ALL "
-                "SELECT 1 FROM source_turns "
-                "WHERE message_id = '' "
-                "GROUP BY platform_id, bot_id, umo, sender_id, created_at, user_text "
                 "HAVING COUNT(*) > 1 LIMIT 1"
             )
         )
@@ -280,13 +275,5 @@ class PluginStore:
                 "idx_source_turns_message_identity "
                 "ON source_turns (platform_id, bot_id, message_id, umo, sender_id) "
                 "WHERE message_id <> ''"
-            )
-        )
-        await connection.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS "
-                "idx_source_turns_without_message_id "
-                "ON source_turns (platform_id, bot_id, umo, sender_id, created_at, user_text) "
-                "WHERE message_id = ''"
             )
         )

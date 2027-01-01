@@ -96,12 +96,10 @@ class ArchiveCaptureMixin:
         if getattr(event, "_is_maintenance_internal", False):
             return
 
-        try:
-            agent_events = getattr(self, "_archive_agent_events", None)
-            if agent_events is not None:
-                agent_events.add(event)
-        except (AttributeError, TypeError):
-            pass
+        counts = getattr(self, "_archive_agent_event_counts", None)
+        if isinstance(counts, dict):
+            event_id = id(event)
+            counts[event_id] = counts.get(event_id, 0) + 1
 
         if event.get_extra(SOURCE_ID_EXTRA, None) is None:
             return
@@ -154,12 +152,14 @@ class ArchiveCaptureMixin:
                 type(exc).__name__,
             )
         finally:
-            try:
-                agent_events = getattr(self, "_archive_agent_events", None)
-                if agent_events is not None:
-                    agent_events.discard(event)
-            except (AttributeError, TypeError):
-                pass
+            counts = getattr(self, "_archive_agent_event_counts", None)
+            if isinstance(counts, dict):
+                event_id = id(event)
+                active = counts.get(event_id, 0)
+                if active <= 1:
+                    counts.pop(event_id, None)
+                else:
+                    counts[event_id] = active - 1
 
     async def on_llm_response(
         self, event: AstrMessageEvent, response: LLMResponse
@@ -167,12 +167,9 @@ class ArchiveCaptureMixin:
         archive = _archive(self)
         if archive is None or not _capture_enabled(self):
             return
-        try:
-            agent_events = getattr(self, "_archive_agent_events", None)
-            if agent_events is not None and event in agent_events:
-                return
-        except (AttributeError, TypeError):
-            pass
+        counts = getattr(self, "_archive_agent_event_counts", None)
+        if isinstance(counts, dict) and counts.get(id(event), 0) > 0:
+            return
         if (
             response.is_chunk
             or response.tools_call_name

@@ -138,6 +138,10 @@ async def test_receive_extracts_visible_text_and_deduplicates_only_same_event(tm
         other_id = await archive.receive(other_event)
         no_id = _event(message_id="", message_str="无 ID")
         no_id_redelivery = _event(message_id="", message_str="无 ID")
+        object.__setattr__(no_id.message_obj, "raw_message", {"event_id": "no-id-1"})
+        object.__setattr__(
+            no_id_redelivery.message_obj, "raw_message", {"event_id": "no-id-1"}
+        )
         no_id_first = await archive.receive(no_id)
         no_id_second = await archive.receive(no_id_redelivery)
 
