@@ -77,7 +77,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 
 | 配置路径 | 说明 | 默认值 |
 |---|---|---|
-| `extraction.archive_enabled` | 启用独立原文证据采集；需要同时开启自动记忆或后台整理 | `true` |
+| `extraction.archive_enabled` | 显式开启独立原文证据采集；默认关闭，明文保留在插件数据库 | `false` |
 | `extraction.archive_unprompted_groups` | 是否采集没有唤醒机器人的群消息 | `false` |
 | `extraction.archive_retention_days` | 插件初始化时清理早于此天数的原文证据；`0` 表示不自动清理 | `30` |
 | `extraction.extraction_interval` | 同一会话累计 N 个有效轮次后触发实时提取 | `20` |
@@ -276,7 +276,7 @@ AI 可以通过以下工具主动操作记忆。
 2. **实时提取**：按 `extraction.extraction_interval` 轮次将缓冲对话发送给提取模型，自动存储值得记忆的信息。
 3. **用户隔离**：通过 metadata 中的 scope、owner 和 UMO 过滤读写范围，确保用户间记忆隔离。
 4. **记忆存储**：记忆以向量形式存储在知识库中，支持语义检索。
-5. **原文证据**：`archive_enabled` 开启且 `auto_memorize` 或 `maintenance.enabled` 开启时，插件把通过安全检查的真实入站消息独立写入插件数据目录的 `memory.db`。命令、后台唤醒、维护内部事件、按钮/UI、系统、工具和临时内容不采集；未唤醒群消息还需要显式开启 `archive_unprompted_groups`。主 Agent 开始运行时绑定会话 `cid`，生成状态不等同于发送成功，只有 `after_message_sent` 事件实际触发时才标记为 `sent`。
+5. **原文证据**：`archive_enabled` 默认关闭，显式开启后，且 `auto_memorize` 或 `maintenance.enabled` 开启时，插件把通过安全检查的真实入站消息独立写入插件数据目录的 `memory.db`。命令、后台唤醒、维护内部事件、按钮/UI、系统、工具和临时内容不采集；未唤醒群消息还需要显式开启 `archive_unprompted_groups`。主 Agent 使用本次 LLM 请求的会话 `cid`，发送状态由 `after_message_sent` 实际确认；保留期清理独立于采集开关。
 6. **后台整理**（可选）：开启 `maintenance.enabled` 后，按 cron 定时执行对话提取、去重合并、关联发现、矛盾检测、审核和清理。
 
 ### 后台记忆整理

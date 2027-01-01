@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from datetime import datetime, timezone
+from stat import S_IMODE
 
 import pytest
 from astrbot.core.agent.message import Message
-from astrbot.core.message.components import Image, Plain
+from astrbot.core.message.components import Image, Json, Plain, Poke
 from astrbot_plugin_simple_long_memory.core.archive import (
     SOURCE_ID_EXTRA,
     MessageArchive,
@@ -63,6 +65,9 @@ async def test_store_migrates_legacy_schema_and_rejects_newer_schema(tmp_path):
 
     store = PluginStore(path)
     await store.initialize()
+    if os.name == "posix":
+        assert S_IMODE(path.stat().st_mode) == 0o600
+        assert S_IMODE(path.parent.stat().st_mode) == 0o700
     try:
         async with store.get_session() as session:
             version = await session.scalar(text("PRAGMA user_version"))
@@ -100,24 +105,43 @@ async def test_receive_extracts_visible_text_and_deduplicates_only_same_event(tm
         event.message_obj.message = [
             Plain("前文"),
             Image.fromURL("https://secret.example/image.png"),
+            Poke(),
+            Json({"kind": "card"}),
             Plain("后文"),
         ]
 
         first_id = await archive.receive(event)
         second_id = await archive.receive(event)
-        other_event = _event(message_id="message-1")
+        redelivery = _event(message_id="message-1")
+        redelivery_id = await archive.receive(redelivery)
+        other_event = _event(message_id="message-2")
         other_id = await archive.receive(other_event)
 
         assert first_id is not None
         assert second_id == first_id
+        assert redelivery_id == first_id
         assert other_id is not None and other_id != first_id
         rows = await _rows(store)
-        assert rows[0].user_text == "前文 [图片] 后文"
+        assert len(rows) == 2
+        assert rows[0].user_text == "前文 [图片] [消息段:poke] [消息段:json] 后文"
         assert "secret.example" not in rows[0].user_text
         assert rows[0].message_id == "message-1"
         assert rows[0].platform_id == "webchat"
         assert rows[0].sender_id == "sender-1"
         assert rows[0].sender_name == "显示名"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_receive_rejects_bot_echo(tmp_path):
+    store = PluginStore(tmp_path / "archive.db")
+    await store.initialize()
+    try:
+        archive = MessageArchive(store)
+        event = _event(sender_id="bot")
+        assert await archive.receive(event) is None
+        assert await _rows(store) == []
     finally:
         await store.close()
 
@@ -204,6 +228,7 @@ async def test_finish_preserves_terminal_status_and_does_not_fake_sent(tmp_path)
 
         with pytest.raises(ValueError):
             await archive.finish(sent_event, "unknown", "不应写入")
+        sent = (await _rows(store))[1]
         assert sent.assistant_text == "实际发送"
     finally:
         await store.close()
@@ -224,6 +249,13 @@ async def test_purge_before_removes_old_rows_and_reopens_database(tmp_path):
         )
         await archive.receive(old_event)
         await archive.receive(new_event)
+        unknown_id = await archive.receive(_event(message_id="unknown"))
+        assert unknown_id is not None
+        async with store.get_session() as session:
+            async with session.begin():
+                unknown = await session.get(SourceTurn, unknown_id)
+                assert unknown is not None
+                unknown.created_at = ""
         assert (
             await archive.purge_before(datetime(2025, 12, 1, tzinfo=timezone.utc)) == 1
         )
@@ -234,6 +266,6 @@ async def test_purge_before_removes_old_rows_and_reopens_database(tmp_path):
     await reopened.initialize()
     try:
         rows = await _rows(reopened)
-        assert [row.message_id for row in rows] == ["new"]
+        assert [row.message_id for row in rows] == ["new", "unknown"]
     finally:
         await reopened.close()

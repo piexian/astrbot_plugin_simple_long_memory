@@ -5,11 +5,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from astrbot.api.event import AstrMessageEvent
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from .storage import PluginStore, SourceTurn
 
 SOURCE_ID_EXTRA = "slm_source_id"
+CONVERSATION_ID_EXTRA = "slm_conversation_id"
 
 _MEDIA_PLACEHOLDERS = {
     "image": "[图片]",
@@ -48,11 +49,11 @@ class MessageArchive:
         self._event_lock = asyncio.Lock()
 
     async def receive(self, event: AstrMessageEvent) -> int | None:
-        """保存一条入站消息，并对同一事件重复调用保持幂等。"""
+        """保存一条入站消息，并对同一平台消息重复投递保持幂等。"""
         async with self._event_lock:
             existing_id = _event_source_id(event)
+            source = _trusted_source(event)
             if existing_id is not None:
-                source = _trusted_source(event)
                 if source is None:
                     raise ValueError("Event identity is unavailable")
                 async with self.store.write_lock:
@@ -63,7 +64,6 @@ class MessageArchive:
                         _assert_same_source(row, source)
                 return existing_id
 
-            source = _trusted_source(event)
             if source is None or _event_is_suppressed(event):
                 return None
             user_text = _extract_visible_text(event)
@@ -73,21 +73,22 @@ class MessageArchive:
             async with self.store.write_lock:
                 async with self.store.get_session() as session:
                     async with session.begin():
-                        existing_id = _event_source_id(event)
+                        existing_id = await _find_existing_source(session, source)
                         if existing_id is not None:
                             row = await session.get(SourceTurn, existing_id)
                             if row is None:
                                 raise ValueError("Archived source row does not exist")
                             _assert_same_source(row, source)
-                            return existing_id
-                        row = SourceTurn(
-                            **source,
-                            user_text=user_text,
-                            status="received",
-                        )
-                        session.add(row)
-                        await session.flush()
-                        row_id = row.id
+                            row_id = existing_id
+                        else:
+                            row = SourceTurn(
+                                **source,
+                                user_text=user_text,
+                                status="received",
+                            )
+                            session.add(row)
+                            await session.flush()
+                            row_id = row.id
                 event.set_extra(SOURCE_ID_EXTRA, row_id)
                 return row_id
 
@@ -156,10 +157,32 @@ class MessageArchive:
             async with self.store.get_session() as session:
                 async with session.begin():
                     result = await session.execute(
-                        delete(SourceTurn).where(SourceTurn.created_at < cutoff_text)
+                        delete(SourceTurn).where(
+                            SourceTurn.created_at != "",
+                            SourceTurn.created_at < cutoff_text,
+                        )
                     )
                     rowcount = int(getattr(result, "rowcount", 0) or 0)
                     return max(rowcount, 0)
+
+
+async def _find_existing_source(session: Any, source: dict[str, str]) -> int | None:
+    """按平台消息身份查找已归档的同一入站消息。"""
+    message_id = source["message_id"]
+    if not message_id:
+        return None
+    result = await session.execute(
+        select(SourceTurn.id)
+        .where(
+            SourceTurn.platform_id == source["platform_id"],
+            SourceTurn.bot_id == source["bot_id"],
+            SourceTurn.message_id == message_id,
+            SourceTurn.umo == source["umo"],
+            SourceTurn.sender_id == source["sender_id"],
+        )
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
 
 
 def _event_source_id(event: AstrMessageEvent) -> int | None:
@@ -187,6 +210,8 @@ def _trusted_source(event: AstrMessageEvent) -> dict[str, str] | None:
     if not umo or not platform_id or not sender_id or created_at is None:
         return None
     if not umo.startswith(f"{platform_id}:"):
+        return None
+    if bot_id and bot_id == sender_id:
         return None
     return {
         "umo": umo,
@@ -259,6 +284,9 @@ def _extract_visible_text(event: AstrMessageEvent) -> str:
         if placeholder is not None:
             parts.append(placeholder)
 
+        else:
+            label = component_type or class_name or "unknown"
+            parts.append(f"[消息段:{label}]")
     return " ".join(parts).strip()
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -60,6 +61,44 @@ _REQUIRED_COLUMNS: Final[dict[str, str]] = {
 }
 
 
+_MIGRATION_STATEMENTS = {
+    "umo": text("ALTER TABLE source_turns ADD COLUMN umo TEXT NOT NULL DEFAULT ''"),
+    "bot_id": text(
+        "ALTER TABLE source_turns ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''"
+    ),
+    "platform_id": text(
+        "ALTER TABLE source_turns ADD COLUMN platform_id TEXT NOT NULL DEFAULT ''"
+    ),
+    "sender_id": text(
+        "ALTER TABLE source_turns ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''"
+    ),
+    "sender_name": text(
+        "ALTER TABLE source_turns ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"
+    ),
+    "message_id": text(
+        "ALTER TABLE source_turns ADD COLUMN message_id TEXT NOT NULL DEFAULT ''"
+    ),
+    "group_id": text(
+        "ALTER TABLE source_turns ADD COLUMN group_id TEXT NOT NULL DEFAULT ''"
+    ),
+    "conversation_id": text(
+        "ALTER TABLE source_turns ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"
+    ),
+    "user_text": text(
+        "ALTER TABLE source_turns ADD COLUMN user_text TEXT NOT NULL DEFAULT ''"
+    ),
+    "assistant_text": text(
+        "ALTER TABLE source_turns ADD COLUMN assistant_text TEXT NOT NULL DEFAULT ''"
+    ),
+    "created_at": text(
+        "ALTER TABLE source_turns ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"
+    ),
+    "status": text(
+        "ALTER TABLE source_turns ADD COLUMN status TEXT NOT NULL DEFAULT 'received'"
+    ),
+}
+
+
 class PluginStore:
     """提供插件独立 SQLite 数据库的异步会话和串行写锁。"""
 
@@ -70,13 +109,20 @@ class PluginStore:
         self._engine: AsyncEngine | None = None
         self._session_factory: async_sessionmaker[AsyncSession] | None = None
 
+    def _restrict_permissions(self) -> None:
+        """限制插件目录和 SQLite 文件仅由当前账户访问。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.path.parent, 0o700)
+        if self.path.exists():
+            os.chmod(self.path, 0o600)
+
     async def initialize(self) -> None:
         """创建或升级数据库，并拒绝无法识别的新版数据库。"""
         async with self._initialize_lock:
             if self._engine is not None:
                 return
 
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._restrict_permissions()
             engine = create_async_engine(
                 URL.create(
                     "sqlite+aiosqlite",
@@ -89,6 +135,7 @@ class PluginStore:
             try:
                 async with engine.begin() as connection:
                     await self._initialize_schema(connection)
+                    self._restrict_permissions()
             except BaseException:
                 await engine.dispose()
                 raise
@@ -158,11 +205,9 @@ class PluginStore:
         elif "id" not in columns:
             raise RuntimeError("Cannot upgrade an invalid source_turns table")
         else:
-            for name, definition in _REQUIRED_COLUMNS.items():
+            for name in _REQUIRED_COLUMNS:
                 if name not in columns:
-                    await connection.execute(
-                        text(f"ALTER TABLE source_turns ADD COLUMN {name} {definition}")
-                    )
+                    await connection.execute(_MIGRATION_STATEMENTS[name])
         await self._validate_current_schema(connection)
         await self._create_indexes(connection)
 

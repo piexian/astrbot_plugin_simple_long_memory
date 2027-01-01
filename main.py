@@ -19,7 +19,7 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.util import SessionWaiter
 
-from .core.archive import MessageArchive
+from .core.archive import CONVERSATION_ID_EXTRA, MessageArchive
 from .core.config import build_flat_config_view
 from .core.extraction import parse_realtime_memories
 from .core.extraction import strip_json_fence as _strip_json_fence_text
@@ -36,7 +36,7 @@ from .core.protocol import (
 )
 from .core.recall import bound_query, query_max_chars, recall_timeout
 from .core.storage import PluginStore
-from .handlers.archive_capture import ArchiveCaptureMixin, _capture_enabled
+from .handlers.archive_capture import ArchiveCaptureMixin
 from .handlers.button_actions import ButtonActionMixin
 from .handlers.chatui_actions import ChatUIActionMixin
 from .handlers.chatui_views import ChatUIViewMixin
@@ -718,7 +718,7 @@ class MemoryPlugin(
             retention_days = _read_positive_int(
                 self.config.get("archive_retention_days", 30), 30
             )
-            if _capture_enabled(self) and retention_days > 0:
+            if retention_days > 0:
                 cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
                 try:
                     await self._archive.purge_before(cutoff)
@@ -1042,6 +1042,11 @@ class MemoryPlugin(
         ):
             source = await self._turn_source(event, request)
             _set_pending_event_snapshot(self, event, source)
+            cid = source.get("cid")
+            event.set_extra(
+                CONVERSATION_ID_EXTRA,
+                cid if isinstance(cid, str) and cid.strip() else None,
+            )
         if not self.config.get("auto_memorize", True):
             return
         if is_wakeup:

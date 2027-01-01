@@ -271,7 +271,7 @@
       "archive_enabled": {
         "description": "启用原文证据采集",
         "type": "bool",
-        "default": true,
+        "default": false,
         "hint": "在通过 AstrBot 访问与安全检查的消息事件中保存可见消息原文；需要同时开启自动记忆或后台整理采集"
       },
       "archive_unprompted_groups": {

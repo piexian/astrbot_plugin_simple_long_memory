@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import Any
 
 from astrbot.api import logger
-from astrbot.api.event import AstrMessageEvent, ResultContentType, filter
+from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.event.filter import EventMessageType
 from astrbot.api.provider import LLMResponse
 
-from ..core.archive import SOURCE_ID_EXTRA, MessageArchive
+from ..core.archive import (
+    CONVERSATION_ID_EXTRA,
+    SOURCE_ID_EXTRA,
+    MessageArchive,
+)
 from ..core.protocol import UMOInfo
 
 
@@ -33,7 +36,7 @@ def _capture_enabled(plugin: Any) -> bool:
     config = getattr(plugin, "config", {})
     if not isinstance(config, dict):
         return False
-    return bool(config.get("archive_enabled", True)) and bool(
+    return bool(config.get("archive_enabled", False)) and bool(
         config.get("auto_memorize", True) or config.get("maintenance_enabled", False)
     )
 
@@ -95,13 +98,8 @@ class ArchiveCaptureMixin:
 
         if event.get_extra(SOURCE_ID_EXTRA, None) is None:
             return
-        get_cid = getattr(self, "_get_current_conversation_id", None)
-        if not callable(get_cid):
-            return
         try:
-            cid = await cast(Callable[[str], Awaitable[Any]], get_cid)(
-                event.unified_msg_origin
-            )
+            cid = event.get_extra(CONVERSATION_ID_EXTRA, None)
             if not isinstance(cid, str) or not cid.strip():
                 return
             await archive.bind(event, cid)
@@ -194,11 +192,6 @@ class ArchiveCaptureMixin:
         if archive is None or not _capture_enabled(self):
             return
         result = event.get_result()
-        if (
-            result is not None
-            and result.result_content_type == ResultContentType.STREAMING_RESULT
-        ):
-            return
         assistant_text = result.get_plain_text() if result is not None else ""
         try:
             await archive.finish(event, "sent", assistant_text)

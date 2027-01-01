@@ -6,11 +6,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from astrbot.api.event import ResultContentType
 from astrbot.api.provider import LLMResponse
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.message.components import Plain
 from astrbot_plugin_simple_long_memory import main as plugin_main
+from astrbot_plugin_simple_long_memory.core.archive import CONVERSATION_ID_EXTRA
 from astrbot_plugin_simple_long_memory.core.storage import SourceTurn
 from astrbot_plugin_simple_long_memory.main import MemoryPlugin
 from real_stack import RealStackTestCase, real_message_event
@@ -52,6 +54,15 @@ class ArchiveCaptureRealStackTests(RealStackTestCase):
     def _message(event, text: str) -> None:
         event.message_obj.message = [Plain(text)]
 
+    async def test_archive_is_opt_in(self):
+        self.plugin.config["archive_enabled"] = False
+        event = real_message_event(message_str="默认不采集")
+        self._message(event, "默认不采集")
+
+        await self.plugin.capture_archive_message(event)
+
+        self.assertEqual(await self._rows(), [])
+
     async def test_private_message_is_archived_and_database_closes(self):
         event = real_message_event(message_str="私聊原文")
         self._message(event, "私聊原文")
@@ -60,6 +71,10 @@ class ArchiveCaptureRealStackTests(RealStackTestCase):
         cid = await self.context.conversation_manager.new_conversation(
             event.unified_msg_origin
         )
+        await self.context.conversation_manager.new_conversation(
+            event.unified_msg_origin
+        )
+        event.set_extra(CONVERSATION_ID_EXTRA, cid)
         await self.plugin.on_agent_begin(
             event,
             ContextWrapper(
@@ -86,8 +101,27 @@ class ArchiveCaptureRealStackTests(RealStackTestCase):
 
         store = self.plugin._archive_store
         self.assertIsNotNone(store)
+        engine = store._engine
+        assert engine is not None
         await self.plugin.terminate()
         self.assertIsNone(store._engine)
+        self.assertIsNone(store._session_factory)
+        self.assertEqual(engine.sync_engine.pool.checkedout(), 0)
+
+    async def test_streaming_send_marks_archived_turn_sent(self):
+        event = real_message_event(message_str="流式原文")
+        self._message(event, "流式原文")
+        await self.plugin.capture_archive_message(event)
+        result = event.make_result().message("流式回复")
+        result.set_result_content_type(ResultContentType.STREAMING_RESULT)
+        event.set_result(result)
+
+        await self.plugin.after_message_sent(event)
+
+        rows = await self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].status, "sent")
+        self.assertEqual(rows[0].assistant_text, "流式回复")
 
     async def test_unprompted_group_command_and_internal_event_are_skipped(self):
         group = real_message_event(
