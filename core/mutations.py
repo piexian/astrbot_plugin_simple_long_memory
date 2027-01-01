@@ -1039,6 +1039,8 @@ class MutationMixin:
         )
         # 构建新 metadata：复制全部旧字段，只更新内容相关字段
         new_metadata = {**old_metadata, **(metadata_updates or {})}
+        if new_content != old_metadata.get("memory_content"):
+            new_metadata.pop("source_conversation_id", None)
         new_metadata["uri"] = new_uri
         new_metadata["kb_doc_id"] = new_doc_id
         new_metadata["memory_content"] = new_content
@@ -2328,13 +2330,27 @@ class MutationMixin:
         )
         links = await self._link_manager.count_links() if self._link_manager else 0
         inbox_backlog, inbox_oldest_at = (0, None)
-        if self.inbox is not None:
+        inbox_status_counts: dict[str, int] = {}
+        if self.inbox is not None and self.inbox.ready:
             inbox_backlog, inbox_oldest_at = await self.inbox.backlog()
+            counts = await self.inbox.status_counts()
+            inbox_status_counts = {
+                status: counts.get(status, 0)
+                for status in (
+                    "pending",
+                    "failed",
+                    "processed",
+                    "skipped",
+                    "upstream_refused",
+                    "realtime_only",
+                )
+            }
         return {
             "deprecated": deprecated,
             "links": links,
             "inbox_backlog": inbox_backlog,
             "inbox_oldest_at": inbox_oldest_at or "",
+            "inbox_status_counts": inbox_status_counts,
         }
 
     async def deprecate_memory(self, uri: str, reason: str = "") -> bool:
@@ -2473,6 +2489,8 @@ class MutationMixin:
                 "merged_from": source_uris,
                 "merged_reason": reason,
             }
+            # 合并结果不能把首条记忆的分支当成共同来源。
+            new_metadata.pop("source_conversation_id", None)
 
             # 写入新记忆（通过 vec_db.insert 自动生成 embedding）
             new_doc_id = str(uuid.uuid4())

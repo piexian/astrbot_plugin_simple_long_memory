@@ -1677,6 +1677,9 @@ class MaintenanceRunner:
         is_personal = scope == MemoryScope.PERSONAL
         try:
             extra = {"created_by": "maintenance_curator"}
+            cid = op.get("source_conversation_id")
+            if isinstance(cid, str) and cid.strip():
+                extra["source_conversation_id"] = cid
             if op.get("_extract_id"):
                 extra["extraction_id"] = op["_extract_id"]
             uri = await self._memory_mgr.store_memory(

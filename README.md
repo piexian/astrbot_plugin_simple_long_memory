@@ -90,7 +90,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | `maintenance.enabled` / `maintenance.model_id` | 后台整理总开关与整理模型 | `false` / 留空 |
 | `maintenance.window` / `maintenance.cron` | 执行时间窗口与周期 cron | `02:00-06:00` / `0 3 * * *` |
 | `maintenance.max_llm_calls` / `maintenance.llm_timeout` / `maintenance.max_ops_per_cycle` | 每周期 LLM 调用上限、单次超时（秒，后台整理与实时提取共用）与操作数上限 | `50` / `120` / `100` |
-| `maintenance.extract.*` | 对话提取：开关、提取模型、时间间隙 `30` 分钟、块字符上限 `8000`、每周期块数 `20`、预算占比 `0.6` | 启用 |
+| `maintenance.extract.*` | 对话提取：开关、提取模型、时间间隙 `30` 分钟、切块配置 `8000` 字符（实际阈值最高 `2000`）、每周期最多 `20` 块、预算占比 `0.6` | 启用 |
 | `maintenance.organizer.*` | 整理师：开关、模型、巡检批量 `30`、合并采样上限 `200` | 启用 |
 | `maintenance.analyst.*` | 分析师：开关、新建关联 `20`、合并 `5`、矛盾 `20`、采样上限 `200` | 启用 |
 | `maintenance.reviewer.*` | 审核与核验：开关、模型、附加提示、每周期核验 `2` 次、阈值 `0.6`、待审队列 `500` | 启用 |
@@ -127,6 +127,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 ```
 
 - 所有命令前缀跟随 AstrBot 的 `wake_prefix` 配置，下面以 `/` 为例。参数中的 `<...>` 表示必填值，`[...]` 表示可选值。
+- 带普通唤醒前缀的对话仍可采集。以 `/` 开头的消息和已识别的命令不进入提取缓冲。
 - 未知参数、缺少参数值或禁止的位置参数会直接报错；新增命令（`add`/`edit`/`restore`/`run`/`show`）与管理过滤还会拒绝重复参数。参数值含空格时请使用引号。
 - 管理员命令（`add`/`edit`/`restore`/`deprecate` 的管理操作、`run`、`rebuild`、`review`、`stats --all` 及 `list`/`search` 管理过滤）只需管理员身份，不受 `sharing.enable_admin_tools` 开关影响；普通用户仅能在本人权限内操作。
 - `--all` 仅管理员可用；`--user` 在 `list`/`search` 中可与 `--all` 及其他过滤条件同用，在 `clear` 中与 `--all` 互斥。
@@ -143,7 +144,7 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | `edit` | `<URI>`、`[--content <正文>]`、`[--disclosure <触发条件>]`、`[--importance 1-5]`、`[--scope <范围>]`、`[--domain <域>]` | 原地编辑保留 URI 与关联边；普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），不可改 scope/domain，所有修改均需过准入闸门；管理员可切换 scope/domain。切入或切出 `global` 时使用管理员当前会话；原会话不是群聊而目标为 `group` 时，使用管理员当前群聊。其他切换保留原用户和会话。 |
 | `restore` | `<URI>` | 仅恢复尚未物理清理的废弃记忆，不重嵌入；普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），管理员可恢复任意记录。 |
 | `deprecate` | `<URI>` | 废弃活跃记忆，保留记录与关联；权限与 `restore` 一致：普通用户限本人主归属 `personal`（`sharing.global_memory=false` 时要求原 UMO），管理员可废弃任意记录。 |
-| `stats` | `[--all]` | 无参数时统计当前用户；`--all`（管理员）额外输出已废弃数、关联边数、待审（含溢出）与溢出条数、缓冲待提取行数及最老时间。 |
+| `stats` | `[--all]` | 无参数时统计当前用户；`--all`（管理员）另显示已废弃数、关联边数、待审（含溢出）和溢出条数、待提取积压及最老时间，以及缓冲表中待处理、失败、已处理、已跳过、拒答隔离和仅实时的行数。 |
 | `run` | `<purge\|extract\|organizer\|analyst\|reviewer\|cycle>` | 管理员真实执行；`purge` 仅物理清理，不触碰提取日志与待审队列；`extract`/`organizer`/`analyst` 只跑指定提案来源并按审核开关审核落库；`reviewer` 用 organizer+analyst 生成提案并强制真实审核执行，不自动批准人工待审。 |
 | `test` | `[purge\|extract\|organizer\|analyst\|reviewer\|cycle]` | 无子参数执行真实存储读写、召回、删除测试；指定后台阶段时固定 dry-run；管理员专用。 |
 | `forget` | `<URI>`、`[--user <用户ID>]` | URI 必填；普通用户只能删除自己的记录；管理员不带 `--user` 按 URI 删除全部匹配记录，带 `--user` 只删除指定用户记录。 |
@@ -152,6 +153,8 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 | `review` | `[list\|detail [ID]\|approve <ID>\|reject <ID>\|approve-all\|clear]` | 不带参数等同 `list`；ChatUI 下可通过列表卡片打开详情或右侧工作台查看完整内容与关联，并可直接废弃涉及记忆；`detail` 输出指定条目详情；`approve`/`reject` 逐条批准或废案；`clear` 清空待审队列与溢出。`approve-all` 预览显示 pending 总数与最多前 10 个 ID（不含溢出），内部核对全部 ID 与操作指纹（不展示指纹），新增条目、重复 ID 或操作变化都会拒绝执行，失败保留待审。 |
 
 > `list`/`search`/`add` 的 `--user` 仅按当前平台实例解析：接受原始 ID 或完整的当前平台前缀（`platform_<ID>`），其他含 `_` 的字符串按当前平台原始 ID 处理（如 `qq_bot` 平台的 `a_b` 解析为 `qq_bot_a_b`），不跨实例路由；旧 `clear`/`forget` 的 `--user` 不适用此规则。
+
+管理员可先用 `/memory stats --all` 查看积压，再用 `/memory test extract` 试跑一批。试跑可能调用模型，但不改变缓冲状态。用 `/memory run extract` 真实处理一批，按报告中的剩余行数、最老时间、块数上限和预算延期决定是否继续。积压只统计仍可提取的行，不含已隔离或重试耗尽的行。
 
 #### 命令示例
 ```text
@@ -288,7 +291,15 @@ AI 可以通过以下工具主动操作记忆。
 3. **分析师**：余弦 ≥0.7 预筛候选对，排除已连边，发现关联和矛盾
 4. **审核员**：复核操作建议，approve 执行 / reject 跳过 / controversial 待人工审核
 
-**夜间对话提取**：自动记忆开启或缓冲采集激活时，对话写入插件内的 MaintenanceInbox 缓冲表，不再读取平台消息历史或 ConversationV2。整理周期按 `maintenance.extract.segment_time_gap_minutes`（默认 30 分钟）和 `maintenance.extract.segment_max_chars`（默认 8000 字符）纯规则切分对话块，经准入闸门后提取新增或更新建议，闲聊可零产出。提取预算默认占每周期 LLM 上限的 60%（`maintenance.extract.extract_llm_budget_ratio`）。
+**核验来源**：实时和夜间提取的新记忆记录来源会话。自动核验只读取与来源 `UMO + conversation_id` 一致的对话和缓冲行。来源缺失或冲突时不读取对话上下文。
+
+**夜间对话提取**：自动记忆开启或缓冲采集激活时，对话写入插件的 MaintenanceInbox，不读取平台消息历史或 ConversationV2。插件按 `UMO + conversation_id` 分开切块，相邻轮次间隔超过 `maintenance.extract.segment_time_gap_minutes`（默认 30 分钟）就另起一块。`maintenance.extract.segment_max_chars` 默认 8000，实际切块阈值限制在 64–2000 字符；单轮不拆分，闸门最多读取 2000 字符正文。
+
+最近 10 分钟仍有新消息且未达到切块阈值的尾块暂留。用户文本不足 `extraction.extraction_min_content_length`（默认 150 字符）的短块跳过，因字符上限拆开的块仍送闸门判定。
+
+每轮按会话轮转，默认最多选 20 块（`maintenance.extract.extract_max_blocks_per_cycle`）。闸门和提取共用每周期模型调用额度的 60%（`maintenance.extract.extract_llm_budget_ratio` 默认值）。只有长期价值概率 ≥ 0.7，且人格或行为控制、情绪或积怨、临时或系统噪声三项风险概率均 < 0.5，闸门才放行。积压不会降低阈值。
+
+真实执行时，低价值或高风险块标为跳过。上游拒绝闸门请求时隔离该批所有块，整理师拒答时隔离当前块，均不自动重试。整理师技术故障或输出无效时，本轮推迟同一会话分支的后续提取，其他分支可继续。
 
 已产出操作的对话块在操作写入成功、审核明确拒绝或进入人工待审队列后才标记完成；写入失败、操作超限或预算不足时保留待处理，重启后继续。可用 `maintenance.extract.extract_enabled` 整体关闭。
 

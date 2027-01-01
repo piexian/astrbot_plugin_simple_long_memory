@@ -637,6 +637,29 @@ class _ChatUIBareMemoryCommandFilter(filter.CustomFilter):
         return re.sub(r"\s+", " ", event.get_message_str().strip()) == "memory"
 
 
+def _format_extract_diagnostics(
+    metrics: dict[str, Any], pending_rows: int | None, oldest_pending_at: str | None
+) -> str:
+    """按本轮报告汇总切块、闸门和提取结果，不读取缓冲正文。"""
+    parts = []
+    inbox = metrics.get("inbox")
+    if inbox:
+        parts.append(
+            f"缓冲行 {inbox['rows_fetched']}，"
+            f"短块跳过={inbox['blocks_skipped_short']}，"
+            f"静默期暂留块={inbox['blocks_held_quiet']}，"
+            f"无效 UMO 行={inbox['invalid_umo_skipped']}，"
+            f"因块数上限延期={'是' if inbox['block_cap_reached'] else '否'}"
+        )
+    if metrics:
+        parts.append(format_extract_counts(metrics))
+    parts.append(
+        f"待处理行={pending_rows if pending_rows is not None else '未知'}，"
+        f"最老时间={oldest_pending_at or '—'}"
+    )
+    return "，".join(parts)
+
+
 class CommandMixin:
     """记忆管理指令与会话确认。"""
 
@@ -1170,6 +1193,7 @@ class CommandMixin:
                 "overflow": overflow,
                 "inbox_backlog": admin_stats["inbox_backlog"],
                 "inbox_oldest_at": admin_stats["inbox_oldest_at"],
+                "inbox_status_counts": admin_stats["inbox_status_counts"],
             }
         )
         return result
@@ -2845,6 +2869,13 @@ class CommandMixin:
                 count = len(manifest.operations) if manifest.parsed else 0
                 parsed = "成功" if manifest.parsed else "失败"
                 lines.append(f"  {name}: 提案 {count}，解析 {parsed}")
+            if name == "extract" and (manifest is not None or stage == "extract"):
+                diagnostics = _format_extract_diagnostics(
+                    manifest.metrics if manifest else {},
+                    report.pending_rows,
+                    report.oldest_pending_at,
+                )
+                lines.append(f"    {diagnostics}")
         if report.reviewer_verdicts or stage != "purge":
             approved = sum(
                 v.get("verdict") == "approve" for v in report.reviewer_verdicts
@@ -2900,15 +2931,18 @@ class CommandMixin:
                 )
             )
         extract = result.get("extract")
-        if isinstance(extract, dict):
+        if isinstance(extract, dict) and (
+            stage == "extract" or extract.get("metrics") or extract.get("error")
+        ):
             metrics = extract.get("metrics") or {}
-            inbox_stats = metrics.get("inbox") or {}
+            diagnostics = _format_extract_diagnostics(
+                metrics, result.get("pending_rows"), result.get("oldest_pending_at")
+            )
             report.append(
                 f"  extract: 解析 {'成功' if extract.get('parsed') else '失败'}，"
-                f"缓冲行 {inbox_stats.get('rows_fetched', 0)}，{format_extract_counts(metrics)}，"
-                f"待处理行={result.get('pending_rows')}，最老时间={result.get('oldest_pending_at') or '—'}，"
                 f"新增提案={metrics.get('created', 0)}，更新提案={metrics.get('updated', 0)}"
             )
+            report.append(f"    {diagnostics}")
         for name in ("organizer", "analyst"):
             manifest = result.get(name)
             if isinstance(manifest, dict):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
@@ -627,6 +627,17 @@ def _format_memory_detail(detail: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_inbox_status_counts(counts: dict[str, int]) -> str:
+    """显示缓冲表当前各状态的行数，待提取积压另按可重试条件统计。"""
+    if not counts:
+        return "缓冲行状态: 暂不可用"
+    return (
+        f"缓冲行状态: 待处理={counts['pending']}，失败={counts['failed']}，"
+        f"已处理={counts['processed']}，已跳过={counts['skipped']}，"
+        f"拒答隔离={counts['upstream_refused']}，仅实时={counts['realtime_only']}"
+    )
+
+
 def _chatui_view_supported(event: AstrMessageEvent) -> bool:
     """当前平台是否支持 ChatUI 交互视图。"""
     return bool(getattr(event.platform_meta, "support_ui_interaction", False))
@@ -769,7 +780,7 @@ class ChatUIViewMixin:
         memory_mgr: MemoryManager
 
         _build_review_snapshot_summary: Callable[..., Any]
-        _collect_memory_stats: Callable[..., Any]
+        _collect_memory_stats: Callable[..., Awaitable[dict[str, Any] | None]]
         _get_cmd_prefix: Callable[..., Any]
         _preview_clear_memories: Callable[..., Any]
         _resolve_review_memories: Callable[..., Any]
@@ -1172,9 +1183,12 @@ class ChatUIViewMixin:
         is_admin = event.is_admin()
         effective_all = bool(all_users and is_admin)
         if stats is None:
-            stats = await self._collect_memory_stats(
+            collected = await self._collect_memory_stats(
                 event, all_users=effective_all, include_scopes=True
             )
+            stats = collected if collected is not None else {}
+        if effective_all and not notice and not error and preview is None:
+            notice = _format_inbox_status_counts(stats.get("inbox_status_counts", {}))
         return {
             "admin": is_admin,
             "all_users": effective_all,
@@ -1205,6 +1219,7 @@ class ChatUIViewMixin:
                     f"  待审溢出: {stats['overflow']}",
                     f"  缓冲待提取: {stats['inbox_backlog']}",
                     f"  最老缓冲时间: {stats['inbox_oldest_at'] or '无'}",
+                    f"  {_format_inbox_status_counts(stats['inbox_status_counts'])}",
                 ]
             )
         return "\n".join(lines)
@@ -1215,7 +1230,8 @@ class ChatUIViewMixin:
         """生成个人或全局统计文本；全局模式读取插件 KV 中待审与溢出条目。"""
         if all_users and not event.is_admin():
             return "该操作需要管理员权限"
-        stats = await self._collect_memory_stats(event, all_users=all_users)
+        collected = await self._collect_memory_stats(event, all_users=all_users)
+        stats = collected if collected is not None else {}
         return self._format_memory_stats_text(stats, all_users=all_users)
 
     def _new_console_preview(

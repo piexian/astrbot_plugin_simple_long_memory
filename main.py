@@ -483,11 +483,7 @@ def _is_inbox_command_turn(message_str: str) -> bool:
 
 
 def _is_inbox_command_event(event: Any) -> bool:
-    """核心消费过唤醒前缀或原生标记为命令的轮次视为命令调用。
-
-    唤醒检查阶段消费斜杠前缀后 message_str 不再带 "/"，需要靠
-    _consumed_wake_prefix 标记识别；Discord 等平台另有原生 is_slash_command。
-    """
+    """保留普通唤醒词，只排除斜杠和核心已匹配的命令。"""
     is_slash_command = getattr(event, "is_slash_command", None)
     if callable(is_slash_command):
         try:
@@ -495,10 +491,8 @@ def _is_inbox_command_event(event: Any) -> bool:
                 return True
         except Exception:
             pass
-    try:
-        return bool(event.get_extra("_consumed_wake_prefix"))
-    except Exception:
-        return False
+    prefix = event.get_extra("_consumed_wake_prefix") or ""
+    return prefix.startswith("/") or bool(event.get_extra("handlers_parsed_params"))
 
 
 def _build_inbox_user_text(
@@ -796,15 +790,21 @@ class MemoryPlugin(
         self, event: AstrMessageEvent, request: ProviderRequest | None = None
     ) -> dict:
         """在请求开始时绑定对话，避免收口时已经切换到其他 cid。"""
-        cid = getattr(request.conversation, "cid", None) if request else None
-        if not cid:
-            cid = await self._get_current_conversation_id(event.unified_msg_origin)
+        umo = event.unified_msg_origin
+        conversation = request.conversation if request else None
+        if conversation is None:
+            cid = await self._get_current_conversation_id(umo)
+        else:
+            umo = conversation.user_id
+            cid = conversation.cid
+            if not isinstance(cid, str) or not cid.strip():
+                cid = None
         prompt = (request.prompt if request else event.message_str) or ""
         return {
             "prompt": prompt[: self.MAX_SNAPSHOT_CHARS],
             "sender_id": event.get_sender_id() or "",
             "cid": cid,
-            "umo": event.unified_msg_origin,
+            "umo": umo,
         }
 
     def _turn_snapshot(
@@ -1148,7 +1148,9 @@ class MemoryPlugin(
                 "[简单长期记忆] 读取当前会话 cid 失败: error_type=%s", type(e).__name__
             )
             return None
-        return str(cid or "")
+        if cid is None:
+            return ""
+        return cid if isinstance(cid, str) and cid.strip() else None
 
     async def _finish_memory_turn(
         self,
@@ -1368,7 +1370,9 @@ class MemoryPlugin(
         windows: RealtimeWindows,
         batch: RealtimeBatch,
     ) -> None:
-        parsed = UMOInfo.parse(event.unified_msg_origin)
+        if event.unified_msg_origin != batch.umo:
+            raise ValueError("realtime batch origin mismatch")
+        parsed = UMOInfo.parse(batch.umo)
         prompt, senders, conversation = self._realtime_input(parsed, batch.snapshots)
         plan = batch.plan
         if plan and plan.get("refused"):
@@ -1412,11 +1416,11 @@ class MemoryPlugin(
                         plan["store"].append(candidate)
                 plan["gate"] = unavailable
                 await windows.save_plan(batch.key, plan)
-            source = _MaintenanceEvent(
-                event.unified_msg_origin, batch.snapshots[-1]["sender_id"]
-            )
+            source = _MaintenanceEvent(batch.umo, batch.snapshots[-1]["sender_id"])
             while plan["store"]:
-                await self._store_realtime_candidate(source, senders, plan["store"][0])
+                await self._store_realtime_candidate(
+                    source, senders, plan["store"][0], batch.conversation_id
+                )
                 plan["store"].pop(0)
                 await windows.save_plan(batch.key, plan)
             if plan["gate"]:
@@ -1460,7 +1464,11 @@ class MemoryPlugin(
         return parse_realtime_memories(response.completion_text, session_type)
 
     async def _store_realtime_candidate(
-        self, event: _MaintenanceEvent, senders: list[str], mem: dict
+        self,
+        event: _MaintenanceEvent,
+        senders: list[str],
+        mem: dict,
+        conversation_id: str,
     ) -> None:
         scope = mem["scope"]
         owners = []
@@ -1485,7 +1493,10 @@ class MemoryPlugin(
             topics=mem["topics"],
             owner_sender_ids=owners,
             allowed_sender_ids=senders,
-            extra_metadata={"extraction_id": mem["extraction_id"]},
+            extra_metadata={
+                "extraction_id": mem["extraction_id"],
+                "source_conversation_id": conversation_id,
+            },
             deduplicate=True,
         )
 

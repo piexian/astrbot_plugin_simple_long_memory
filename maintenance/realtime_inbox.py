@@ -49,6 +49,8 @@ class RealtimeBatch:
     key: str
     snapshots: list[dict]
     plan: dict | None
+    umo: str
+    conversation_id: str
 
 
 class RealtimeWindows:
@@ -178,7 +180,8 @@ class RealtimeWindows:
                 rows = (
                     await session.execute(
                         text(
-                            "SELECT id, realtime_snapshot, realtime_plan FROM maintenance_inbox "
+                            "SELECT id, umo, conversation_id, realtime_snapshot, "
+                            "realtime_plan FROM maintenance_inbox "
                             "WHERE realtime_batch = :key AND status != 'upstream_refused' "
                             "AND realtime_snapshot IS NOT NULL ORDER BY id"
                         ),
@@ -194,11 +197,16 @@ class RealtimeWindows:
             if not readers:
                 break
             await asyncio.gather(*(done.wait() for done in readers))
+        umo, cid = rows[0].umo, rows[0].conversation_id
+        if any(row.umo != umo or row.conversation_id != cid for row in rows):
+            raise ValueError("realtime batch spans multiple conversations")
         plan = rows[0].realtime_plan
         return RealtimeBatch(
-            key,
-            [json.loads(row.realtime_snapshot) for row in rows],
-            json.loads(plan) if plan else None,
+            key=key,
+            snapshots=[json.loads(row.realtime_snapshot) for row in rows],
+            plan=json.loads(plan) if plan else None,
+            umo=umo,
+            conversation_id=cid,
         )
 
     async def save_plan(self, key: str, plan: dict[str, Any]) -> None:

@@ -1503,7 +1503,7 @@ class RebuildMixin:
                     "topics": item.get("topics", []),
                     "memory_content": content,
                 }
-                for key in ("created_by", "extraction_id"):
+                for key in ("created_by", "extraction_id", "source_conversation_id"):
                     if key in item:
                         metadata[key] = item[key]
 

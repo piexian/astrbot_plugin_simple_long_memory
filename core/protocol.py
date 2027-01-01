@@ -238,6 +238,7 @@ class MemoryMetadata:
     merged_from: list[str] = field(default_factory=list)
     merged_reason: str = ""
     created_by: str = ""
+    source_conversation_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """转换为字典格式"""

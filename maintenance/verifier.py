@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 from astrbot.api import logger
@@ -63,6 +64,32 @@ class VerificationTask:
     conversation_id: str = ""
     question: str = ""  # 核验任务描述（不要求含正文）
 
+    @classmethod
+    def from_memories(
+        cls, kind: str, first: dict[str, Any], *others: dict[str, Any], question: str
+    ) -> VerificationTask:
+        """只有所有候选的来源一致时才绑定核验分支。"""
+        meta = first.get("metadata", {})
+        umo = meta.get("umo")
+        cid = meta.get("source_conversation_id")
+        for other in others:
+            source = other.get("metadata", {})
+            if source.get("umo") != umo:
+                umo = ""
+            if source.get("source_conversation_id") != cid:
+                cid = ""
+        if not isinstance(umo, str) or not UMOInfo.parse(umo).is_valid:
+            umo = ""
+        if not umo or not isinstance(cid, str) or not cid.strip():
+            cid = ""
+        return cls(
+            kind=kind,
+            uris=tuple(mem["uri"] for mem in (first, *others)),
+            umo=umo,
+            conversation_id=cid,
+            question=question,
+        )
+
 
 def build_verification_task_prompt(task: VerificationTask) -> str:
     """构造单任务核验提示，只含候选标识与提案描述。"""
@@ -107,9 +134,8 @@ class MaintenanceVerifier:
         """
         proposals: list[dict[str, Any]] = []
         executed = 0
-        for task in tasks[: max(0, int(allowance))]:
-            if not task.uris:
-                continue
+        candidates = (task for task in tasks if task.uris and task.umo)
+        for task in islice(candidates, max(0, int(allowance))):
             executed += await self._verify_one(task, proposals)
         return proposals, executed
 
@@ -276,19 +302,20 @@ class MaintenanceVerifier:
         return submit_verification
 
     async def _conversation_context(self, task: VerificationTask) -> str:
-        """有界读取同 UMO 的会话事件与缓冲行；跨会话一律拒绝。"""
-        lines: list[str] = []
-        conversation_lines = await self._conversation_store_context(task)
-        lines.extend(conversation_lines)
-        inbox_lines = await self._inbox_context(task.umo)
-        lines.extend(inbox_lines)
-        text = "\n".join(lines)
-        return text[:VERIFICATION_CONTEXT_MAX_CHARS]
+        """仅在来源确定时读取对应分支的可见对话。"""
+        cid = task.conversation_id
+        if not task.umo or not isinstance(cid, str) or not cid.strip():
+            return ""
+        lines = await self._conversation_store_context(task)
+        if lines is None:
+            return ""
+        lines.extend(await self._inbox_context(task))
+        return "\n".join(lines)[:VERIFICATION_CONTEXT_MAX_CHARS]
 
-    async def _conversation_store_context(self, task: VerificationTask) -> list[str]:
-        """从 ConversationStore 读 message.appended 原始事件，压缩后仍可见。"""
-        if not task.conversation_id:
-            return []
+    async def _conversation_store_context(
+        self, task: VerificationTask
+    ) -> list[str] | None:
+        """返回原始事件中的可见文本，归属冲突时用 None 阻止继续查询缓冲表。"""
         conv_mgr = getattr(self._context, "conversation_manager", None)
         store = getattr(getattr(conv_mgr, "db", None), "conversation_store", None)
         if store is None:
@@ -302,12 +329,12 @@ class MaintenanceVerifier:
             return []
         if snapshot is None:
             return []
-        owner_umo = str(getattr(snapshot.conversation, "umo", "") or "")
-        if owner_umo != task.umo:
-            logger.info(
-                "[简单长期记忆] 核验拒绝跨会话读取: cid=%s", task.conversation_id
-            )
-            return []
+        if (
+            snapshot.conversation.umo != task.umo
+            or snapshot.conversation.conversation_id != task.conversation_id
+        ):
+            logger.info("[简单长期记忆] 核验拒绝读取来源不符的会话")
+            return None
         try:
             events = await store.events(
                 task.conversation_id,
@@ -324,23 +351,30 @@ class MaintenanceVerifier:
         events.reverse()  # 恢复时间顺序
         lines: list[str] = []
         for event in events:
-            payload = getattr(event, "payload", None) or {}
-            message = payload.get("message") if isinstance(payload, dict) else None
-            if not isinstance(message, dict):
+            payload = event.payload
+            if not isinstance(payload, dict) or payload.get("_no_save"):
+                continue
+            message = payload.get("message")
+            if not isinstance(message, dict) or message.get("_no_save"):
+                continue
+            role = message.get("role")
+            if role not in ("user", "assistant"):
                 continue
             text = extract_plain_text(message.get("content"))
             if not text:
                 continue
-            lines.append(f"[{message.get('role', '')}] {text}")
+            lines.append(f"[{role}] {text}")
         return lines
 
-    async def _inbox_context(self, umo: str) -> list[str]:
-        """同 UMO 缓冲行作为会话上下文补充（无 cid 时为主要来源）。"""
+    async def _inbox_context(self, task: VerificationTask) -> list[str]:
+        """只补充与任务的来源会话和分支都一致的缓冲行。"""
         inbox = getattr(self._memory_mgr, "inbox", None)
         if inbox is None or not inbox.ready:
             return []
         rows = await inbox.fetch_recent_rows_for_umo(
-            umo, limit=VERIFICATION_INBOX_MAX_ROWS
+            task.umo,
+            conversation_id=task.conversation_id,
+            limit=VERIFICATION_INBOX_MAX_ROWS,
         )
         return [render_turn_line(row) for row in rows]
 
