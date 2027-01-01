@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -17,11 +18,16 @@ from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
 from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
 from astrbot.core.message.components import Plain
-from astrbot_plugin_simple_long_memory.core.storage import PluginStateStore
+from astrbot_plugin_simple_long_memory.core.storage import (
+    MemorySourceStore,
+    PluginStateStore,
+    PluginStore,
+)
 from astrbot_plugin_simple_long_memory.maintenance.extraction_journal import (
     JOURNAL_KV_KEY,
     ExtractionJournal,
 )
+from astrbot_plugin_simple_long_memory.maintenance.inbox import InboxRecord
 from astrbot_plugin_simple_long_memory.maintenance.runner import MaintenanceRunner
 from real_stack import (
     CHAT_PROVIDER_ID,
@@ -37,6 +43,79 @@ from sqlalchemy import text
 
 
 class RealtimeWindowTests(RealStackTestCase):
+    async def test_realtime_batch_links_all_source_turns(self):
+        directory = tempfile.TemporaryDirectory(prefix="slm-source-links-")
+        self.addCleanup(directory.cleanup)
+        store = PluginStore(Path(directory.name) / "memory.db")
+        await store.initialize()
+        self.addAsyncCleanup(store.close)
+        source_store = MemorySourceStore(store)
+        self.mgr.set_source_store(source_store)
+
+        umo = "webchat:FriendMessage:realtime-sources"
+        cid = "realtime-cid"
+        snapshots = [
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "text": "第一条来源",
+                        "sender_id": "realtime-sources",
+                    },
+                    {"role": "assistant", "text": "收到"},
+                ],
+                "sender_id": "realtime-sources",
+                "timestamp": 1,
+            },
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "text": "第二条来源",
+                        "sender_id": "realtime-sources",
+                    },
+                    {"role": "assistant", "text": "收到"},
+                ],
+                "sender_id": "realtime-sources",
+                "timestamp": 2,
+            },
+        ]
+        for source_id, snapshot in zip((401, 402), snapshots, strict=True):
+            await self.mgr.inbox.append(
+                InboxRecord(
+                    umo=umo,
+                    platform_id="webchat",
+                    session_type="private",
+                    session_id="realtime-sources",
+                    conversation_id=cid,
+                    sender_id="realtime-sources",
+                    sender_name="测试用户",
+                    user_text=snapshot["messages"][0]["text"],
+                    assistant_brief="收到",
+                    source_id=source_id,
+                ),
+                snapshot=snapshot,
+                nightly=True,
+            )
+        keys = await self.mgr.inbox.realtime.prepare(
+            umo, cid, 2, lambda rows: iter([[row_id for row_id, _ in rows]])
+        )
+        batch = await self.mgr.inbox.realtime.load(keys[0])
+        self.assertIsNotNone(batch)
+        self.assertEqual(batch.source_ids, [401, 402])
+
+        self.server.queue_chat(
+            json.dumps([{"content": "实时来源记忆", "subject": "realtime-sources"}])
+        )
+        event = plugin_main._MaintenanceEvent(umo, "realtime-sources")
+        await self.plugin._process_realtime_batch(event, self.mgr.inbox.realtime, batch)
+
+        (doc,) = await self.active_docs()
+        metadata = json.loads(doc["metadata"])
+        self.assertEqual(
+            await source_store.list_source_ids(metadata["uri"]), [401, 402]
+        )
+
     async def asyncSetUp(self):
         await self.start_stack(
             with_plugin=True,

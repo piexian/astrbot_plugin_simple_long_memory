@@ -10,11 +10,17 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from astrbot_plugin_simple_long_memory.core.prompts import sanitize_memory_content
 from astrbot_plugin_simple_long_memory.core.protocol import UMOInfo
+from astrbot_plugin_simple_long_memory.core.storage import (
+    MemorySourceStore,
+    PluginStore,
+)
 from astrbot_plugin_simple_long_memory.maintenance.agents.curator import (
     SOURCE_EXCERPT_MAX_CHARS,
     CuratorAgent,
@@ -128,6 +134,7 @@ async def _seed_turn(
     umo="qq:private:u1",
     minutes_ago=60,
     created_at: datetime | None = None,
+    source_id: int | None = None,
 ):
     """写入一条真实缓冲记录，默认按 minutes_ago 回推时间。"""
     parsed = UMOInfo.parse(umo)
@@ -144,6 +151,7 @@ async def _seed_turn(
         user_text=text,
         assistant_brief="助手简短回复",
         created_at=created_at.isoformat(),
+        source_id=source_id,
     )
     return await inbox.append(record)
 
@@ -195,6 +203,16 @@ class _ExtractionCase(RealStackTestCase):
             llm=self.make_llm(max_calls=max_calls),
             config=config or {},
         )
+
+    async def enable_source_links(self):
+        directory = TemporaryDirectory(prefix="slm-source-links-")
+        self.addCleanup(directory.cleanup)
+        store = PluginStore(Path(directory.name) / "memory.db")
+        await store.initialize()
+        self.addAsyncCleanup(store.close)
+        source_store = MemorySourceStore(store)
+        self.mgr.set_source_store(source_store)
+        return source_store
 
     async def journal(self):
         return await self.plugin.get_kv_data(JOURNAL_KV_KEY, None)
@@ -347,16 +365,92 @@ class RunnerExtractionTests(_ExtractionCase):
     async def extract(self, runner, *, dry_run=False):
         return await runner._run_extraction(dry_run=dry_run)
 
+    async def test_nightly_create_links_sources_and_replays_idempotently(self):
+        source_store = await self.enable_source_links()
+        await _seed_turn(
+            self.inbox,
+            text="夜间来源可追溯" * 40,
+            minutes_ago=90,
+            source_id=101,
+        )
+        self.server.set_decision_factory(_gate_script("approve"))
+        self.server.queue_chat(_reply(memories=[_proposal("夜间记忆")]))
+        runner = self.runner()
+
+        manifest = await self.extract(runner)
+        op = manifest.operations[0]
+        self.assertTrue(await runner.execute_approved(op))
+        self.assertTrue(await runner.execute_approved(op))
+        await runner._extract_journal.acknowledge(op)
+        await runner._settle_inbox_blocks()
+
+        docs = await self.active_docs()
+        self.assertEqual(len(docs), 1)
+        uri = json.loads(docs[0]["metadata"])["uri"]
+        self.assertEqual(await source_store.list_source_ids(uri), [101])
+        self.assertEqual((await self.inbox.status_counts()).get("processed"), 1)
+
+    async def test_nightly_update_keeps_old_sources_and_adds_new_sources(self):
+        source_store = await self.enable_source_links()
+        umo = "qq:FriendMessage:u1"
+        old_uri = await self.store_old_memory("旧偏好", umo=umo)
+        await source_store.link(old_uri, 201, 1)
+        await _seed_turn(
+            self.inbox,
+            umo=umo,
+            text="新增来源支持更新" * 40,
+            minutes_ago=90,
+            source_id=202,
+        )
+        self.server.set_decision_factory(_gate_script("approve"))
+        self.server.queue_chat(
+            _reply(
+                updates=[{"uri": old_uri, "new_content": "新偏好", "reason": "变更"}]
+            )
+        )
+        runner = self.runner()
+
+        manifest = await self.extract(runner)
+        self.assertEqual(len(manifest.operations), 1)
+        op = manifest.operations[0]
+        self.assertTrue(await runner.execute_approved(op))
+
+        docs = await self.active_docs()
+        updated = next(
+            json.loads(doc["metadata"])
+            for doc in docs
+            if json.loads(doc["metadata"])["memory_content"] == "新偏好"
+        )
+        old_links = await source_store.list_sources(old_uri)
+        new_links = await source_store.list_sources(updated["uri"])
+        self.assertEqual(
+            {(row["memory_version"], row["source_id"]) for row in old_links},
+            {(1, 201)},
+        )
+        self.assertEqual(
+            {(row["memory_version"], row["source_id"]) for row in new_links},
+            {(2, 201), (2, 202)},
+        )
+
     async def test_missing_source_id_rows_still_extract(self):
+        source_store = await self.enable_source_links()
         await _seed_turn(self.inbox, text="旧行没有原文 ID" * 30, minutes_ago=90)
         self.server.set_decision_factory(_gate_script("approve"))
         self.server.queue_chat(_reply(memories=[_proposal("旧行仍可提取")]))
+        runner = self.runner()
 
-        manifest = await self.extract(self.runner())
+        manifest = await self.extract(runner)
 
         self.assertTrue(manifest.parsed)
         self.assertEqual(len(manifest.operations), 1)
         self.assertEqual((await self.inbox.export_all())[0]["source_id"], None)
+        op = manifest.operations[0]
+        self.assertTrue(await runner.execute_approved(op))
+        await runner._extract_journal.acknowledge(op)
+        await runner._settle_inbox_blocks()
+        docs = await self.active_docs()
+        uri = json.loads(docs[0]["metadata"])["uri"]
+        self.assertEqual(await source_store.list_sources(uri), [])
 
     async def test_gate_outcomes_drive_rows_and_split_long_blocks(self):
         # 字符上限把连续两轮切成两个块，闸门分别判定

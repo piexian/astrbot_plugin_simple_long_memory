@@ -18,6 +18,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.util import SessionController, SessionFilter, SessionWaiter
 
+from ..core.archive import ArchiveAuthorizationError
 from ..core.kb_readiness import KBNotReadyError
 from ..core.prompts import ALLOWED_MEMORY_TYPES, VALID_TOOL_DOMAINS
 from ..core.prompts import sanitize_memory_content as _sanitize_memory_content
@@ -1287,6 +1288,194 @@ class CommandMixin:
             )
             return
         yield event.plain_result(await self._run_maintenance_stage(event, normalized))
+
+    async def cmd_source(self, event: AstrMessageEvent):
+        """显式查询或删除已授权的原文来源证据。"""
+        archive = getattr(self, "_archive", None)
+        if archive is None:
+            yield event.plain_result("原文来源存档不可用")
+            return
+        args_text = _parse_command_args(event, "memory source")
+        try:
+            tokens = shlex.split(args_text)
+        except ValueError as exc:
+            yield event.plain_result(f"参数解析失败: {exc}")
+            return
+        if not tokens or tokens[0].lower() not in {"query", "delete"}:
+            yield event.plain_result(
+                "用法: /memory source query [source_id] [--umo UMO --conversation-id CID "
+                "--sender-id ID --limit 1-50]\n"
+                "或 /memory source delete <source_id>；管理员删除需精确指定 "
+                "--umo、--conversation-id 和 --sender-id"
+            )
+            return
+        action = tokens.pop(0).lower()
+        parsed, err = _parse_strict_options(
+            " ".join(tokens),
+            value_options=frozenset(
+                {"--umo", "--conversation-id", "--sender-id", "--limit"}
+            ),
+        )
+        if err:
+            yield event.plain_result(err)
+            return
+        options = parsed["options"]
+        positional = parsed["positional"]
+        source_id: int | None = None
+        if positional:
+            if len(positional.split()) != 1:
+                yield event.plain_result("source_id 必须是单个正整数")
+                return
+            try:
+                source_id = int(positional)
+            except ValueError:
+                yield event.plain_result("source_id 必须是单个正整数")
+                return
+            if source_id <= 0:
+                yield event.plain_result("source_id 必须是单个正整数")
+                return
+        if action == "delete" and not event.is_admin() and source_id is None:
+            yield event.plain_result("普通用户删除必须指定 source_id")
+            return
+        if (
+            action == "delete"
+            and not event.is_admin()
+            and any(
+                key in options
+                for key in ("--conversation-id", "--sender-id", "--limit")
+            )
+        ):
+            yield event.plain_result(
+                "普通用户删除只接受 source_id，可选的 --umo 必须是当前 UMO"
+            )
+            return
+        if event.is_admin():
+            access_check = getattr(self, "_check_admin_tool_access", None)
+            if callable(access_check):
+                access_check = cast(
+                    Callable[[AstrMessageEvent], str | None], access_check
+                )
+                access_err = access_check(event)
+                if access_err:
+                    yield event.plain_result(access_err)
+                    return
+        values = {
+            "umo": options.get("--umo", ""),
+            "conversation_id": options.get("--conversation-id", ""),
+            "sender_id": options.get("--sender-id", ""),
+        }
+        if action == "query":
+            try:
+                limit = int(options.get("--limit", "10"))
+            except ValueError:
+                yield event.plain_result("limit 必须是 1 到 50 的整数")
+                return
+            if not 1 <= limit <= 50:
+                yield event.plain_result("limit 必须是 1 到 50 的整数")
+                return
+            try:
+                records = await archive.query(
+                    event,
+                    source_id=source_id,
+                    umo=values["umo"],
+                    conversation_id=values["conversation_id"],
+                    sender_id=values["sender_id"],
+                    limit=limit,
+                )
+            except ArchiveAuthorizationError as exc:
+                yield event.plain_result(f"原文查询未授权: {exc}")
+                return
+            except (TypeError, ValueError) as exc:
+                yield event.plain_result(f"原文查询参数无效: {exc}")
+                return
+            if not records:
+                yield event.plain_result("没有找到来源记录")
+                return
+            lines = ["[原文来源记录]"]
+            for record in records:
+                lines.append(
+                    f"source_id={record['source_id']} umo={record['umo']} "
+                    f"conversation_id={record['conversation_id']} "
+                    f"sender_id={record['sender_id']} created_at={record['created_at']}\n"
+                    f"原文: {record['user_text']}"
+                )
+            yield event.plain_result("\n".join(lines))
+            return
+
+        try:
+            if not event.is_admin():
+                result = await archive.delete(
+                    event, source_id=source_id, umo=values["umo"]
+                )
+            else:
+                if not all(
+                    values[name] for name in ("umo", "conversation_id", "sender_id")
+                ):
+                    yield event.plain_result(
+                        "管理员删除必须精确指定 --umo、--conversation-id 和 --sender-id"
+                    )
+                    return
+                preview = await archive.preview_delete(
+                    event,
+                    source_id=source_id,
+                    umo=values["umo"],
+                    conversation_id=values["conversation_id"],
+                    sender_id=values["sender_id"],
+                )
+                if not preview["count"]:
+                    yield event.plain_result("没有找到精确目标的来源记录")
+                    return
+                with _confirmation_session(
+                    event,
+                    _get_confirmation_waiters(self),
+                    text=(
+                        "[原文来源删除确认]\n"
+                        f"UMO: {values['umo']}\n"
+                        f"conversation_id: {values['conversation_id']}\n"
+                        f"sender_id: {values['sender_id']}\n"
+                        f"预计删除来源行: {preview['count']}\n"
+                        "不会输出或保留原文；请在本会话发送“确认”执行，发送“取消”放弃"
+                    ),
+                ) as (prompt, wait):
+                    if prompt is not None:
+                        yield prompt
+                    confirmation = await wait()
+                if confirmation.status == "timeout":
+                    yield event.plain_result("确认超时，操作未执行")
+                    return
+                if confirmation.status == "busy":
+                    yield event.plain_result("已有待确认操作，请先发送“确认”或“取消”")
+                    return
+                if confirmation.status != "confirmed":
+                    yield event.plain_result("操作已取消，未删除来源记录")
+                    return
+                event = confirmation.event or event
+                result = await archive.delete(
+                    event,
+                    source_id=source_id,
+                    umo=values["umo"],
+                    conversation_id=values["conversation_id"],
+                    sender_id=values["sender_id"],
+                    expected_fingerprint=str(preview["fingerprint"]),
+                )
+        except ArchiveAuthorizationError as exc:
+            yield event.plain_result(f"原文删除未授权: {exc}")
+            return
+        except (TypeError, ValueError) as exc:
+            yield event.plain_result(f"原文删除参数无效: {exc}")
+            return
+        if result["status"] == "changed":
+            yield event.plain_result("确认期间来源目标已变化，请重新预览确认")
+        elif result["status"] == "not_found":
+            yield event.plain_result("没有找到来源记录")
+        else:
+            yield event.plain_result(
+                "来源证据已删除: "
+                f"source_turns={result['source_turns']}, "
+                f"source_memory_links={result['source_memory_links']}, "
+                f"inbox_rows={result['inbox_rows']}, "
+                f"memory_records={result['memory_records']}"
+            )
 
     async def cmd_forget(self, event: AstrMessageEvent):
         if err := _ensure_initialized(self.memory_mgr):

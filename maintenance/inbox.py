@@ -771,6 +771,45 @@ class MaintenanceInbox:
             realtime_extracted=any(row.realtime_extracted for row in rows),
         )
 
+    async def source_ids_for_rows(self, row_ids: list[int]) -> list[int] | None:
+        """按 Inbox 行读取已有原文 ID；缺失来源只返回其余有效 ID。"""
+        ids = [int(row_id) for row_id in row_ids if int(row_id) > 0]
+        if not ids:
+            return []
+        if not self._initialized:
+            return None
+        try:
+            vec_db = await self._ready_vec_db()
+            doc_storage = vec_db.document_storage
+            placeholders = ", ".join(f":row_{index}" for index in range(len(ids)))
+            async with doc_storage.get_session() as session:
+                from sqlalchemy import text as sa_text
+
+                rows = (
+                    await session.execute(
+                        sa_text(
+                            "SELECT source_id FROM maintenance_inbox "
+                            f"WHERE id IN ({placeholders}) ORDER BY id"
+                        ),
+                        {f"row_{index}": row_id for index, row_id in enumerate(ids)},
+                    )
+                ).all()
+                return list(
+                    dict.fromkeys(
+                        int(row.source_id)
+                        for row in rows
+                        if row.source_id is not None
+                        and not isinstance(row.source_id, bool)
+                        and int(row.source_id) > 0
+                    )
+                )
+        except Exception as e:
+            logger.warning(
+                "[简单长期记忆] 提取来源 ID 读取失败: error_type=%s",
+                type(e).__name__,
+            )
+            return None
+
     async def export_all(self) -> list[dict[str, Any]] | None:
         """导出全部缓冲行（用于 KB 迁移）；失败返回 None。"""
         try:

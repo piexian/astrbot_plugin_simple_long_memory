@@ -63,7 +63,10 @@ IMPORTANCE_NOT_INT = "Error: importance must be an integer between 1 and 5, got 
 IMPORTANCE_LOW = "Error: importance must be between 1 and 5, got 0"
 IMPORTANCE_HIGH = "Error: importance must be between 1 and 5, got 6"
 GROUP_SCOPE_ONLY = "Error: scope 'group' can only be used in group chats"
-ADMIN_TOOL_DISABLED = "Error: administrator memory tools are disabled in plugin config"
+ADMIN_TOOL_DISABLED = (
+    "Error: administrator memory management tools are disabled in plugin config; "
+    "no memory was changed; ordinary memory_forget and /memory forget command are separate paths"
+)
 ADMIN_TOOL_ONLY = "Error: only administrators can use memory admin tools"
 ADMIN_OWNER_REQUIRED = (
     "Error: owner_id is required for scope 'personal' (owner_user_id)"
@@ -816,6 +819,13 @@ class AdministratorMemoryToolTests(_PluginCase):
 
     async def test_admin_removal_validates_target_and_rechecks_fingerprint(self):
         admin = _event(sender="admin", admin=True)
+        self.plugin.config["enable_admin_tools"] = False
+        self.assertEqual(
+            await self.remove_admin(admin, "facts://global-rule", "global"),
+            ADMIN_TOOL_DISABLED,
+        )
+        await self.assert_memory_uri("facts://global-rule")
+        self.plugin.config["enable_admin_tools"] = True
         # 非管理员一律拒绝
         member = _event(sender="u1")
         self.assertEqual(
@@ -1506,6 +1516,9 @@ class UserMemoryToolTests(_PluginCase):
         self.assertTrue(recalled.startswith("<user_history_info>\n"))
         self.assertIn("用户常驻杭州，做后端开发", recalled)
         self.assertNotIn("用户常驻成都，做前端开发", recalled)
+        self.assertIn(
+            "scope=personal | owner_id=qq_u1 | current_session_match=true", recalled
+        )
 
         # update：保留域、作用域与重要度，旧记录下线，越权修改被拒
         uri = await self.mgr.store_memory(

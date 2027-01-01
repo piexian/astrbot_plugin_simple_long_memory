@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
-from sqlalchemy import Integer, Text, event, text
+from sqlalchemy import Integer, Text, UniqueConstraint, event, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -21,8 +21,9 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-CURRENT_SCHEMA_VERSION: Final = 2
+CURRENT_SCHEMA_VERSION: Final = 4
 SCHEMA_VERSION: Final = CURRENT_SCHEMA_VERSION
+SOURCE_TURN_RELATION: Final = "source_turn"
 SQLITE_BUSY_TIMEOUT_MS: Final = 30_000
 _STATE_JSON_MARKER: Final = "astrbot_plugin_simple_long_memory_state"
 _STATE_JSON_VERSION: Final = 1
@@ -51,12 +52,38 @@ class SourceTurn(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False, default="received")
 
 
+class DeletedSourceTurn(Base):
+    __tablename__ = "deleted_source_turns"
+
+    source_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    deleted_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class PluginState(Base):
     __tablename__ = "plugin_state"
 
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     value_json: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class SourceMemoryLink(Base):
+    __tablename__ = "source_memory_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "memory_uri",
+            "memory_version",
+            "source_id",
+            "relation",
+            name="uq_source_memory_links_identity",
+        ),
+    )
+
+    memory_uri: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    memory_version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    relation: Mapped[str] = mapped_column(Text, primary_key=True)
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 _REQUIRED_COLUMNS: Final[dict[str, str]] = {
@@ -210,9 +237,13 @@ class PluginStore:
             await self._migrate_from_version_zero(connection)
         elif version == 1:
             await self._migrate_from_version_one(connection)
+        elif version == 2:
+            await self._migrate_from_version_two(connection)
+        elif version == 3:
+            await self._migrate_from_version_three(connection)
         else:
             await self._validate_current_schema(connection)
-        await connection.execute(text("PRAGMA user_version=2"))
+        await connection.execute(text("PRAGMA user_version=4"))
 
     async def _migrate_from_version_zero(self, connection) -> None:
         table_info = await connection.execute(text("PRAGMA table_info(source_turns)"))
@@ -238,11 +269,19 @@ class PluginStore:
                     )
                 )
         await self._create_plugin_state_table(connection)
+        await self._create_source_memory_links_table(connection)
         await self._validate_current_schema(connection)
 
     async def _migrate_from_version_one(self, connection) -> None:
         await self._validate_source_schema(connection)
         await self._create_plugin_state_table(connection)
+        await self._create_source_memory_links_table(connection)
+        await self._validate_current_schema(connection)
+
+    async def _migrate_from_version_two(self, connection) -> None:
+        await self._validate_source_schema(connection)
+        await self._create_plugin_state_table(connection)
+        await self._create_source_memory_links_table(connection)
         await self._validate_current_schema(connection)
 
     @staticmethod
@@ -253,9 +292,18 @@ class PluginStore:
                 "Plugin database source_turns.id must be the primary key"
             )
 
+    async def _migrate_from_version_three(self, connection) -> None:
+        await self._validate_source_schema(connection)
+        await self._create_plugin_state_table(connection)
+        await self._create_source_memory_links_table(connection)
+        await self._create_deleted_source_turns_table(connection)
+        await self._validate_current_schema(connection)
+
     async def _validate_current_schema(self, connection) -> None:
         await self._validate_source_schema(connection)
         await self._validate_plugin_state_schema(connection)
+        await self._validate_source_memory_links_schema(connection)
+        await self._create_deleted_source_turns_table(connection)
         await self._create_indexes(connection)
 
     @staticmethod
@@ -294,6 +342,56 @@ class PluginStore:
             raise RuntimeError("Plugin state key is not the primary key")
 
     @staticmethod
+    async def _create_source_memory_links_table(connection) -> None:
+        await connection.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS source_memory_links ("
+                "memory_uri TEXT NOT NULL, "
+                "source_id INTEGER NOT NULL, "
+                "memory_version INTEGER NOT NULL, "
+                "relation TEXT NOT NULL, "
+                "created_at TEXT NOT NULL, "
+                "UNIQUE (memory_uri, memory_version, source_id, relation)"
+                ")"
+            )
+        )
+
+    @staticmethod
+    async def _create_deleted_source_turns_table(connection) -> None:
+        await connection.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS deleted_source_turns ("
+                "source_id INTEGER PRIMARY KEY, "
+                "deleted_at TEXT NOT NULL"
+                ")"
+            )
+        )
+
+    @staticmethod
+    async def _validate_source_memory_links_schema(connection) -> None:
+        table_info = await connection.execute(
+            text("PRAGMA table_info(source_memory_links)")
+        )
+        columns = {str(row[1]) for row in table_info.fetchall()}
+        required = {
+            "memory_uri",
+            "source_id",
+            "memory_version",
+            "relation",
+            "created_at",
+        }
+        if required - columns:
+            raise RuntimeError("Plugin database is missing source_memory_links columns")
+        await connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "idx_source_memory_links_unique "
+                "ON source_memory_links "
+                "(memory_uri, memory_version, source_id, relation)"
+            )
+        )
+
+    @staticmethod
     async def _create_indexes(connection) -> None:
         await connection.execute(
             text(
@@ -327,6 +425,296 @@ class PluginStore:
                 "WHERE message_id <> ''"
             )
         )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_source_memory_links_memory "
+                "ON source_memory_links (memory_uri, memory_version)"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_source_memory_links_source "
+                "ON source_memory_links (source_id)"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_source_memory_links_memory "
+                "ON source_memory_links (memory_uri, memory_version)"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_source_memory_links_source "
+                "ON source_memory_links (source_id)"
+            )
+        )
+
+
+class SourceLinkStore:
+    """保存记忆 URI 与原文行之间的版本化关系。"""
+
+    def __init__(self, store: PluginStore) -> None:
+        self.store = store
+
+    async def link(
+        self,
+        memory_uri: str,
+        source_id: int,
+        memory_version: int = 1,
+        relation: str = SOURCE_TURN_RELATION,
+    ) -> bool:
+        memory_uri = _require_link_text(memory_uri, "memory_uri")
+        source_id = _require_positive_int(source_id, "source_id")
+        memory_version = _require_positive_int(memory_version, "memory_version")
+        relation = _require_link_text(relation, "relation")
+        created_at = datetime.now(timezone.utc).isoformat()
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    await session.execute(
+                        text(
+                            "INSERT OR IGNORE INTO source_memory_links "
+                            "(memory_uri, source_id, memory_version, relation, created_at) "
+                            "VALUES (:memory_uri, :source_id, :memory_version, "
+                            ":relation, :created_at)"
+                        ),
+                        {
+                            "memory_uri": memory_uri,
+                            "source_id": source_id,
+                            "memory_version": memory_version,
+                            "relation": relation,
+                            "created_at": created_at,
+                        },
+                    )
+        return True
+
+    async def list_sources(
+        self,
+        memory_uri: str,
+        memory_version: int | None = None,
+        relation: str | None = None,
+    ) -> list[dict[str, Any]]:
+        memory_uri = _require_link_text(memory_uri, "memory_uri")
+        params: dict[str, Any] = {"memory_uri": memory_uri}
+        where = ["memory_uri = :memory_uri"]
+        if memory_version is not None:
+            params["memory_version"] = _require_positive_int(
+                memory_version, "memory_version"
+            )
+            where.append("memory_version = :memory_version")
+        if relation is not None:
+            params["relation"] = _require_link_text(relation, "relation")
+            where.append("relation = :relation")
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                rows = (
+                    await session.execute(
+                        text(
+                            "SELECT memory_uri, source_id, memory_version, relation, "
+                            "created_at FROM source_memory_links WHERE "
+                            + " AND ".join(where)
+                            + " ORDER BY memory_version, source_id, relation"
+                        ),
+                        params,
+                    )
+                ).mappings()
+                return [dict(row) for row in rows]
+
+    async def list_source_ids(
+        self, memory_uri: str, memory_version: int | None = None
+    ) -> list[int]:
+        rows = await self.list_sources(memory_uri, memory_version=memory_version)
+        return list(dict.fromkeys(int(row["source_id"]) for row in rows))
+
+    async def copy_links(
+        self,
+        source_uri: str,
+        target_uri: str,
+        source_version: int | None = None,
+        target_version: int | None = None,
+        *,
+        relation: str | None = None,
+    ) -> int:
+        source_uri = _require_link_text(source_uri, "source_uri")
+        target_uri = _require_link_text(target_uri, "target_uri")
+        if target_version is None:
+            target_version = 1
+        target_version = _require_positive_int(target_version, "target_version")
+        params: dict[str, Any] = {"source_uri": source_uri}
+        where = ["memory_uri = :source_uri"]
+        if source_version is not None:
+            params["source_version"] = _require_positive_int(
+                source_version, "source_version"
+            )
+            where.append("memory_version = :source_version")
+        if relation is not None:
+            params["relation"] = _require_link_text(relation, "relation")
+            where.append("relation = :relation")
+        created_at = datetime.now(timezone.utc).isoformat()
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    rows = (
+                        await session.execute(
+                            text(
+                                "SELECT source_id, relation FROM source_memory_links "
+                                "WHERE " + " AND ".join(where)
+                            ),
+                            params,
+                        )
+                    ).all()
+                    if not rows:
+                        return 0
+                    await session.execute(
+                        text(
+                            "INSERT OR IGNORE INTO source_memory_links "
+                            "(memory_uri, source_id, memory_version, relation, created_at) "
+                            "VALUES (:target_uri, :source_id, :target_version, "
+                            ":relation, :created_at)"
+                        ),
+                        [
+                            {
+                                "target_uri": target_uri,
+                                "source_id": int(row.source_id),
+                                "target_version": target_version,
+                                "relation": str(row.relation),
+                                "created_at": created_at,
+                            }
+                            for row in rows
+                        ],
+                    )
+                    return len(rows)
+
+    async def delete_links_by_source_ids(
+        self, source_ids: list[int] | tuple[int, ...] | set[int]
+    ) -> int:
+        """按来源行 ID 删除全部版本和关系的来源链接。"""
+        normalized = list(
+            dict.fromkeys(
+                _require_positive_int(source_id, "source_id")
+                for source_id in source_ids
+            )
+        )
+        if not normalized:
+            return 0
+        placeholders = ", ".join(f":source_{index}" for index in range(len(normalized)))
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    result = await session.execute(
+                        text(
+                            "DELETE FROM source_memory_links WHERE source_id IN ("
+                            + placeholders
+                            + ")"
+                        ),
+                        {
+                            f"source_{index}": source_id
+                            for index, source_id in enumerate(normalized)
+                        },
+                    )
+                    return max(0, int(getattr(result, "rowcount", 0) or 0))
+
+    async def deleted_source_ids(
+        self, source_ids: list[int] | tuple[int, ...] | set[int]
+    ) -> set[int]:
+        """返回已被不可恢复删除的来源行 ID。"""
+        normalized = list(
+            dict.fromkeys(
+                _require_positive_int(source_id, "source_id")
+                for source_id in source_ids
+            )
+        )
+        if not normalized:
+            return set()
+        placeholders = ", ".join(f":source_{index}" for index in range(len(normalized)))
+        async with self.store.get_session() as session:
+            rows = await session.execute(
+                text(
+                    "SELECT source_id FROM deleted_source_turns WHERE source_id IN ("
+                    + placeholders
+                    + ")"
+                ),
+                {
+                    f"source_{index}": source_id
+                    for index, source_id in enumerate(normalized)
+                },
+            )
+            return {int(row[0]) for row in rows}
+
+    async def source_ids_exist(
+        self, source_ids: list[int] | tuple[int, ...] | set[int]
+    ) -> set[int]:
+        """返回仍存在于原文归档表中的来源行 ID。"""
+        normalized = list(
+            dict.fromkeys(
+                _require_positive_int(source_id, "source_id")
+                for source_id in source_ids
+            )
+        )
+        if not normalized:
+            return set()
+        placeholders = ", ".join(f":source_{index}" for index in range(len(normalized)))
+        async with self.store.get_session() as session:
+            rows = await session.execute(
+                text("SELECT id FROM source_turns WHERE id IN (" + placeholders + ")"),
+                {
+                    f"source_{index}": source_id
+                    for index, source_id in enumerate(normalized)
+                },
+            )
+            return {int(row[0]) for row in rows}
+
+    async def delete_links(
+        self,
+        memory_uri: str | list[str] | tuple[str, ...] | set[str],
+        memory_version: int | None = None,
+        relation: str | None = None,
+    ) -> int:
+        if isinstance(memory_uri, str):
+            uris = [_require_link_text(memory_uri, "memory_uri")]
+        else:
+            uris = [_require_link_text(uri, "memory_uri") for uri in memory_uri]
+        if not uris:
+            return 0
+        params: dict[str, Any] = {f"uri_{index}": uri for index, uri in enumerate(uris)}
+        placeholders = ", ".join(f":uri_{index}" for index in range(len(uris)))
+        where = [f"memory_uri IN ({placeholders})"]
+        if memory_version is not None:
+            params["memory_version"] = _require_positive_int(
+                memory_version, "memory_version"
+            )
+            where.append("memory_version = :memory_version")
+        if relation is not None:
+            params["relation"] = _require_link_text(relation, "relation")
+            where.append("relation = :relation")
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    result = await session.execute(
+                        text(
+                            "DELETE FROM source_memory_links WHERE "
+                            + " AND ".join(where)
+                        ),
+                        params,
+                    )
+                    return max(0, int(getattr(result, "rowcount", 0) or 0))
+
+
+class MemorySourceStore(SourceLinkStore):
+    """记忆侧使用的原文来源存储接口，保留 SourceLinkStore 的 API。"""
+
+
+def _require_link_text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
 
 
 def _encode_state_node(value: Any) -> list[Any]:

@@ -22,6 +22,10 @@ from astrbot_plugin_simple_long_memory.core.mutations import (
     TTL_EXPIRE_WHERE_CLAUSE,
 )
 from astrbot_plugin_simple_long_memory.core.protocol import format_memory_content
+from astrbot_plugin_simple_long_memory.core.storage import (
+    MemorySourceStore,
+    PluginStore,
+)
 from real_stack import (
     RealStackTestCase,
     make_memory_meta,
@@ -477,6 +481,65 @@ class RebuildLifecycleTests(_KvPluginCase):
             [(link["target_uri"], link["relation_type"]) for link in links],
             [("facts://city", "related")],
         )
+
+
+class SourceMemoryLifecycleTests(RealStackTestCase):
+    async def test_deprecate_restore_keep_source_versions(self):
+        await self.start_stack(with_decision=False)
+        directory = tempfile.TemporaryDirectory(prefix="slm-source-links-")
+        self.addCleanup(directory.cleanup)
+        store = PluginStore(Path(directory.name) / "memory.db")
+        await store.initialize()
+        self.addAsyncCleanup(store.close)
+        source_store = MemorySourceStore(store)
+        self.mgr.set_source_store(source_store)
+
+        event = real_message_event(umo="qq:FriendMessage:u1", sender_id="u1")
+        uri = await self.mgr.store_memory(event, "可恢复事实", "facts")
+        await source_store.link(uri, 300, 1)
+        self.assertTrue(await self.mgr.deprecate_memory(uri, reason="测试"))
+        restored, error = await self.mgr.restore_memory(
+            real_message_event(umo="qq:FriendMessage:u1", sender_id="u1", admin=True),
+            uri,
+        )
+
+        self.assertTrue(restored, error)
+        self.assertEqual(
+            [row["memory_version"] for row in await source_store.list_sources(uri)],
+            [1, 2, 3],
+        )
+
+    async def test_merge_unions_sources_without_guessing_a_conversation(self):
+        await self.start_stack(with_decision=False)
+        directory = tempfile.TemporaryDirectory(prefix="slm-source-links-")
+        self.addCleanup(directory.cleanup)
+        store = PluginStore(Path(directory.name) / "memory.db")
+        await store.initialize()
+        self.addAsyncCleanup(store.close)
+        source_store = MemorySourceStore(store)
+        self.mgr.set_source_store(source_store)
+
+        first = await self.mgr.store_memory(
+            real_message_event(umo="qq:FriendMessage:u1", sender_id="u1"),
+            "第一条事实",
+            "facts",
+        )
+        second = await self.mgr.store_memory(
+            real_message_event(umo="qq:FriendMessage:u2", sender_id="u2"),
+            "第二条事实",
+            "facts",
+        )
+        await source_store.link(first, 301, 1)
+        await source_store.link(second, 302, 1)
+
+        result = await self.mgr.merge_memories(
+            [first, second], "合并后的事实", reason="测试合并"
+        )
+
+        self.assertTrue(result["success"])
+        merged = result["merged_uri"]
+        self.assertEqual(set(await source_store.list_source_ids(merged)), {301, 302})
+        self.assertEqual((await self.doc_meta(merged)).get("umo"), "")
 
 
 class StoreMemoryDedupTests(RealStackTestCase):

@@ -774,6 +774,28 @@ class MaintenanceRunner:
                 report.llm_stats,
             )
 
+    async def _source_ids_for_operation(self, op: dict[str, Any]) -> list[int]:
+        """从提取块的 Inbox 行读取原文 ID，不把来源 ID 放进操作持久化内容。"""
+        if getattr(self._memory_mgr, "_source_store", None) is None:
+            return []
+        row_ids = op.get("_extract_row_ids", op.get("row_ids"))
+        if not isinstance(row_ids, list):
+            block_key = op.get("_extract_block")
+            state = self._extract_journal.state
+            block_rows = state.get("block_rows", {}) if isinstance(state, dict) else {}
+            row_ids = (
+                block_rows.get(block_key, []) if isinstance(block_rows, dict) else []
+            )
+        if not row_ids:
+            return []
+        inbox = getattr(self._memory_mgr, "inbox", None)
+        if inbox is None:
+            raise RuntimeError("source inbox unavailable")
+        source_ids = await inbox.source_ids_for_rows(row_ids)
+        if source_ids is None:
+            raise RuntimeError("source rows unavailable")
+        return source_ids
+
     async def execute_approved(self, op: dict[str, Any]) -> bool:
         """公开入口：执行一条经管理员批准的操作。
 
@@ -852,6 +874,10 @@ class MaintenanceRunner:
                 )
         metrics["llm_calls"] = self._llm.calls - start_calls
         if not dry_run and manifest.operations:
+            for operation in manifest.operations:
+                rows = op_block_rows.get(operation.get("_extract_block", ""))
+                if rows:
+                    operation["_extract_row_ids"] = list(rows)
             await journal.prepare(
                 manifest.operations, op_block_rows, metrics, manifest.notes
             )
@@ -1676,6 +1702,7 @@ class MaintenanceRunner:
         event = _MaintenanceEvent(umo=umo, sender_id=sender_id)
         is_personal = scope == MemoryScope.PERSONAL
         try:
+            source_ids = await self._source_ids_for_operation(op)
             extra = {"created_by": "maintenance_curator"}
             cid = op.get("source_conversation_id")
             if isinstance(cid, str) and cid.strip():
@@ -1696,6 +1723,7 @@ class MaintenanceRunner:
                 owner_sender_ids=subjects if is_personal and subjects else None,
                 extra_metadata=extra,
                 allowed_sender_ids=allowed_sender_ids,
+                source_ids=source_ids,
             )
             logger.debug("[简单长期记忆] create 写入完成: success=%s", bool(uri))
             return bool(uri)
@@ -1772,6 +1800,7 @@ class MaintenanceRunner:
             except Exception:
                 raw_meta = {}
         old_metadata = raw_meta if isinstance(raw_meta, dict) else {}
+        source_ids = await self._source_ids_for_operation(op)
         if extraction_id:
             old_metadata = {**old_metadata, "extraction_id": extraction_id}
         try:
@@ -1779,6 +1808,7 @@ class MaintenanceRunner:
                 old_metadata=old_metadata,
                 new_content=new_content,
                 updated_by="maintenance_curator" if extraction_id else "organizer",
+                source_ids=source_ids,
             )
             return bool(new_uri)
         except Exception as e:

@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -51,6 +51,7 @@ class RealtimeBatch:
     plan: dict | None
     umo: str
     conversation_id: str
+    source_ids: list[int | None] = field(default_factory=list)
 
 
 class RealtimeWindows:
@@ -180,8 +181,8 @@ class RealtimeWindows:
                 rows = (
                     await session.execute(
                         text(
-                            "SELECT id, umo, conversation_id, realtime_snapshot, "
-                            "realtime_plan FROM maintenance_inbox "
+                            "SELECT id, source_id, umo, conversation_id, "
+                            "realtime_snapshot, realtime_plan FROM maintenance_inbox "
                             "WHERE realtime_batch = :key AND status != 'upstream_refused' "
                             "AND realtime_snapshot IS NOT NULL ORDER BY id"
                         ),
@@ -207,6 +208,10 @@ class RealtimeWindows:
             plan=json.loads(plan) if plan else None,
             umo=umo,
             conversation_id=cid,
+            source_ids=[
+                int(row.source_id) if row.source_id is not None else None
+                for row in rows
+            ],
         )
 
     async def save_plan(self, key: str, plan: dict[str, Any]) -> None:
