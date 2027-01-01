@@ -264,7 +264,7 @@ class PluginStore:
             await self._migrate_from_version_four(connection)
         else:
             await self._validate_current_schema(connection)
-        await connection.execute(text("PRAGMA user_version=4"))
+        await connection.execute(text("PRAGMA user_version=5"))
 
     async def _migrate_from_version_zero(self, connection) -> None:
         table_info = await connection.execute(text("PRAGMA table_info(source_turns)"))
