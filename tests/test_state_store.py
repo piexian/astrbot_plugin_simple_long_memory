@@ -23,7 +23,7 @@ from sqlalchemy import text
 
 
 @pytest.mark.asyncio
-async def test_schema_v2_migrates_to_v3_without_losing_source_turns(tmp_path):
+async def test_schema_v2_migrates_to_v4_without_losing_source_turns(tmp_path):
     path = tmp_path / "memory.db"
     store = PluginStore(path)
     await store.initialize()
@@ -60,7 +60,7 @@ async def test_schema_v2_migrates_to_v3_without_losing_source_turns(tmp_path):
             state_columns = await session.execute(
                 text("PRAGMA table_info(plugin_state)")
             )
-        assert version == CURRENT_SCHEMA_VERSION == 3
+        assert version == CURRENT_SCHEMA_VERSION == 4
         assert source is not None
         assert source.id == source_id
         assert source.user_text == "原文"

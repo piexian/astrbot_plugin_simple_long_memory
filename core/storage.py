@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-CURRENT_SCHEMA_VERSION: Final = 3
+CURRENT_SCHEMA_VERSION: Final = 4
 SCHEMA_VERSION: Final = CURRENT_SCHEMA_VERSION
 SOURCE_TURN_RELATION: Final = "source_turn"
 SQLITE_BUSY_TIMEOUT_MS: Final = 30_000
@@ -50,6 +50,13 @@ class SourceTurn(Base):
     assistant_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(Text, nullable=False, default="received")
+
+
+class DeletedSourceTurn(Base):
+    __tablename__ = "deleted_source_turns"
+
+    source_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    deleted_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class PluginState(Base):
@@ -232,6 +239,8 @@ class PluginStore:
             await self._migrate_from_version_one(connection)
         elif version == 2:
             await self._migrate_from_version_two(connection)
+        elif version == 3:
+            await self._migrate_from_version_three(connection)
         else:
             await self._validate_current_schema(connection)
         await connection.execute(text("PRAGMA user_version=3"))
@@ -283,10 +292,18 @@ class PluginStore:
                 "Plugin database source_turns.id must be the primary key"
             )
 
+    async def _migrate_from_version_three(self, connection) -> None:
+        await self._validate_source_schema(connection)
+        await self._create_plugin_state_table(connection)
+        await self._create_source_memory_links_table(connection)
+        await self._create_deleted_source_turns_table(connection)
+        await self._validate_current_schema(connection)
+
     async def _validate_current_schema(self, connection) -> None:
         await self._validate_source_schema(connection)
         await self._validate_plugin_state_schema(connection)
         await self._validate_source_memory_links_schema(connection)
+        await self._create_deleted_source_turns_table(connection)
         await self._create_indexes(connection)
 
     @staticmethod
@@ -335,6 +352,17 @@ class PluginStore:
                 "relation TEXT NOT NULL, "
                 "created_at TEXT NOT NULL, "
                 "UNIQUE (memory_uri, memory_version, source_id, relation)"
+                ")"
+            )
+        )
+
+    @staticmethod
+    async def _create_deleted_source_turns_table(connection) -> None:
+        await connection.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS deleted_source_turns ("
+                "source_id INTEGER PRIMARY KEY, "
+                "deleted_at TEXT NOT NULL"
                 ")"
             )
         )
@@ -557,6 +585,85 @@ class SourceLinkStore:
                         ],
                     )
                     return len(rows)
+
+    async def delete_links_by_source_ids(
+        self, source_ids: list[int] | tuple[int, ...] | set[int]
+    ) -> int:
+        """按来源行 ID 删除全部版本和关系的来源链接。"""
+        normalized = list(
+            dict.fromkeys(
+                _require_positive_int(source_id, "source_id")
+                for source_id in source_ids
+            )
+        )
+        if not normalized:
+            return 0
+        placeholders = ", ".join(f":source_{index}" for index in range(len(normalized)))
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                async with session.begin():
+                    result = await session.execute(
+                        text(
+                            "DELETE FROM source_memory_links WHERE source_id IN ("
+                            + placeholders
+                            + ")"
+                        ),
+                        {
+                            f"source_{index}": source_id
+                            for index, source_id in enumerate(normalized)
+                        },
+                    )
+                    return max(0, int(getattr(result, "rowcount", 0) or 0))
+
+    async def deleted_source_ids(
+        self, source_ids: list[int] | tuple[int, ...] | set[int]
+    ) -> set[int]:
+        """返回已被不可恢复删除的来源行 ID。"""
+        normalized = list(
+            dict.fromkeys(
+                _require_positive_int(source_id, "source_id")
+                for source_id in source_ids
+            )
+        )
+        if not normalized:
+            return set()
+        placeholders = ", ".join(f":source_{index}" for index in range(len(normalized)))
+        async with self.store.get_session() as session:
+            rows = await session.execute(
+                text(
+                    "SELECT source_id FROM deleted_source_turns WHERE source_id IN ("
+                    + placeholders
+                    + ")"
+                ),
+                {
+                    f"source_{index}": source_id
+                    for index, source_id in enumerate(normalized)
+                },
+            )
+            return {int(row[0]) for row in rows}
+
+    async def source_ids_exist(
+        self, source_ids: list[int] | tuple[int, ...] | set[int]
+    ) -> set[int]:
+        """返回仍存在于原文归档表中的来源行 ID。"""
+        normalized = list(
+            dict.fromkeys(
+                _require_positive_int(source_id, "source_id")
+                for source_id in source_ids
+            )
+        )
+        if not normalized:
+            return set()
+        placeholders = ", ".join(f":source_{index}" for index in range(len(normalized)))
+        async with self.store.get_session() as session:
+            rows = await session.execute(
+                text("SELECT id FROM source_turns WHERE id IN (" + placeholders + ")"),
+                {
+                    f"source_{index}": source_id
+                    for index, source_id in enumerate(normalized)
+                },
+            )
+            return {int(row[0]) for row in rows}
 
     async def delete_links(
         self,

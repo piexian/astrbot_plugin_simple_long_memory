@@ -10,7 +10,7 @@
 - **跨会话接触记录**：从消息事件记录 Bot 在哪些会话见过用户，辅助跨群聊和私聊巩固印象，不保存消息正文
 - **原文证据归档**：在 AstrBot 访问与安全检查后的真实消息事件中独立保存可见消息链，记录会话、生成、发送、取消和错误状态，不依赖知识库或模型成功
 - **群聊记忆作用域**：支持群聊场景下的记忆归属区分（个人记忆 vs 群共享记忆）
-- **LLM 工具**：5 个普通工具（`memory_recall`、`memory_store`、`memory_update`、`memory_forget`、`memory_contacts`）与 3 个管理员 action 工具（`memory_admin_query`、`memory_admin_mutate`、`memory_admin_ops`）
+- **LLM 工具**：5 个普通记忆工具、2 个显式原文证据工具（`memory_source_query`、`memory_source_delete`）与 3 个管理员 action 工具
 - **用户命令**：通过 `/memory` 指令组管理记忆
 - **知识库管理**：记忆直接存储在 AstrBot 内置知识库中，可在知识库管理界面直接查看、检索、删除记忆
 
@@ -127,13 +127,15 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 /memory clear [--all|--user <用户ID>]                     - 清空记忆（默认本人；管理员可指定用户或全部）
 /memory rebuild [--to <知识库名>]                          - 重建或迁移记忆（管理员）
 /memory rebuild --clear-cache                           - 清理重建缓存（管理员）
+/memory source query [source_id] [--umo UMO --conversation-id CID --sender-id ID --limit 1-50] - 查询已授权的原文来源摘要
+/memory source delete <source_id>                         - 删除本人来源；管理员按精确目标确认删除
 /memory review [list|detail [ID]|approve <ID>|reject <ID>|approve-all|clear] - 处理后台待审队列（管理员）
 ```
 
 - 所有命令前缀跟随 AstrBot 的 `wake_prefix` 配置，下面以 `/` 为例。参数中的 `<...>` 表示必填值，`[...]` 表示可选值。
 - 带普通唤醒前缀的对话仍可采集。以 `/` 开头的消息和已识别的命令不进入提取缓冲。
 - 未知参数、缺少参数值或禁止的位置参数会直接报错；新增命令（`add`/`edit`/`restore`/`run`/`show`）与管理过滤还会拒绝重复参数。参数值含空格时请使用引号。
-- 管理员命令（`add`/`edit`/`restore`/`deprecate` 的管理操作、`run`、`rebuild`、`review`、`stats --all` 及 `list`/`search` 管理过滤）只需管理员身份，不受 `sharing.enable_admin_tools` 开关影响；普通用户仅能在本人权限内操作。
+- 管理员命令（`add`/`edit`/`restore`/`deprecate` 的管理操作、`run`、`rebuild`、`review`、`stats --all` 及 `list`/`search` 管理过滤）只需管理员身份，不受 `sharing.enable_admin_tools` 开关影响；`/memory source` 的管理员原文查询和删除属于原文管理工具，仍要求开关开启；普通用户仅能在本人权限内操作。
 - `--all` 仅管理员可用；`--user` 在 `list`/`search` 中可与 `--all` 及其他过滤条件同用，在 `clear` 中与 `--all` 互斥。
 - 后台阶段 `purge`、`extract`、`organizer`、`analyst`、`reviewer`、`cycle` 在 `run` 下真实执行并落库（不受后台总开关与时间窗限制，重建或运行中拒绝并发）；在 `test` 下固定 dry-run，不写入记忆、向量、关联、待审队列或 LLM 磁盘缓存。
 - **不带阶段的 `/memory test` 会真实写入、召回并尝试删除测试记忆，不是只读检查。** 生产验证使用明确的维护阶段；真实读写回归应使用隔离测试库。
@@ -246,11 +248,17 @@ https://github.com/piexian/astrbot_plugin_simple_long_memory
 AI 可以通过以下工具主动操作记忆。
 
 **普通工具（5 个）**：
-- `memory_recall(query, domain, scope)` — 搜索长期记忆
+- `memory_recall(query, domain, scope)` — 搜索长期记忆；不会自动读取原文来源
 - `memory_store(content, memory_type, disclosure, importance, scope)` — 存储记忆（普通用户限 personal/group/conversation，重要度 `1–5`，默认 `3`；正文和触发条件一起通过准入审核后才写入）
 - `memory_update(uri, content, disclosure, importance)` — 按 URI 换版更新本人合法记忆（保留域、作用域与关联；`importance` 为 `0.0–1.0` 权重，按 `1 + int(w*4 + 0.5)` 映射到 `1–5`，省略不改，支持仅调重要度；每次更新均过准入闸门）
 - `memory_forget(uri)` — 删除本人合法记忆
 - `memory_contacts(user_id, scope, limit)` — 查询已知接触会话或当前群联系人（`scope=self/current_group/user`，跨用户仅管理员）
+
+**显式原文证据工具**：
+- `memory_source_query(source_id, umo, conversation_id, sender_id, limit)` — 查询有界的 `SourceTurn` 摘要；普通用户只能查当前 UMO，群聊必须指定当前 `conversation_id`，私聊只接受当前用户或可信对端。管理员必须显式指定目标 UMO，管理员群聊目标还必须指定 `conversation_id`。
+- `memory_source_delete(source_id, umo, conversation_id, sender_id, confirm)` — 普通用户只能按精确 `source_id` 删除自己的当前 UMO 来源；管理员必须精确指定 UMO、`conversation_id` 和 `sender_id`，先取得确认码再删除。
+
+管理员调用这两个原文工具时同样需要 `sharing.enable_admin_tools=true`；关闭时返回管理员工具关闭错误。普通长期记忆的共享可见性不会授予原文来源读取权限。来源删除会清理来源链接、对应 Inbox 行和关联 KB 记忆，`memory_recall` 不会恢复已删除来源原文。
 
 普通 `memory_update` 与 `memory_forget` 可操作本人由普通工具存入的 personal、group、conversation 记录：personal 限本人主归属（`sharing.global_memory=false` 时要求原 UMO），group 限原群，conversation 始终限原会话；global 记录和管理员工具写入的 group/conversation 记录不能通过普通工具修改或删除。
 

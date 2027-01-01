@@ -59,9 +59,9 @@ def test_entry_registers_memory_handlers():
     handlers = star_handlers_registry.get_handlers_by_module_name(module)
     filters = [item for h in handlers for item in h.event_filters]
     views = yaml.safe_load((PROJECT_ROOT / "metadata.yaml").read_text("utf-8"))["views"]
-    commands = "list search show add edit restore deprecate stats test run forget clear rebuild review"
+    commands = "list search show add edit restore deprecate stats test run forget clear rebuild review source"
     buttons = "list_page toggle_deprecated confirm cancel review_approve review_reject review_detail review_next"
-    tools = "contacts recall store update forget admin_query admin_mutate admin_ops"
+    tools = "contacts recall store update forget admin_query admin_mutate admin_ops source_query source_delete"
     assert [f.group_name for f in filters if isinstance(f, CommandGroupFilter)] == [
         "memory"
     ]

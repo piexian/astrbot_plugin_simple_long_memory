@@ -15,6 +15,8 @@ version: 1.0
 | `memory_recall` | Search past memories | `query`: search keywords |
 | `memory_store` | Save important info | `content`: text, `memory_type`: type, `disclosure`: recall trigger |
 | `memory_forget` | Delete a memory | `uri`: memory URI |
+| `memory_source_query` | Query explicitly authorized source evidence | `source_id`, `umo`, `conversation_id`, `sender_id`, `limit` |
+| `memory_source_delete` | Delete source evidence exactly | `source_id` for ordinary users; exact `umo`, `conversation_id`, `sender_id`, and `confirm` for administrators |
 
 ## Tool Decision Table
 
@@ -24,9 +26,11 @@ version: 1.0
 | Query memories across scopes | `memory_admin_query` | Allowed only when `enable_admin_tools=true` in plugin config and the caller is an administrator. |
 | Update, delete, or restore through administrator management | `memory_admin_mutate` | `update`, `delete`, and `restore` all require `enable_admin_tools=true` and administrator identity. `delete` must follow the preview/confirmation-code flow before any deletion occurs. |
 | Delete through `/memory forget <uri>` | Plugin command path | This is a separate plugin command path and is not controlled by `enable_admin_tools`; it follows the command's own scope/owner and administrator checks. |
-| Administrator tools are disabled | Administrator tool paths | No deletion or other memory change occurs through the disabled administrator tools. The Agent must say `管理员记忆管理工具已关闭`; it must not say `当前会话删除权限关闭`. |
+| Administrator tools are disabled | Administrator tool paths, including source evidence tools for administrators | No deletion or other management change occurs through the disabled administrator tools. The Agent must distinguish the disabled administrator tool from an unauthorized source target. |
 
-When administrator tools are disabled, keep the ordinary `memory_forget` tool and `/memory forget` command paths distinct from administrator management paths.
+When administrator tools are disabled, keep the ordinary `memory_forget` tool and `/memory forget` command paths distinct from administrator management paths. Do not use `memory_recall` to retrieve archived source text; use `memory_source_query` only after the user has explicitly requested source evidence.
+
+Source evidence is session-scoped. In group chats, query only the current UMO and exact `conversation_id`; never use a shared group-memory setting to cross into another group. In private chats, query only the current UMO or a trusted counterpart sender. Ordinary users delete only their own exact `source_id` in the current UMO. Administrator deletion requires an exact UMO, conversation ID, sender ID, and the existing confirmation flow. Source deletion removes source links, Inbox rows, and linked KB memory records without printing the deleted text.
 
 ## Proactive Recall Rules
 

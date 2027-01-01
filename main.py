@@ -819,6 +819,17 @@ class MemoryPlugin(
         except Exception as e:
             logger.warning(f"[简单长期记忆] 恢复缓冲写入失败: {e}")
 
+    async def _cleanup_deleted_sources(
+        self, source_ids: list[int], memory_uris: list[str]
+    ) -> dict[str, int]:
+        """清理来源删除后仍可能保留原文的 Inbox 和 KB 记录。"""
+        memory_mgr = self.memory_mgr
+        if memory_mgr is None:
+            if memory_uris:
+                raise RuntimeError("memory manager is unavailable for source cleanup")
+            return {"memory_records": 0, "inbox_rows": 0}
+        return await memory_mgr.delete_source_evidence(source_ids, memory_uris)
+
     async def _initialize_archive(self) -> None:
         """初始化独立原文存储和业务状态；失败时保留现有 KB 初始化路径。"""
         if self._archive is not None:
@@ -834,7 +845,7 @@ class MemoryPlugin(
             if self.memory_mgr is not None:
                 self.memory_mgr.set_source_store(self._source_store)
             await self._initialize_state_store(store)
-            self._archive = MessageArchive(store)
+            self._archive = MessageArchive(store, self._cleanup_deleted_sources)
             retention_days = _read_retention_days(
                 self.config.get("archive_retention_days", 30), 30
             )
@@ -1926,6 +1937,12 @@ class MemoryPlugin(
         async for result in super().cmd_run(event):
             yield result
 
+    @memory_group.command("source")
+    async def cmd_source(self, event: AstrMessageEvent):
+        """显式查询或删除已授权的原文来源证据。"""
+        async for result in super().cmd_source(event):
+            yield result
+
     @memory_group.command("forget")
     async def cmd_forget(self, event: AstrMessageEvent):
         """删除记忆 /memory forget <uri> [--user <id>]"""
@@ -2065,6 +2082,52 @@ class MemoryPlugin(
             limit(int): maximum records to return, from 1 to 20
         """
         return await super().tool_contacts(event, user_id, scope, limit)
+
+    @filter.llm_tool(name="memory_source_query")
+    async def tool_source_query(
+        self,
+        event: AstrMessageEvent,
+        source_id: int = 0,
+        umo: str = "",
+        conversation_id: str = "",
+        sender_id: str = "",
+        limit: int = 10,
+    ) -> str:
+        """Query explicitly authorized archived source turns.
+
+        Args:
+            source_id(int): exact source row ID; use 0 with an authorized session target
+            umo(string): exact UMO required for administrator queries
+            conversation_id(string): exact conversation ID for group queries
+            sender_id(string): exact sender ID for administrator targets
+            limit(int): maximum rows from 1 to 50
+        """
+        return await super().tool_source_query(
+            event, source_id, umo, conversation_id, sender_id, limit
+        )
+
+    @filter.llm_tool(name="memory_source_delete")
+    async def tool_source_delete(
+        self,
+        event: AstrMessageEvent,
+        source_id: int = 0,
+        umo: str = "",
+        conversation_id: str = "",
+        sender_id: str = "",
+        confirm: str = "",
+    ) -> str:
+        """Delete archived source evidence by an exact authorized target.
+
+        Args:
+            source_id(int): exact source row ID for ordinary users
+            umo(string): exact target UMO for administrator deletion
+            conversation_id(string): exact target conversation ID for administrators
+            sender_id(string): exact target sender ID for administrators
+            confirm(string): confirmation code returned by the administrator preview
+        """
+        return await super().tool_source_delete(
+            event, source_id, umo, conversation_id, sender_id, confirm
+        )
 
     @filter.llm_tool(name="memory_recall")
     async def tool_recall(

@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from astrbot.api import logger
 
@@ -468,6 +468,8 @@ class MutationMixin:
         )
         if not normalized_ids:
             return True
+        if not normalized_ids:
+            return True
         if memory_version is None:
             docs = await self.vec_db.document_storage.get_documents(
                 metadata_filters={"uri": memory_uri, "is_memory_record": True},
@@ -522,6 +524,82 @@ class MutationMixin:
         return await source_store.delete_links(
             memory_uri, memory_version=memory_version
         )
+
+    async def delete_source_evidence(
+        self,
+        source_ids: list[int] | tuple[int, ...] | set[int],
+        memory_uris: list[str] | tuple[str, ...] | set[str],
+    ) -> dict[str, int]:
+        """删除来源关联的 KB 记忆并清除 Inbox 原文，不再次触碰来源链接表。"""
+        normalized_ids = list(
+            dict.fromkeys(
+                int(source_id)
+                for source_id in source_ids
+                if not isinstance(source_id, bool)
+                and isinstance(source_id, int)
+                and source_id > 0
+            )
+        )
+        normalized_uris = list(
+            dict.fromkeys(str(uri).strip() for uri in memory_uris if str(uri).strip())
+        )
+        memory_records = 0
+        if normalized_uris:
+            await self.ensure_kb_ready()
+            for uri in normalized_uris:
+                filters = {"uri": uri, "is_memory_record": True}
+                doc_ids, _, count = await self._collect_kb_doc_ids_for_filters(filters)
+                if count <= 0:
+                    continue
+                await self.vec_db.delete_documents(metadata_filters=filters)
+                await self._unregister_kb_documents(doc_ids)
+                if self._link_manager:
+                    await self._link_manager.delete_links_for_uris([uri])
+                memory_records += count
+            await self._sync_kb_stats()
+
+        inbox_rows = await self._redact_source_inbox_rows(normalized_ids)
+        return {"memory_records": memory_records, "inbox_rows": inbox_rows}
+
+    async def _redact_source_inbox_rows(self, source_ids: list[int]) -> int:
+        """清除来源对应的 Inbox 原文并删除失效的会话轮转游标。"""
+        inbox = getattr(self, "inbox", None)
+        if not source_ids or inbox is None or not getattr(inbox, "ready", False):
+            return 0
+        vec_db = await inbox._ready_vec_db()
+        doc_storage = vec_db.document_storage
+        placeholders = ", ".join(f":source_{index}" for index in range(len(source_ids)))
+        params = {
+            f"source_{index}": source_id for index, source_id in enumerate(source_ids)
+        }
+        async with (
+            inbox._write_lock,
+            doc_storage.get_session() as session,
+            session.begin(),
+        ):
+            from sqlalchemy import text as sa_text
+
+            result = await session.execute(
+                sa_text(
+                    "UPDATE maintenance_inbox SET user_text = '', "
+                    "assistant_brief = '', realtime_snapshot = NULL, "
+                    "realtime_plan = NULL, realtime_batch = NULL, "
+                    "status = 'upstream_refused' WHERE source_id IN ("
+                    + placeholders
+                    + ")"
+                ),
+                params,
+            )
+            await session.execute(
+                sa_text(
+                    "DELETE FROM maintenance_inbox_rotation "
+                    "WHERE NOT EXISTS (SELECT 1 FROM maintenance_inbox current_row "
+                    "WHERE current_row.umo = maintenance_inbox_rotation.umo "
+                    "AND current_row.conversation_id = "
+                    "maintenance_inbox_rotation.conversation_id)"
+                )
+            )
+            return max(0, int(getattr(result, "rowcount", 0) or 0))
 
     @staticmethod
     def _owner_identity(metadata: dict[str, Any]) -> tuple[str, set[str]]:
@@ -735,6 +813,28 @@ class MutationMixin:
         parsed = UMOInfo.parse(event.unified_msg_origin)
         if not parsed.is_valid:
             raise ValueError("Invalid UMO: expected platform:message_type:session_id")
+        extraction_metadata = extra_metadata or {}
+        if (
+            source_ids is not None
+            and getattr(self, "_source_store", None) is not None
+            and self.config.get("archive_enabled", True)
+            and extraction_metadata.get("extraction_id")
+            and extraction_metadata.get("source_conversation_id")
+        ):
+            valid_source_ids = [
+                source_id
+                for source_id in source_ids
+                if isinstance(source_id, int)
+                and not isinstance(source_id, bool)
+                and source_id > 0
+            ]
+            deleted_sources = getattr(self._source_store, "deleted_source_ids", None)
+            if valid_source_ids and callable(deleted_sources):
+                deleted_sources = cast(
+                    Callable[[list[int]], Awaitable[set[int]]], deleted_sources
+                )
+                if await deleted_sources(valid_source_ids):
+                    raise RuntimeError("extraction source is no longer available")
         if memory_scope == MemoryScope.GROUP and not parsed.is_group:
             raise ValueError("group scope requires a group conversation")
         if memory_scope == MemoryScope.PERSONAL:

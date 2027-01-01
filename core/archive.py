@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -10,7 +11,9 @@ from astrbot.api.event import AstrMessageEvent
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 
-from .storage import PluginStore, SourceTurn
+
+from .protocol import UMOInfo
+from .storage import DeletedSourceTurn, PluginStore, SourceMemoryLink, SourceTurn
 
 SOURCE_ID_EXTRA = "slm_source_id"
 CONVERSATION_ID_EXTRA = "slm_conversation_id"
@@ -44,11 +47,21 @@ _SUPPRESSED_WORDS = frozenset(
 _SUPPRESSION_FLAGS = ("_no_save", "no_save", "temporary", "is_temporary", "_temporary")
 
 
+class ArchiveAuthorizationError(PermissionError):
+    """当前身份没有访问指定来源会话的权限。"""
+
+
 class MessageArchive:
     """把通过事件准入的消息保存为可追溯的原文证据。"""
 
-    def __init__(self, store: PluginStore) -> None:
+    def __init__(
+        self,
+        store: PluginStore,
+        source_cleanup: Callable[[list[int], list[str]], Awaitable[dict[str, int]]]
+        | None = None,
+    ) -> None:
         self.store = store
+        self._source_cleanup = source_cleanup
         self._event_lock = asyncio.Lock()
 
     async def receive(self, event: AstrMessageEvent) -> int | None:
@@ -165,20 +178,191 @@ class MessageArchive:
                     elif assistant_text:
                         row.assistant_text = str(assistant_text)
 
+    async def query(
+        self,
+        event: AstrMessageEvent,
+        source_id: int | None = None,
+        umo: str = "",
+        conversation_id: str = "",
+        sender_id: str = "",
+        limit: int = 20,
+        filters: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """按当前授权范围查询有界的来源摘要，不返回未授权会话的行。"""
+        limit_value = _require_limit(limit)
+        target = _merge_source_filters(
+            source_id=source_id,
+            umo=umo,
+            conversation_id=conversation_id,
+            sender_id=sender_id,
+            filters=filters,
+        )
+        conditions, _ = _authorize_source_target(event, target, deleting=False)
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                rows = (
+                    await session.execute(
+                        select(SourceTurn)
+                        .where(*conditions)
+                        .order_by(SourceTurn.id)
+                        .limit(limit_value)
+                    )
+                ).scalars()
+                return [_source_turn_summary(row) for row in rows]
+
+    async def preview_delete(
+        self,
+        event: AstrMessageEvent,
+        source_id: int | None = None,
+        *,
+        umo: str = "",
+        conversation_id: str = "",
+        sender_id: str = "",
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """返回精确来源删除的数量和指纹，不读取或输出正文。"""
+        target = _merge_source_filters(
+            source_id=source_id,
+            umo=umo,
+            conversation_id=conversation_id,
+            sender_id=sender_id,
+            filters=filters,
+        )
+        conditions, _ = _authorize_source_target(event, target, deleting=True)
+        async with self.store.write_lock:
+            async with self.store.get_session() as session:
+                rows = await _source_turn_rows(session, conditions)
+        return {
+            "count": len(rows),
+            "fingerprint": _source_turn_fingerprint(rows),
+            "source_ids": [int(row.id) for row in rows],
+        }
+
+    async def delete(
+        self,
+        event: AstrMessageEvent,
+        source_id: int | None = None,
+        filters: dict[str, Any] | None = None,
+        *,
+        umo: str = "",
+        conversation_id: str = "",
+        sender_id: str = "",
+        expected_fingerprint: str = "",
+    ) -> dict[str, int | str]:
+        """精确删除来源链接和原文行，并在配置的回调中清理下游证据。"""
+        target = _merge_source_filters(
+            source_id=source_id,
+            umo=umo,
+            conversation_id=conversation_id,
+            sender_id=sender_id,
+            filters=filters,
+        )
+        conditions, _ = _authorize_source_target(event, target, deleting=True)
+        async with self._event_lock:
+            async with self.store.write_lock:
+                async with self.store.get_session() as session:
+                    async with session.begin():
+                        rows = await _source_turn_rows(session, conditions)
+                        if not rows:
+                            return {
+                                "status": "not_found",
+                                "source_turns": 0,
+                                "source_memory_links": 0,
+                                "memory_records": 0,
+                                "inbox_rows": 0,
+                            }
+                        fingerprint = _source_turn_fingerprint(rows)
+                        if expected_fingerprint and expected_fingerprint != fingerprint:
+                            return {
+                                "status": "changed",
+                                "source_turns": 0,
+                                "source_memory_links": 0,
+                                "memory_records": 0,
+                                "inbox_rows": 0,
+                            }
+                        source_ids = [int(row.id) for row in rows]
+                        linked_uris = list(
+                            dict.fromkeys(
+                                str(uri)
+                                for (uri,) in (
+                                    await session.execute(
+                                        select(SourceMemoryLink.memory_uri)
+                                        .where(
+                                            SourceMemoryLink.source_id.in_(source_ids)
+                                        )
+                                        .distinct()
+                                    )
+                                ).all()
+                                if str(uri).strip()
+                            )
+                        )
+                        link_result = await session.execute(
+                            delete(SourceMemoryLink).where(
+                                SourceMemoryLink.source_id.in_(source_ids)
+                            )
+                        )
+                        cleanup = {"memory_records": 0, "inbox_rows": 0}
+                        if self._source_cleanup is not None:
+                            cleanup = await self._source_cleanup(
+                                source_ids, linked_uris
+                            )
+                        source_result = await session.execute(
+                            delete(SourceTurn).where(SourceTurn.id.in_(source_ids))
+                        )
+                        if int(getattr(source_result, "rowcount", 0) or 0) > 0:
+                            session.add_all(
+                                [
+                                    DeletedSourceTurn(
+                                        source_id=source_id,
+                                        deleted_at=datetime.now(
+                                            timezone.utc
+                                        ).isoformat(),
+                                    )
+                                    for source_id in source_ids
+                                ]
+                            )
+                        return {
+                            "status": "deleted",
+                            "source_turns": max(
+                                0, int(getattr(source_result, "rowcount", 0) or 0)
+                            ),
+                            "source_memory_links": max(
+                                0, int(getattr(link_result, "rowcount", 0) or 0)
+                            ),
+                            "memory_records": int(cleanup.get("memory_records", 0)),
+                            "inbox_rows": int(cleanup.get("inbox_rows", 0)),
+                        }
+
     async def purge_before(self, cutoff: datetime | str) -> int:
-        """删除创建时间早于 cutoff 的归档行，时间未知的迁移行保留。"""
+        """删除创建时间早于 cutoff 的归档行及其来源链接，时间未知的迁移行保留。"""
         cutoff_text = _iso_cutoff(cutoff)
         async with self.store.write_lock:
             async with self.store.get_session() as session:
                 async with session.begin():
-                    result = await session.execute(
-                        delete(SourceTurn).where(
-                            SourceTurn.created_at != "",
-                            SourceTurn.created_at < cutoff_text,
+                    source_ids = [
+                        int(row[0])
+                        for row in (
+                            await session.execute(
+                                select(SourceTurn.id).where(
+                                    SourceTurn.created_at != "",
+                                    SourceTurn.created_at < cutoff_text
+                                )
+                            )
+                        ).all()
+                    ]
+                    if not source_ids:
+                        return 0
+                    await session.execute(
+                        delete(SourceMemoryLink).where(
+                            SourceMemoryLink.source_id.in_(source_ids)
                         )
+                    )
+                    result = await session.execute(
+                        delete(SourceTurn).where(SourceTurn.id.in_(source_ids))
                     )
                     rowcount = int(getattr(result, "rowcount", 0) or 0)
                     return max(rowcount, 0)
+
 
 
 async def _find_existing_source(session: Any, source: dict[str, str]) -> int | None:
@@ -194,6 +378,170 @@ async def _find_existing_source(session: Any, source: dict[str, str]) -> int | N
     identity.append(SourceTurn.message_id == source["message_id"])
     result = await session.execute(select(SourceTurn.id).where(*identity).limit(1))
     return result.scalar_one_or_none()
+
+def _source_turn_summary(row: SourceTurn) -> dict[str, Any]:
+    """把已授权来源行转换为工具和命令可用的摘要。"""
+    return {
+        "source_id": int(row.id),
+        "umo": str(row.umo),
+        "conversation_id": str(row.conversation_id or ""),
+        "sender_id": str(row.sender_id),
+        "sender_name": str(row.sender_name or ""),
+        "message_id": str(row.message_id or ""),
+        "created_at": str(row.created_at),
+        "status": str(row.status or ""),
+        "user_text": str(row.user_text),
+        "assistant_text": str(row.assistant_text or ""),
+    }
+
+
+def _source_turn_fingerprint(rows: list[SourceTurn]) -> str:
+    payload = [
+        {
+            "id": int(row.id),
+            "umo": str(row.umo),
+            "conversation_id": str(row.conversation_id or ""),
+            "sender_id": str(row.sender_id),
+            "message_id": str(row.message_id or ""),
+            "created_at": str(row.created_at),
+        }
+        for row in rows
+    ]
+    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+async def _source_turn_rows(session: Any, conditions: list[Any]) -> list[SourceTurn]:
+    return list(
+        (
+            await session.execute(
+                select(SourceTurn).where(*conditions).order_by(SourceTurn.id)
+            )
+        ).scalars()
+    )
+
+
+def _merge_source_filters(
+    *,
+    source_id: int | None,
+    umo: str,
+    conversation_id: str,
+    sender_id: str,
+    filters: dict[str, Any] | None,
+) -> dict[str, Any]:
+    target = {
+        "source_id": source_id,
+        "umo": umo,
+        "conversation_id": conversation_id,
+        "sender_id": sender_id,
+    }
+    if filters is not None:
+        if not isinstance(filters, dict):
+            raise TypeError("filters must be a mapping")
+        unknown = set(filters) - set(target)
+        if unknown:
+            raise ValueError(f"unsupported source filter: {sorted(unknown)}")
+        for key, value in filters.items():
+            if target[key] not in (None, "") and target[key] != value:
+                raise ValueError(f"conflicting source filter: {key}")
+            target[key] = value
+    if target["source_id"] is not None:
+        if (
+            isinstance(target["source_id"], bool)
+            or not isinstance(target["source_id"], int)
+            or target["source_id"] <= 0
+        ):
+            raise ValueError("source_id must be a positive integer")
+    for key in ("umo", "conversation_id", "sender_id"):
+        value = target[key]
+        if not isinstance(value, str):
+            raise TypeError(f"{key} must be a string")
+        target[key] = value.strip()
+    return target
+
+
+def _authorize_source_target(
+    event: AstrMessageEvent,
+    target: dict[str, Any],
+    *,
+    deleting: bool,
+) -> tuple[list[Any], bool]:
+    """建立来源查询或删除的 SQL 范围，并在查询前拒绝越权目标。"""
+    is_admin = bool(event.is_admin())
+    current_umo = _text_value(getattr(event, "unified_msg_origin", "")).strip()
+    current_parsed = UMOInfo.parse(current_umo)
+    target_umo = str(target["umo"] or "")
+
+    if is_admin:
+        if not target_umo or not UMOInfo.parse(target_umo).is_valid:
+            raise ArchiveAuthorizationError("source target requires an exact umo")
+        parsed = UMOInfo.parse(target_umo)
+        if parsed.is_group and not target["conversation_id"]:
+            raise ArchiveAuthorizationError(
+                "group source target requires an exact conversation_id"
+            )
+        if deleting and (not target["conversation_id"] or not target["sender_id"]):
+            raise ArchiveAuthorizationError(
+                "source deletion requires exact umo, conversation_id, and sender_id"
+            )
+        if (
+            not deleting
+            and not target["source_id"]
+            and not (target["conversation_id"] or target["sender_id"])
+        ):
+            raise ArchiveAuthorizationError(
+                "source query requires an exact source target"
+            )
+    else:
+        trusted = _trusted_source(event)
+        if trusted is None or not current_parsed.is_valid:
+            raise ArchiveAuthorizationError("trusted event identity is unavailable")
+        target_umo = target_umo or current_umo
+        if target_umo != current_umo:
+            raise ArchiveAuthorizationError("source target is outside the current UMO")
+        if deleting and target["source_id"] is None:
+            raise ArchiveAuthorizationError(
+                "ordinary source deletion requires an exact source_id"
+            )
+        if not deleting and current_parsed.is_group and not target["conversation_id"]:
+            raise ArchiveAuthorizationError(
+                "group source query requires the current conversation_id"
+            )
+        if deleting and target["sender_id"] not in ("", trusted["sender_id"]):
+            raise ArchiveAuthorizationError(
+                "ordinary users can delete only their own sources"
+            )
+        if not deleting and current_parsed.session_type == "private":
+            trusted_senders = {trusted["sender_id"], current_parsed.session_id}
+            if target["sender_id"] and target["sender_id"] not in trusted_senders:
+                raise ArchiveAuthorizationError("private source sender is not trusted")
+
+    conditions: list[Any] = [SourceTurn.umo == target_umo]
+    if target["source_id"] is not None:
+        conditions.append(SourceTurn.id == target["source_id"])
+    if target["conversation_id"]:
+        conditions.append(SourceTurn.conversation_id == target["conversation_id"])
+    if target["sender_id"]:
+        conditions.append(SourceTurn.sender_id == target["sender_id"])
+    elif not is_admin:
+        trusted = _trusted_source(event)
+        assert trusted is not None
+        if deleting:
+            conditions.append(SourceTurn.sender_id == trusted["sender_id"])
+        elif current_parsed.session_type == "private":
+            conditions.append(
+                SourceTurn.sender_id.in_(
+                    {trusted["sender_id"], current_parsed.session_id}
+                )
+            )
+    return conditions, is_admin
+
+
+def _require_limit(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 50:
+        raise ValueError("limit must be an integer between 1 and 50")
+    return value
+
 
 
 def _event_source_id(event: AstrMessageEvent) -> int | None:

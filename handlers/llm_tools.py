@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from astrbot.api.event import AstrMessageEvent
 
+from ..core.archive import ArchiveAuthorizationError
 from ..core.mutations import MemoryRebuildingError
 from ..core.prompts import ALLOWED_MEMORY_TYPES, VALID_TOOL_DOMAINS, VALID_TOOL_SCOPES
 from ..core.prompts import sanitize_memory_content as _sanitize_memory_content
@@ -86,6 +87,199 @@ class LLMToolMixin:
         _load_pending_review: Callable[..., Any]
         _memory_stats_text: Callable[..., Any]
         _run_maintenance_stage: Callable[..., Any]
+
+    def _source_archive(self) -> Any | None:
+        archive = getattr(self, "_archive", None)
+        return archive if callable(getattr(archive, "query", None)) else None
+
+    @staticmethod
+    def _format_source_records(records: list[dict[str, Any]]) -> str:
+        lines = ["<source_evidence>"]
+        for record in records:
+            text = html.escape(str(record.get("user_text") or ""), quote=False)
+            if len(text) > 2000:
+                text = text[:2000] + "..."
+            lines.append(
+                f"- source_id={record['source_id']}; umo={record['umo']}; "
+                f"conversation_id={record['conversation_id']}; "
+                f"sender_id={record['sender_id']}; created_at={record['created_at']}; "
+                f"status={record['status']}; user_text={text}"
+            )
+        lines.append("</source_evidence>")
+        return "\n".join(lines)
+
+    def _source_tool_access_error(self, event: AstrMessageEvent) -> str | None:
+        if event.is_admin():
+            return self._check_admin_tool_access(event)
+        if not self.memory_mgr:
+            return "Error: Memory plugin not initialized"
+        return None
+
+    @staticmethod
+    def _source_tool_int(
+        value: Any, name: str, *, allow_zero: bool = True
+    ) -> tuple[int | None, str | None]:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None, f"Error: {name} must be an integer"
+        if value < 0 or (not allow_zero and value == 0):
+            return None, f"Error: {name} must be a positive integer"
+        return (None if value == 0 else value), None
+
+    async def tool_source_query(
+        self,
+        event: AstrMessageEvent,
+        source_id: int = 0,
+        umo: str = "",
+        conversation_id: str = "",
+        sender_id: str = "",
+        limit: int = 10,
+    ) -> str:
+        if access_err := self._source_tool_access_error(event):
+            return access_err
+        archive = self._source_archive()
+        if archive is None:
+            return "Error: source archive is unavailable"
+        source_id_value, error = self._source_tool_int(source_id, "source_id")
+        if error:
+            return error
+        values: dict[str, str] = {}
+        for name, value in (
+            ("umo", umo),
+            ("conversation_id", conversation_id),
+            ("sender_id", sender_id),
+        ):
+            cleaned, err = _strict_str(value, name)
+            if err:
+                return err
+            assert cleaned is not None
+            values[name] = cleaned
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 50
+        ):
+            return "Error: limit must be an integer between 1 and 50"
+        try:
+            records = await archive.query(
+                event,
+                source_id=source_id_value,
+                umo=values["umo"],
+                conversation_id=values["conversation_id"],
+                sender_id=values["sender_id"],
+                limit=limit,
+            )
+        except ArchiveAuthorizationError as exc:
+            return f"Error: source query unauthorized: {exc}"
+        except (TypeError, ValueError) as exc:
+            return f"Error: invalid source query: {exc}"
+        if not records:
+            return "No source records found"
+        return self._format_source_records(records)
+
+    @staticmethod
+    def _format_source_delete_preview(
+        *, umo: str, conversation_id: str, sender_id: str, count: int, code: str
+    ) -> str:
+        return (
+            "[Source evidence deletion confirmation]\n"
+            f"UMO: {umo}\n"
+            f"conversation_id: {conversation_id}\n"
+            f"sender_id: {sender_id}\n"
+            f"Matching source rows: {count}\n"
+            "No deletion has occurred. Re-submit with "
+            f"confirm='{code}' to delete this exact target."
+        )
+
+    async def tool_source_delete(
+        self,
+        event: AstrMessageEvent,
+        source_id: int = 0,
+        umo: str = "",
+        conversation_id: str = "",
+        sender_id: str = "",
+        confirm: str = "",
+    ) -> str:
+        if access_err := self._source_tool_access_error(event):
+            return access_err
+        archive = self._source_archive()
+        if archive is None:
+            return "Error: source archive is unavailable"
+        source_id_value, error = self._source_tool_int(source_id, "source_id")
+        if error:
+            return error
+        values: dict[str, str] = {}
+        for name, value in (
+            ("umo", umo),
+            ("conversation_id", conversation_id),
+            ("sender_id", sender_id),
+            ("confirm", confirm),
+        ):
+            cleaned, err = _strict_str(value, name)
+            if err:
+                return err
+            assert cleaned is not None
+            values[name] = cleaned
+        if event.is_admin():
+            try:
+                preview = await archive.preview_delete(
+                    event,
+                    source_id=source_id_value,
+                    umo=values["umo"],
+                    conversation_id=values["conversation_id"],
+                    sender_id=values["sender_id"],
+                )
+            except ArchiveAuthorizationError as exc:
+                return f"Error: source deletion unauthorized: {exc}"
+            except (TypeError, ValueError) as exc:
+                return f"Error: invalid source deletion target: {exc}"
+            if not preview["count"]:
+                return "Error: no source records found for the exact target"
+            code = _confirmation_code("remove-source", preview["fingerprint"])
+            if (
+                self.config.get("admin_delete_require_confirm") is not False
+                and values["confirm"] != code
+            ):
+                return self._format_source_delete_preview(
+                    umo=values["umo"],
+                    conversation_id=values["conversation_id"],
+                    sender_id=values["sender_id"],
+                    count=int(preview["count"]),
+                    code=code,
+                )
+            result = await archive.delete(
+                event,
+                source_id=source_id_value,
+                umo=values["umo"],
+                conversation_id=values["conversation_id"],
+                sender_id=values["sender_id"],
+                expected_fingerprint=str(preview["fingerprint"]),
+            )
+            if result["status"] == "changed":
+                return (
+                    "Error: source target changed since preview; no deletion occurred"
+                )
+        else:
+            if any(
+                values[name] for name in ("conversation_id", "sender_id", "confirm")
+            ):
+                return "Error: ordinary source deletion accepts only source_id and current UMO"
+            try:
+                result = await archive.delete(
+                    event, source_id=source_id_value, umo=values["umo"]
+                )
+            except ArchiveAuthorizationError as exc:
+                return f"Error: source deletion unauthorized: {exc}"
+            except (TypeError, ValueError) as exc:
+                return f"Error: invalid source deletion target: {exc}"
+        if result["status"] == "not_found":
+            return "No source records found"
+        return (
+            "Source evidence deleted: "
+            f"source_turns={result['source_turns']}, "
+            f"source_memory_links={result['source_memory_links']}, "
+            f"inbox_rows={result['inbox_rows']}, "
+            f"memory_records={result['memory_records']}"
+        )
 
     def _format_contact_records(self, records: list[dict[str, Any]], scope: str) -> str:
         """格式化已知接触记录，不包含消息正文。"""
