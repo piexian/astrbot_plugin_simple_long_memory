@@ -1032,21 +1032,24 @@ class MemoryPlugin(
 
     @filter.on_llm_request()
     async def inject_memories(self, event: AstrMessageEvent, request: ProviderRequest):
-        if not self.memory_mgr or getattr(event, "_is_maintenance_internal", False):
+        if getattr(event, "_is_maintenance_internal", False):
             return
         is_wakeup = _is_wakeup_event(event)
-        if (
-            not is_wakeup
-            and (self._realtime_interval() or self._inbox_collection_active())
-            and not _is_agent_managed_event(self, event)
-        ):
+        if not is_wakeup:
             source = await self._turn_source(event, request)
-            _set_pending_event_snapshot(self, event, source)
             cid = source.get("cid")
             event.set_extra(
                 CONVERSATION_ID_EXTRA,
                 cid if isinstance(cid, str) and cid.strip() else None,
             )
+            if (
+                self.memory_mgr
+                and (self._realtime_interval() or self._inbox_collection_active())
+                and not _is_agent_managed_event(self, event)
+            ):
+                _set_pending_event_snapshot(self, event, source)
+        if not self.memory_mgr:
+            return
         if not self.config.get("auto_memorize", True):
             return
         if is_wakeup:

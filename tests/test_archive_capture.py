@@ -63,6 +63,29 @@ class ArchiveCaptureRealStackTests(RealStackTestCase):
 
         self.assertEqual(await self._rows(), [])
 
+    async def test_archive_cid_does_not_depend_on_memory_manager(self):
+        event = real_message_event(message_str="无 KB 原文")
+        self._message(event, "无 KB 原文")
+        await self.plugin.capture_archive_message(event)
+
+        cid = await self.context.conversation_manager.new_conversation(
+            event.unified_msg_origin
+        )
+        conversation = await self.context.conversation_manager.get_conversation(
+            event.unified_msg_origin, cid
+        )
+        self.assertIsNotNone(conversation)
+        request = event.request_llm(prompt="无 KB 原文", conversation=conversation)
+        self.plugin.memory_mgr = None
+        await self.plugin.inject_memories(event, request)
+        await self.plugin.on_agent_begin(
+            event,
+            ContextWrapper(context=None, messages=[]),
+        )
+
+        rows = await self._rows()
+        self.assertEqual(rows[0].conversation_id, cid)
+
     async def test_private_message_is_archived_and_database_closes(self):
         event = real_message_event(message_str="私聊原文")
         self._message(event, "私聊原文")
