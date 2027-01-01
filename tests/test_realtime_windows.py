@@ -16,6 +16,8 @@ from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
 from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
+from astrbot.core.message.components import Plain
+from astrbot_plugin_simple_long_memory.core.storage import PluginStateStore
 from astrbot_plugin_simple_long_memory.maintenance.extraction_journal import (
     JOURNAL_KV_KEY,
     ExtractionJournal,
@@ -42,6 +44,7 @@ class RealtimeWindowTests(RealStackTestCase):
                 "auto_memorize": True,
                 "maintenance": {"enabled": True},
                 "extraction": {
+                    "archive_enabled": True,
                     "extraction_interval": 2,
                     "extraction_min_content_length": 1,
                 },
@@ -220,6 +223,41 @@ class RealtimeWindowTests(RealStackTestCase):
         ):
             await session.execute(text(statement))
 
+    async def test_source_id_survives_reload_and_realtime_settlement(self):
+        self.plugin.config["extraction_interval"] = 1
+        await self.plugin._initialize_archive()
+        self.addAsyncCleanup(self.plugin.terminate)
+        umo = "webchat:FriendMessage:source-id"
+        await self.context.conversation_manager.new_conversation(umo)
+
+        first = real_message_event(
+            umo=umo, sender_id="source-id", message_str="第一轮原文"
+        )
+        first.message_obj.message = [Plain(first.message_str)]
+        await self.plugin.capture_archive_message(first)
+        first_run = await self.begin(first)
+        await self.finish(first, first_run)
+        first_source_id = first.get_extra("slm_source_id")
+        self.assertIsInstance(first_source_id, int)
+
+        await self.reload()
+        second = real_message_event(
+            umo=umo, sender_id="source-id", message_str="第二轮原文"
+        )
+        second.message_obj.message = [Plain(second.message_str)]
+        await self.plugin.capture_archive_message(second)
+        second_run = await self.begin(second)
+        await self.finish(second, second_run)
+        second_source_id = second.get_extra("slm_source_id")
+        self.assertIsInstance(second_source_id, int)
+
+        rows = await self.mgr.inbox.export_all()
+        self.assertEqual(
+            [row["source_id"] for row in rows], [first_source_id, second_source_id]
+        )
+        self.assertEqual([row["realtime_extracted"] for row in rows], [1, 1])
+        self.assertTrue(all(row["realtime_snapshot"] is None for row in rows))
+
     async def test_nightly_inbox_keeps_conversation_id_without_realtime_window(self):
         self.plugin.config["extraction_interval"] = 0
         umo = "webchat:FriendMessage:nightly-only"
@@ -237,6 +275,7 @@ class RealtimeWindowTests(RealStackTestCase):
         self.assertEqual(row["conversation_id"], cid)
         self.assertEqual(row["user_text"], "夜间缓冲保持会话")
         self.assertEqual(row["assistant_brief"], "夜间回复")
+        self.assertIsNone(row["source_id"])
         self.assertIsNone(row["realtime_snapshot"])
 
     async def test_nightly_inbox_keeps_turns_when_cid_lookup_fails(self):
@@ -857,12 +896,19 @@ class RealtimeWindowTests(RealStackTestCase):
         )
 
         await self.sql("DROP TABLE maintenance_inbox")
-        await self.sql(_CREATE_TABLE_SQL)
+        legacy_schema = _CREATE_TABLE_SQL.replace("    source_id INTEGER,\n", "")
+        await self.sql(legacy_schema)
         await self.sql(
             "INSERT INTO maintenance_inbox (id, umo, created_at, user_text, status) VALUES "
             "(10,'webchat:FriendMessage:tester','2020-01-01','legacy-pending','pending'), "
             "(21,'webchat:FriendMessage:tester','2020-01-01','legacy-refusal','upstream_refused')"
         )
+        await self.plugin._initialize_archive()
+        self.addAsyncCleanup(self.plugin.terminate)
+        if self.plugin._archive_store is not None:
+            state_store = PluginStateStore(self.plugin._archive_store)
+            await state_store.delete(plugin_main.PLUGIN_STATE_MIGRATION_MARKER)
+            await state_store.delete(JOURNAL_KV_KEY)
         journal = ExtractionJournal(self.plugin.get_kv_data, self.plugin.put_kv_data)
         await journal.prepare([{"_extract_block": "old"}], {"old": [10]}, {}, "")
         await self.reload()
@@ -882,6 +928,7 @@ class RealtimeWindowTests(RealStackTestCase):
         self.assertIn("new-data-two", prompts[0])
         rows = await self.mgr.inbox.export_all()
         self.assertEqual([r["id"] for r in rows[:2]], [10, 21])
+        self.assertEqual([r["source_id"] for r in rows[:2]], [None, None])
         self.assertEqual(
             [r["status"] for r in rows[:2]], ["pending", "upstream_refused"]
         )

@@ -35,7 +35,7 @@ from .core.protocol import (
     validate_owner_ids,
 )
 from .core.recall import bound_query, query_max_chars, recall_timeout
-from .core.storage import PluginStore
+from .core.storage import PluginStateStore, PluginStore
 from .handlers.archive_capture import ArchiveCaptureMixin
 from .handlers.button_actions import ButtonActionMixin
 from .handlers.chatui_actions import ChatUIActionMixin
@@ -79,6 +79,29 @@ INBOX_LOW_INFO_USER_CHARS = 8
 GATE_TOOL_TIMEOUT_SECONDS = 20
 """memory_store 工具与实时提取的闸门 Chat 判定超时。"""
 DEFAULT_MAX_SNAPSHOT_CHARS = 8000
+
+PLUGIN_STATE_MIGRATION_MARKER = "__slm_plugin_state_migration_v2__"
+PLUGIN_STATE_MIGRATION_ERROR = "__slm_plugin_state_migration_error__"
+PLUGIN_STATE_MIGRATION_KEYS = (
+    "maintenance_extract_journal",
+    "maintenance_pending_review",
+    "maintenance_pending_review_overflow",
+    "maintenance_pending_review_seq",
+    "maintenance_refused_candidates",
+    "rebuild_status",
+    "rebuild_memory_records",
+    "rebuild_pending_writes",
+    "rebuild_context",
+    "migration_source",
+)
+
+
+class _MissingStateValue:
+    def __deepcopy__(self, memo: dict[int, Any]) -> _MissingStateValue:
+        return self
+
+
+_MISSING_STATE_VALUE = _MissingStateValue()
 
 
 def _current_speaker_subject(
@@ -568,6 +591,7 @@ class MemoryPlugin(
         self._pending_event_snapshots_fallback: list[tuple[Any, dict[str, str]]] = []
         self._scheduler: MaintenanceScheduler | None = None
         self._archive_store: PluginStore | None = None
+        self._state_store: PluginStateStore | None = None
         self._archive: MessageArchive | None = None
         self._archive_agent_events: weakref.WeakSet[Any] = weakref.WeakSet()
         self._archive_agent_event_counts: dict[int, int] = {}
@@ -575,8 +599,86 @@ class MemoryPlugin(
         self._startup_recovered = False
         self._memory_gate: MemoryGate | None = None
 
+    async def get_kv_data(self, key: str, default: Any) -> Any:
+        state_store = self._state_store
+        if state_store is None:
+            return await super().get_kv_data(key, default)
+        return await state_store.get(key, default)
+
+    async def put_kv_data(
+        self,
+        key: str,
+        value: int | float | str | bytes | bool | dict | list | None,
+    ) -> None:
+        state_store = self._state_store
+        if state_store is None:
+            await super().put_kv_data(key, value)
+            return
+        await state_store.put(key, value)
+
+    async def delete_kv_data(self, key: str) -> None:
+        state_store = self._state_store
+        if state_store is None:
+            await super().delete_kv_data(key)
+            return
+        await state_store.delete(key)
+
+    async def _migrate_legacy_kv(self, state_store: PluginStateStore) -> None:
+        for key in PLUGIN_STATE_MIGRATION_KEYS:
+            current = await state_store.get(key, _MISSING_STATE_VALUE)
+            if current is not _MISSING_STATE_VALUE:
+                continue
+            legacy = await super().get_kv_data(key, _MISSING_STATE_VALUE)
+            if legacy is not _MISSING_STATE_VALUE:
+                await state_store.put(key, legacy)
+
+    async def _initialize_state_store(self, store: PluginStore) -> None:
+        state_store = PluginStateStore(store)
+        try:
+            marker = await state_store.get(
+                PLUGIN_STATE_MIGRATION_MARKER, _MISSING_STATE_VALUE
+            )
+            if marker is _MISSING_STATE_VALUE:
+                await self._migrate_legacy_kv(state_store)
+                await state_store.delete(PLUGIN_STATE_MIGRATION_ERROR)
+                await state_store.put(
+                    PLUGIN_STATE_MIGRATION_MARKER,
+                    {"status": "completed", "version": 2},
+                )
+            elif not (
+                isinstance(marker, dict)
+                and marker.get("status") == "completed"
+                and marker.get("version") == 2
+            ):
+                raise ValueError("Invalid plugin state migration marker")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._state_store = None
+            try:
+                await state_store.put(
+                    PLUGIN_STATE_MIGRATION_ERROR,
+                    {"error_type": type(exc).__name__},
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as record_error:
+                logger.error(
+                    "[简单长期记忆] 业务 KV 迁移失败，记录 error_type 也失败: "
+                    "error_type=%s, record_error_type=%s",
+                    type(exc).__name__,
+                    type(record_error).__name__,
+                )
+            else:
+                logger.error(
+                    "[简单长期记忆] 业务 KV 迁移失败，保留旧 KV 路由: error_type=%s",
+                    type(exc).__name__,
+                )
+            return
+        self._state_store = state_store
+
     async def initialize(self):
-        """插件初始化：独立初始化原文存储，再校验并连接 KB。"""
+        """插件初始化：先初始化独立存储和业务状态，再校验并连接 KB。"""
         await self._initialize_archive()
         try:
             self.memory_mgr = MemoryManager(
@@ -716,7 +818,7 @@ class MemoryPlugin(
             logger.warning(f"[简单长期记忆] 恢复缓冲写入失败: {e}")
 
     async def _initialize_archive(self) -> None:
-        """初始化独立原文存储；失败时保留现有 KB 初始化路径。"""
+        """初始化独立原文存储和业务状态；失败时保留现有 KB 初始化路径。"""
         if self._archive is not None:
             return
         try:
@@ -726,6 +828,7 @@ class MemoryPlugin(
             )
             await store.initialize()
             self._archive_store = store
+            await self._initialize_state_store(store)
             self._archive = MessageArchive(store)
             retention_days = _read_retention_days(
                 self.config.get("archive_retention_days", 30), 30
@@ -751,7 +854,7 @@ class MemoryPlugin(
             self._archive = None
 
     async def terminate(self):
-        """插件销毁：先停止后台任务，再关闭原文存储。"""
+        """插件销毁：先停止后台任务，再关闭业务状态和原文存储。"""
         for waiter in tuple(self._confirmation_waiters):
             waiter.session_controller.stop()
         self._confirmation_waiters.clear()
@@ -773,7 +876,9 @@ class MemoryPlugin(
         self._contact_write_times.clear()
         self._archive_agent_events.clear()
         self._archive_agent_event_counts.clear()
+        self._state_store = None
         archive_store = self._archive_store
+        self._archive_store = None
         self._archive = None
         if archive_store is not None:
             try:
@@ -1290,6 +1395,13 @@ class MemoryPlugin(
             :INBOX_USER_TEXT_MAX_CHARS
         ]
         brief = assistant_text.strip()[:INBOX_ASSISTANT_BRIEF_MAX_CHARS]
+        source_id = event.get_extra(SOURCE_ID_EXTRA, None)
+        if (
+            isinstance(source_id, bool)
+            or not isinstance(source_id, int)
+            or source_id <= 0
+        ):
+            source_id = None
         if len(user_text) < INBOX_MIN_USER_TEXT_CHARS or (
             len(user_text) < INBOX_LOW_INFO_USER_CHARS
             and len(brief) > INBOX_LOW_INFO_ASSISTANT_CHARS
@@ -1312,6 +1424,7 @@ class MemoryPlugin(
             created_at=datetime.fromtimestamp(
                 event.created_at, timezone.utc
             ).isoformat(),
+            source_id=source_id,
         )
         row_id = await inbox.append(record, snapshot=snapshot, nightly=nightly)
         if row_id is None or not interval:

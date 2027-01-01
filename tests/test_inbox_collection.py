@@ -15,8 +15,10 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
+from astrbot.core.message.components import Plain
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.star_handler import star_handlers_registry
+from astrbot_plugin_simple_long_memory.core.storage import SourceTurn
 from astrbot_plugin_simple_long_memory.maintenance.inbox import (
     INBOX_MAX_RETRIES,
     InboxRecord,
@@ -59,6 +61,7 @@ def _inbox_row(
     sender_name="小明",
     text="聊" * 200,
     brief="",
+    source_id=None,
 ):
     """按采集写入的形状构造缓冲行。"""
     return InboxRecord(
@@ -72,6 +75,7 @@ def _inbox_row(
         user_text=text,
         assistant_brief=brief,
         created_at=created_at,
+        source_id=source_id,
     )
 
 
@@ -83,6 +87,7 @@ class _RealChainCase(RealStackTestCase):
             "maintenance": {"enabled": True},
             "auto_memorize": False,
             "extraction": {
+                "archive_enabled": True,
                 "extraction_interval": 1,
                 "extraction_min_content_length": 1,
             },
@@ -155,6 +160,12 @@ class InboxCollectionRealChainTests(_RealChainCase):
             sender_id=sender_id,
             message_str="我最近搬到杭州工作了，做后端开发",
         )
+        await self.plugin._initialize_archive()
+        self.addAsyncCleanup(self.plugin.terminate)
+        event.message_obj.message = [Plain(event.message_str)]
+        await self.plugin.capture_archive_message(event)
+        source_id = event.get_extra("slm_source_id")
+        self.assertIsInstance(source_id, int)
         await self._turn(
             event,
             [Message(role="user", content=event.message_str)],
@@ -171,6 +182,11 @@ class InboxCollectionRealChainTests(_RealChainCase):
         self.assertEqual(row.sender_name, "测试用户")
         self.assertEqual(row.user_text, "我最近搬到杭州工作了，做后端开发")
         self.assertEqual(row.assistant_brief, "好的，祝你工作顺利，杭州是个好城市")
+        self.assertEqual(row.source_id, source_id)
+        async with self.plugin._archive_store.get_session() as session:
+            source = await session.get(SourceTurn, source_id)
+        self.assertIsNotNone(source)
+        self.assertEqual(source.user_text, row.user_text)
         self.assertFalse(row.realtime_extracted)
         # 采集只读会话：不建 conversation，也不给行绑定会话 ID
         self.assertEqual(row.conversation_id, "")
@@ -508,6 +524,25 @@ class InboxAggregationTests(_RealChainCase):
         split = await self._collect(max_chars=300, min_user_chars=50)
         self.assertEqual([b.row_ids for b in split["blocks"]], [[head], [tail]])
         self.assertEqual(split["stats"]["blocks_skipped_short"], 0)
+
+    async def test_source_id_survives_blocks_export_and_import(self):
+        first = await self._append(minutes_ago=60, source_id=701)
+        second = await self._append(minutes_ago=59, source_id=702)
+
+        result = await self._collect()
+        self.assertEqual(result["blocks"][0].source_ids, [701, 702])
+        recent = await self.inbox.fetch_recent_rows_for_umo(
+            "qq:private:u1", conversation_id="c1"
+        )
+        self.assertEqual([row.source_id for row in recent], [701, 702])
+        exported = await self.inbox.export_all()
+        self.assertEqual([row["source_id"] for row in exported], [701, 702])
+
+        self.assertEqual(await self.inbox.clear_all(), 2)
+        self.assertEqual(await self.inbox.import_all(exported), 2)
+        imported = await self.inbox.export_all()
+        self.assertEqual([row["source_id"] for row in imported], [701, 702])
+        self.assertEqual([row["id"] for row in imported], [first, second])
 
     async def test_block_text_keeps_sender_labels_and_realtime_flag(self):
         text = "用户喜欢美式咖啡，每天早上都要喝两杯，周末还会去店里手冲单品豆，最近换了深烘的肯尼亚豆，还说以后想学着自己在家里烘豆子。"
