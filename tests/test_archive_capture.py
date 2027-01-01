@@ -55,7 +55,7 @@ class ArchiveCaptureRealStackTests(RealStackTestCase):
         event.message_obj.message = [Plain(text)]
 
     async def test_archive_is_opt_in(self):
-        self.plugin.config["archive_enabled"] = False
+        self.plugin.config["archive_enabled"] = "false"
         event = real_message_event(message_str="默认不采集")
         self._message(event, "默认不采集")
 
@@ -166,6 +166,17 @@ class ArchiveCaptureRealStackTests(RealStackTestCase):
         )
         self._message(opted_in, "已选择采集")
         await self.plugin.capture_archive_message(opted_in)
+        self.plugin.config["archive_unprompted_groups"] = "false"
+        malformed_opt_in = real_message_event(
+            umo="webchat:GroupMessage:group-3",
+            sender_id="group-user",
+            group_id="group-3",
+            message_str="错误类型不采集",
+        )
+        self._message(malformed_opt_in, "错误类型不采集")
+        await self.plugin.capture_archive_message(malformed_opt_in)
+        self.assertEqual([row.user_text for row in await self._rows()], ["已选择采集"])
+        self.plugin.config["archive_unprompted_groups"] = True
 
         command = real_message_event(message_str="/memory list")
         self._message(command, "/memory list")

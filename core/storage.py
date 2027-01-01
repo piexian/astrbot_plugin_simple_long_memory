@@ -4,6 +4,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
@@ -150,11 +151,12 @@ class PluginStore:
     async def close(self) -> None:
         """释放数据库连接。"""
         async with self._initialize_lock:
-            engine = self._engine
-            self._engine = None
-            self._session_factory = None
-            if engine is not None:
-                await engine.dispose()
+            async with self.write_lock:
+                engine = self._engine
+                self._engine = None
+                self._session_factory = None
+                if engine is not None:
+                    await engine.dispose()
 
     @asynccontextmanager
     async def get_session(self) -> AsyncIterator[AsyncSession]:
@@ -195,29 +197,63 @@ class PluginStore:
             await self._migrate_from_version_zero(connection)
         else:
             await self._validate_current_schema(connection)
-        await connection.execute(text(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}"))
+        await connection.execute(text("PRAGMA user_version=1"))
 
     async def _migrate_from_version_zero(self, connection) -> None:
         table_info = await connection.execute(text("PRAGMA table_info(source_turns)"))
-        columns = {str(row[1]) for row in table_info.fetchall()}
+        rows = list(table_info.fetchall())
+        columns = {str(row[1]) for row in rows}
         if not columns:
             await connection.run_sync(Base.metadata.create_all)
         elif "id" not in columns:
             raise RuntimeError("Cannot upgrade an invalid source_turns table")
         else:
+            self._validate_primary_key(rows)
+            added_created_at = False
+            added_status = False
             for name in _REQUIRED_COLUMNS:
                 if name not in columns:
                     await connection.execute(_MIGRATION_STATEMENTS[name])
+                    added_created_at |= name == "created_at"
+                    added_status |= name == "status"
+            if added_created_at:
+                migrated_at = datetime.now(timezone.utc).isoformat()
+                await connection.execute(
+                    text(
+                        "UPDATE source_turns "
+                        "SET created_at = :migrated_at "
+                        "WHERE created_at = ''"
+                    ),
+                    {"migrated_at": migrated_at},
+                )
+            if added_status:
+                await connection.execute(
+                    text(
+                        "UPDATE source_turns "
+                        "SET status = 'generated' "
+                        "WHERE status = 'received' AND assistant_text <> ''"
+                    )
+                )
         await self._validate_current_schema(connection)
         await self._create_indexes(connection)
 
+    @staticmethod
+    def _validate_primary_key(rows) -> None:
+        primary_key_columns = [str(row[1]) for row in rows if int(row[5] or 0) > 0]
+        if primary_key_columns != ["id"]:
+            raise RuntimeError(
+                "Plugin database source_turns.id must be the primary key"
+            )
+
     async def _validate_current_schema(self, connection) -> None:
         table_info = await connection.execute(text("PRAGMA table_info(source_turns)"))
-        columns = {str(row[1]) for row in table_info.fetchall()}
+        rows = list(table_info.fetchall())
+        columns = {str(row[1]) for row in rows}
         required = {"id", *_REQUIRED_COLUMNS}
         missing = required - columns
         if missing:
             raise RuntimeError("Plugin database schema is missing required columns")
+        self._validate_primary_key(rows)
         await self._create_indexes(connection)
 
     @staticmethod
@@ -234,5 +270,21 @@ class PluginStore:
                 "CREATE INDEX IF NOT EXISTS "
                 "idx_source_turns_message_id "
                 "ON source_turns (message_id)"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "idx_source_turns_message_identity "
+                "ON source_turns (platform_id, bot_id, message_id, umo, sender_id) "
+                "WHERE message_id <> ''"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "idx_source_turns_without_message_id "
+                "ON source_turns (platform_id, bot_id, umo, sender_id, created_at, user_text) "
+                "WHERE message_id = ''"
             )
         )

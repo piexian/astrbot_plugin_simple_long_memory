@@ -32,12 +32,19 @@ def _is_group_event(event: AstrMessageEvent) -> bool:
     )
 
 
+def _config_bool(config: dict[str, Any], key: str, default: bool) -> bool:
+    """只接受配置中的真实布尔值。"""
+    value = config.get(key, default)
+    return value if isinstance(value, bool) else default
+
+
 def _capture_enabled(plugin: Any) -> bool:
     config = getattr(plugin, "config", {})
     if not isinstance(config, dict):
         return False
-    return bool(config.get("archive_enabled", False)) and bool(
-        config.get("auto_memorize", True) or config.get("maintenance_enabled", False)
+    return _config_bool(config, "archive_enabled", False) and (
+        _config_bool(config, "auto_memorize", True)
+        or _config_bool(config, "maintenance_enabled", False)
     )
 
 
@@ -62,8 +69,8 @@ class ArchiveCaptureMixin:
             return
         if _is_group_event(event) and not event.is_at_or_wake_command:
             config = getattr(self, "config", {})
-            if not isinstance(config, dict) or not config.get(
-                "archive_unprompted_groups", False
+            if not isinstance(config, dict) or not _config_bool(
+                config, "archive_unprompted_groups", False
             ):
                 return
         try:

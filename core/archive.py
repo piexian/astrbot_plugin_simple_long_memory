@@ -6,6 +6,7 @@ from typing import Any
 
 from astrbot.api.event import AstrMessageEvent
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
 from .storage import PluginStore, SourceTurn
 
@@ -70,27 +71,38 @@ class MessageArchive:
             if not user_text:
                 return None
 
-            async with self.store.write_lock:
-                async with self.store.get_session() as session:
-                    async with session.begin():
-                        existing_id = await _find_existing_source(session, source)
-                        if existing_id is not None:
-                            row = await session.get(SourceTurn, existing_id)
-                            if row is None:
-                                raise ValueError("Archived source row does not exist")
-                            _assert_same_source(row, source)
-                            row_id = existing_id
-                        else:
-                            row = SourceTurn(
-                                **source,
-                                user_text=user_text,
-                                status="received",
+            try:
+                async with self.store.write_lock:
+                    async with self.store.get_session() as session:
+                        async with session.begin():
+                            existing_id = await _find_existing_source(
+                                session, source, user_text
                             )
-                            session.add(row)
-                            await session.flush()
-                            row_id = row.id
-                event.set_extra(SOURCE_ID_EXTRA, row_id)
-                return row_id
+                            if existing_id is not None:
+                                row = await session.get(SourceTurn, existing_id)
+                                if row is None:
+                                    raise ValueError(
+                                        "Archived source row does not exist"
+                                    )
+                                _assert_same_source(row, source)
+                                row_id = existing_id
+                            else:
+                                row = SourceTurn(
+                                    **source,
+                                    user_text=user_text,
+                                    status="received",
+                                )
+                                session.add(row)
+                                await session.flush()
+                                row_id = row.id
+            except IntegrityError:
+                async with self.store.write_lock:
+                    async with self.store.get_session() as session:
+                        row_id = await _find_existing_source(session, source, user_text)
+                        if row_id is None:
+                            raise
+            event.set_extra(SOURCE_ID_EXTRA, row_id)
+            return row_id
 
     async def bind(self, event: AstrMessageEvent, cid: str) -> None:
         """把当前事件绑定到一个非空且唯一的会话 ID。"""
@@ -141,13 +153,15 @@ class MessageArchive:
                     if row is None:
                         return
                     _assert_same_source(row, source)
-                    if str(row.status or "").lower() in _TERMINAL_STATUSES:
+                    current_status = str(row.status or "").lower()
+                    if current_status in _TERMINAL_STATUSES and not (
+                        current_status == "max_steps" and normalized_status == "sent"
+                    ):
                         return
                     row.status = normalized_status
-                    if (
-                        normalized_status not in _NO_ASSISTANT_STATUSES
-                        and assistant_text
-                    ):
+                    if normalized_status in _NO_ASSISTANT_STATUSES:
+                        row.assistant_text = ""
+                    elif assistant_text:
                         row.assistant_text = str(assistant_text)
 
     async def purge_before(self, cutoff: datetime | str) -> int:
@@ -166,22 +180,27 @@ class MessageArchive:
                     return max(rowcount, 0)
 
 
-async def _find_existing_source(session: Any, source: dict[str, str]) -> int | None:
+async def _find_existing_source(
+    session: Any, source: dict[str, str], user_text: str
+) -> int | None:
     """按平台消息身份查找已归档的同一入站消息。"""
-    message_id = source["message_id"]
-    if not message_id:
-        return None
-    result = await session.execute(
-        select(SourceTurn.id)
-        .where(
-            SourceTurn.platform_id == source["platform_id"],
-            SourceTurn.bot_id == source["bot_id"],
-            SourceTurn.message_id == message_id,
-            SourceTurn.umo == source["umo"],
-            SourceTurn.sender_id == source["sender_id"],
+    identity = [
+        SourceTurn.platform_id == source["platform_id"],
+        SourceTurn.bot_id == source["bot_id"],
+        SourceTurn.umo == source["umo"],
+        SourceTurn.sender_id == source["sender_id"],
+    ]
+    if source["message_id"]:
+        identity.append(SourceTurn.message_id == source["message_id"])
+    else:
+        identity.extend(
+            (
+                SourceTurn.message_id == "",
+                SourceTurn.created_at == source["created_at"],
+                SourceTurn.user_text == user_text,
+            )
         )
-        .limit(1)
-    )
+    result = await session.execute(select(SourceTurn.id).where(*identity).limit(1))
     return result.scalar_one_or_none()
 
 
