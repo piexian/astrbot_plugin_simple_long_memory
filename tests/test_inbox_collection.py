@@ -87,6 +87,7 @@ class _RealChainCase(RealStackTestCase):
             "maintenance": {"enabled": True},
             "auto_memorize": False,
             "extraction": {
+                "archive_enabled": True,
                 "extraction_interval": 1,
                 "extraction_min_content_length": 1,
             },

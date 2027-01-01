@@ -212,7 +212,7 @@ class PluginStore:
             await self._migrate_from_version_one(connection)
         else:
             await self._validate_current_schema(connection)
-        await connection.execute(text("PRAGMA user_version=1"))
+        await connection.execute(text("PRAGMA user_version=2"))
 
     async def _migrate_from_version_zero(self, connection) -> None:
         table_info = await connection.execute(text("PRAGMA table_info(source_turns)"))
@@ -252,6 +252,7 @@ class PluginStore:
             raise RuntimeError(
                 "Plugin database source_turns.id must be the primary key"
             )
+
     async def _validate_current_schema(self, connection) -> None:
         await self._validate_source_schema(connection)
         await self._validate_plugin_state_schema(connection)
@@ -266,8 +267,7 @@ class PluginStore:
         missing = required - columns
         if missing:
             raise RuntimeError("Plugin database schema is missing required columns")
-        self._validate_primary_key(rows)
-            
+        PluginStore._validate_primary_key(rows)
 
     @staticmethod
     async def _create_plugin_state_table(connection) -> None:
@@ -292,7 +292,6 @@ class PluginStore:
         primary_keys = {str(row[1]) for row in rows if int(row[5] or 0) == 1}
         if primary_keys != {"key"}:
             raise RuntimeError("Plugin state key is not the primary key")
-
 
     @staticmethod
     async def _create_indexes(connection) -> None:
@@ -477,4 +476,3 @@ class PluginStateStore:
                     row = await session.get(PluginState, key)
                     if row is not None:
                         await session.delete(row)
-

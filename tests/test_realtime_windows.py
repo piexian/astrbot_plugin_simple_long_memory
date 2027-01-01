@@ -44,6 +44,7 @@ class RealtimeWindowTests(RealStackTestCase):
                 "auto_memorize": True,
                 "maintenance": {"enabled": True},
                 "extraction": {
+                    "archive_enabled": True,
                     "extraction_interval": 2,
                     "extraction_min_content_length": 1,
                 },
